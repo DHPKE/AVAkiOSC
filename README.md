@@ -329,6 +329,8 @@ For a dedicated Debian/Ubuntu kiosk machine that boots straight into the browser
 sudo bash Debian-installer/setup-avakiosc.sh
 ```
 
+The Debian kiosk can also host **Node.js apps** and show them in the kiosk browser: upload an app tarball in the WebAdmin's *Node.js Apps* card, and AVAkiOSC installs it with npm and runs it. Node.js and npm are installed by the setup script. See [INSTALL.md › Node.js apps](INSTALL.md#nodejs-apps).
+
 For the new Electron-based service on Linux, install the `.deb` from Releases and enable it as a systemd service:
 
 ```bash

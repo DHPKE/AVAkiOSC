@@ -5,16 +5,29 @@ import os
 import re
 import socket
 import subprocess
+import tempfile
 from functools import wraps
 
 import yaml
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Request, Response, jsonify, request
 from pythonosc.udp_client import SimpleUDPClient
+
+import nodeapps
 
 CONFIG_FILE = os.environ.get('AVAKIOSC_CONFIG', '/etc/avakiosc/config.yaml')
 LOGO_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pke-logo.svg')
+MAX_UPLOAD_BYTES = 1024 * 1024 * 1024  # Node.js app tarballs may ship node_modules
+
+
+class UploadRequest(Request):
+    # Spool uploads to disk next to the apps instead of /tmp, which is RAM-backed (tmpfs) on Debian 13.
+    def _get_file_stream(self, total_content_length, content_type, filename=None, content_length=None):
+        return tempfile.TemporaryFile(dir=nodeapps.upload_tmp_dir())
+
 
 app = Flask(__name__)
+app.request_class = UploadRequest
+app.config['MAX_CONTENT_LENGTH'] = MAX_UPLOAD_BYTES
 
 
 def read_config():
@@ -49,7 +62,17 @@ def get_ip_addresses():
         return []
 
 
+def is_wpe(cfg):
+    return cfg.get('browser_engine', 'chromium') == 'wpe'
+
+
 def is_chrome_active(cfg):
+    if is_wpe(cfg):
+        try:
+            subprocess.check_output(['pgrep', '-x', 'cog'], timeout=2)
+            return True
+        except Exception:
+            return False
     try:
         with socket.create_connection(('127.0.0.1', cfg.get('debug_port', 9222)), timeout=0.3):
             return True
@@ -240,6 +263,30 @@ input:focus { border-color: var(--accent2); }
 .field { margin-bottom: 14px; }
 .field label { display: block; font-size: 0.78rem; color: var(--muted); margin-bottom: 5px; }
 
+.apps-table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 0.85rem; }
+.apps-table th { text-align: left; font-size: 0.7rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.apps-table td { padding: 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.apps-table tr:last-child td { border-bottom: none; }
+.apps-table .app-name { font-weight: 600; }
+.apps-table .app-sub { color: var(--muted); font-size: 0.75rem; margin-top: 2px; }
+.apps-table .app-err { color: var(--danger); font-size: 0.75rem; margin-top: 2px; }
+.mono { font-family: 'SF Mono', 'Fira Code', monospace; font-size: 0.92em; }
+.btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.apps-table .btns { display: flex; flex-wrap: wrap; gap: 6px; }
+.btn-sm { padding: 5px 10px; font-size: 0.76rem; }
+.pill { display: inline-block; padding: 2px 9px; border-radius: 10px; font-size: 0.75rem; font-weight: 600; background: rgba(107,114,128,0.15); color: var(--muted); }
+.pill.ok   { background: rgba(18,143,207,0.15); color: var(--accent2); }
+.pill.warn { background: rgba(250,204,21,0.12); color: #facc15; }
+.pill.bad  { background: rgba(248,113,113,0.15); color: var(--danger); }
+.upload-row { display: grid; grid-template-columns: 2fr 1fr 110px auto; gap: 8px; align-items: end; }
+.upload-row .field { margin-bottom: 0; }
+input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
+.log-box { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; margin-top: 12px; max-height: 320px; overflow: auto; font: 0.75rem/1.45 'SF Mono', 'Fira Code', monospace; white-space: pre-wrap; word-break: break-all; color: var(--text); }
+.muted { color: var(--muted); font-size: 0.82rem; }
+.progress { height: 4px; background: var(--border); border-radius: 2px; margin-top: 10px; overflow: hidden; display: none; }
+.progress > div { height: 100%; width: 0; background: var(--accent); transition: width 0.2s; }
+@media (max-width: 700px) { .upload-row { grid-template-columns: 1fr; } }
+
 #toast {
   position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%) translateY(20px);
   background: #1a1a2e; border: 1px solid var(--accent); color: var(--accent); padding: 10px 24px;
@@ -283,6 +330,7 @@ input:focus { border-color: var(--accent2); }
     </div>
     <p class="current-url">Home: <strong id="status-home">—</strong></p>
     <p class="current-url" style="margin-top:6px">Auto-reset: <strong id="status-reset">—</strong></p>
+    <p class="current-url" style="margin-top:6px">Browser: <strong id="status-engine">—</strong></p>
   </div>
 
   <div class="card">
@@ -356,6 +404,57 @@ input:focus { border-color: var(--accent2); }
     </div>
   </div>
 
+  <div class="card wide" id="apps-card">
+    <h2>Node.js Apps</h2>
+    <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:6px">
+      <div class="status-badge" id="apps-badge" style="margin-bottom:0">
+        <span class="led"></span>
+        <span id="apps-label">Unknown</span>
+      </div>
+      <span class="muted" id="apps-runtime">Runtime: —</span>
+      <div class="spacer" style="flex:1"></div>
+      <button class="btn btn-secondary btn-sm" id="apps-runtime-btn" style="display:none" onclick="installRuntime()">Install Node.js runtime</button>
+      <button class="btn btn-primary btn-sm" id="apps-enable-btn" onclick="setAppsEnabled(true)">Enable</button>
+      <button class="btn btn-secondary btn-sm" id="apps-disable-btn" onclick="setAppsEnabled(false)">Disable</button>
+    </div>
+    <p class="current-url" style="margin:10px 0 14px">Upload a Node.js app as a tarball (.tar.gz / .tgz / .tar.xz / .tar) with <span class="mono">package.json</span> at the top or in a single top-level folder, e.g. from <span class="mono">npm pack</span>. AVAkiOSC runs <span class="mono">npm ci</span> / <span class="mono">npm install</span> (and <span class="mono">npm run build</span> if present), then <span class="mono">npm start</span> with <span class="mono">PORT</span> set. Uploading an existing name replaces that app.</p>
+    <pre class="log-box" id="apps-runtime-log" style="display:none"></pre>
+
+    <div id="apps-body" style="display:none">
+      <div class="upload-row">
+        <div class="field">
+          <label>App tarball</label>
+          <input type="file" id="app-file" accept=".tar,.tgz,.gz,.txz,.xz,.tbz2,.bz2">
+        </div>
+        <div class="field">
+          <label>Name (optional, from package.json)</label>
+          <input type="text" id="app-name" placeholder="my-app" autocomplete="off">
+        </div>
+        <div class="field">
+          <label>Port (optional)</label>
+          <input type="number" id="app-port" min="1024" max="65535" placeholder="auto">
+        </div>
+        <button class="btn btn-primary" id="app-upload-btn" onclick="uploadApp()">Upload</button>
+      </div>
+      <div class="progress" id="app-progress"><div></div></div>
+
+      <table class="apps-table">
+        <thead><tr><th>App</th><th>Port</th><th>State</th><th>Autostart</th><th>Actions</th></tr></thead>
+        <tbody id="apps-rows"><tr><td colspan="5" class="muted">No apps uploaded yet.</td></tr></tbody>
+      </table>
+
+      <div id="app-log-wrap" style="display:none">
+        <div style="display:flex;align-items:center;gap:8px;margin-top:16px">
+          <span class="muted">Log: <strong id="app-log-name" style="color:var(--text)"></strong></span>
+          <div style="flex:1"></div>
+          <button class="btn btn-secondary btn-sm" onclick="loadLog()">Refresh</button>
+          <button class="btn btn-secondary btn-sm" onclick="closeLog()">Close</button>
+        </div>
+        <pre class="log-box" id="app-log"></pre>
+      </div>
+    </div>
+  </div>
+
 </main>
 
 <div id="toast"></div>
@@ -392,6 +491,8 @@ input:focus { border-color: var(--accent2); }
       $('status-label').textContent = s.active ? 'Active' : 'Inactive'
       $('status-home').textContent = s.start_url || '—'
       $('status-reset').textContent = s.reset_time > 0 ? `${s.reset_time}s` : 'disabled'
+      const engine = s.browser_engine === 'wpe' ? 'WPE WebKit (DRM/KMS)' : 'Chromium'
+      $('status-engine').textContent = s.browser_profile ? `${engine} · ${s.browser_profile}` : engine
     } catch (e) {
       $('hdr-status').textContent = 'offline'
       $('hdr-dot').className = 'dot'
@@ -454,7 +555,8 @@ input:focus { border-color: var(--accent2); }
     try {
       const k = await apiFetch('GET', '/api/keyboard')
       $('kbd-badge').className = 'status-badge' + (k.enabled ? ' active' : '')
-      $('kbd-label').textContent = k.enabled ? 'Enabled' : 'Disabled'
+      $('kbd-label').textContent = k.available === false ? 'Not available (WPE engine)' : k.enabled ? 'Enabled' : 'Disabled'
+      document.querySelectorAll('#kbd-badge ~ .action-grid .btn').forEach(b => { b.disabled = k.available === false })
     } catch (e) { /* ignore */ }
   }
 
@@ -468,6 +570,173 @@ input:focus { border-color: var(--accent2); }
     }
   }
 
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
+  }
+
+  let appsState = null
+  let logApp = null
+
+  function appStatePill(a) {
+    if (a.status === 'installing') return '<span class="pill warn">installing…</span>'
+    if (a.status === 'failed') return '<span class="pill bad">install failed</span>'
+    if (a.state === 'active') return '<span class="pill ok">running</span>'
+    if (a.state === 'activating' || a.state === 'reloading') return '<span class="pill warn">starting…</span>'
+    if (a.state === 'failed') return '<span class="pill bad">crashed</span>'
+    if (a.state === 'unknown') return '<span class="pill">unknown</span>'
+    return '<span class="pill">stopped</span>'
+  }
+
+  function renderApps() {
+    const d = appsState
+    if (!d) return
+    const rt = d.runtime
+    $('apps-badge').className = 'status-badge' + (d.enabled ? ' active' : '')
+    $('apps-label').textContent = d.enabled ? 'Enabled' : 'Disabled'
+    $('apps-runtime').textContent = rt.installing ? 'Runtime: installing Node.js…'
+      : rt.installed ? `Runtime: Node.js ${rt.node_version} · npm ${rt.npm_version || '?'}`
+      : 'Runtime: Node.js not installed'
+    const rtBtn = $('apps-runtime-btn')
+    rtBtn.style.display = (!rt.installed || rt.install_failed) && !rt.installing ? '' : 'none'
+    rtBtn.textContent = rt.install_failed ? 'Retry Node.js install' : 'Install Node.js runtime'
+    const rtLog = $('apps-runtime-log')
+    rtLog.style.display = rt.log ? '' : 'none'
+    rtLog.textContent = rt.log || ''
+    $('apps-enable-btn').disabled = d.enabled
+    $('apps-disable-btn').disabled = !d.enabled
+    $('apps-body').style.display = d.enabled ? '' : 'none'
+    $('app-upload-btn').disabled = !rt.installed
+
+    const rows = d.apps.map(a => {
+      const n = esc(a.name)
+      const running = a.state === 'active' || a.state === 'activating'
+      const ready = a.status === 'ready'
+      const sub = [a.version ? 'v' + a.version : '', a.description || ''].filter(Boolean).join(' · ')
+      return `<tr>
+        <td><div class="app-name">${n}</div>${sub ? `<div class="app-sub">${esc(sub)}</div>` : ''}${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}</td>
+        <td class="mono">${esc(a.port)}</td>
+        <td>${appStatePill(a)}</td>
+        <td><input type="checkbox" ${a.autostart ? 'checked' : ''} onchange="appAction('${n}', 'autostart', {enabled: this.checked})"></td>
+        <td><div class="btns">
+          <button class="btn btn-primary btn-sm" ${running ? '' : 'disabled'} onclick="appAction('${n}', 'show')">Show in kiosk</button>
+          ${running
+            ? `<button class="btn btn-secondary btn-sm" onclick="appAction('${n}', 'stop')">Stop</button>`
+            : `<button class="btn btn-secondary btn-sm" ${ready ? '' : 'disabled'} onclick="appAction('${n}', 'start')">Start</button>`}
+          <button class="btn btn-secondary btn-sm" ${ready ? '' : 'disabled'} onclick="appAction('${n}', 'restart')">Restart</button>
+          <button class="btn btn-secondary btn-sm" onclick="openLog('${n}')">Log</button>
+          <button class="btn btn-secondary btn-sm" ${ready ? '' : 'disabled'} onclick="setAppHome('${n}', '${esc(a.url)}')">Set as home</button>
+          <button class="btn btn-secondary btn-sm" ${a.status === 'installing' ? 'disabled' : ''} onclick="appAction('${n}', 'reinstall')">Reinstall</button>
+          <button class="btn btn-danger btn-sm" ${a.status === 'installing' ? 'disabled' : ''} onclick="deleteApp('${n}')">Delete</button>
+        </div></td>
+      </tr>`
+    })
+    $('apps-rows').innerHTML = rows.length ? rows.join('') : '<tr><td colspan="5" class="muted">No apps uploaded yet.</td></tr>'
+  }
+
+  async function loadApps() {
+    try {
+      appsState = await apiFetch('GET', '/api/apps')
+      renderApps()
+      if (logApp) loadLog()
+    } catch (e) { /* ignore */ }
+  }
+
+  async function setAppsEnabled(enabled) {
+    try {
+      await apiFetch('POST', '/api/apps/enabled', { enabled })
+      toast(enabled ? 'Node.js apps enabled' : 'Node.js apps disabled, all apps stopped')
+    } catch (e) { toast('Failed: ' + e.message) }
+    loadApps()
+  }
+
+  async function installRuntime() {
+    try {
+      await apiFetch('POST', '/api/apps/runtime')
+      toast('Downloading Node.js…')
+    } catch (e) { toast('Failed: ' + e.message) }
+    loadApps()
+  }
+
+  async function appAction(name, action, body) {
+    try {
+      await apiFetch('POST', `/api/apps/${encodeURIComponent(name)}/${action}`, body || {})
+      toast(`${name}: ${action === 'show' ? 'showing in kiosk' : action === 'autostart' ? 'autostart saved' : action + ' ok'}`)
+    } catch (e) { toast(`${name}: ${e.message}`) }
+    loadApps()
+  }
+
+  async function setAppHome(name, url) {
+    if (!confirm(`Set ${url} as the kiosk home URL and restart the kiosk?`)) return
+    await appAction(name, 'home')
+    loadSettings()
+  }
+
+  async function deleteApp(name) {
+    if (!confirm(`Delete ${name}? This stops it and removes its files.`)) return
+    try {
+      await apiFetch('DELETE', `/api/apps/${encodeURIComponent(name)}`)
+      toast(`${name} deleted`)
+      if (logApp === name) closeLog()
+    } catch (e) { toast(`${name}: ${e.message}`) }
+    loadApps()
+  }
+
+  function uploadApp() {
+    const file = $('app-file').files[0]
+    if (!file) { toast('Choose a tarball first'); return }
+    const form = new FormData()
+    form.append('file', file)
+    form.append('name', $('app-name').value.trim())
+    form.append('port', $('app-port').value.trim())
+    const bar = $('app-progress'), btn = $('app-upload-btn')
+    bar.style.display = 'block'
+    bar.firstElementChild.style.width = '0'
+    btn.disabled = true
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', '/api/apps')
+    xhr.upload.onprogress = e => { if (e.lengthComputable) bar.firstElementChild.style.width = (100 * e.loaded / e.total) + '%' }
+    xhr.onloadend = () => {
+      bar.style.display = 'none'
+      btn.disabled = false
+      let data = {}
+      try { data = JSON.parse(xhr.responseText) } catch (e) { /* ignore */ }
+      if (xhr.status === 200 && data.ok) {
+        toast(`${data.name} ${data.replaced ? 'replaced' : 'uploaded'} on port ${data.port}, installing…`)
+        $('app-file').value = ''
+        $('app-name').value = ''
+        $('app-port').value = ''
+        openLog(data.name)
+      } else {
+        toast('Upload failed: ' + (data.error || `HTTP ${xhr.status || 'connection lost'}`))
+      }
+      loadApps()
+    }
+    xhr.send(form)
+  }
+
+  function openLog(name) {
+    logApp = name
+    $('app-log-name').textContent = name
+    $('app-log-wrap').style.display = ''
+    loadLog()
+  }
+
+  function closeLog() {
+    logApp = null
+    $('app-log-wrap').style.display = 'none'
+  }
+
+  async function loadLog() {
+    if (!logApp) return
+    try {
+      const r = await apiFetch('GET', `/api/apps/${encodeURIComponent(logApp)}/log`)
+      const box = $('app-log')
+      const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 20
+      box.textContent = r.log
+      if (atBottom) box.scrollTop = box.scrollHeight
+    } catch (e) { $('app-log').textContent = e.message }
+  }
+
   function toast(msg) {
     const el = $('toast')
     el.textContent = msg
@@ -479,7 +748,9 @@ input:focus { border-color: var(--accent2); }
   refresh()
   loadSettings()
   loadKeyboard()
+  loadApps()
   setInterval(refresh, 5000)
+  setInterval(loadApps, 5000)
 </script>
 </body>
 </html>
@@ -558,6 +829,10 @@ def set_screen():
     cfg = read_config()
     cfg['screen_rotation'] = rotation
     write_config(cfg)
+    if is_wpe(cfg):
+        # WPE takes the rotation as a DRM platform parameter at launch: restart the browser
+        restart_avakiosc_service()
+        return jsonify({'ok': True, 'warning': 'Rotation saved, restarting the browser'})
     try:
         apply_rotation(rotation)
     except Exception as e:
@@ -570,7 +845,8 @@ def set_screen():
 def get_keyboard():
     cfg = read_config()
     return jsonify({
-        'enabled': cfg.get('virtual_keyboard', True),
+        'available': not is_wpe(cfg),
+        'enabled': cfg.get('virtual_keyboard', True) and not is_wpe(cfg),
         'running': is_onboard_running()
     })
 
@@ -583,6 +859,8 @@ def set_keyboard():
     if not isinstance(enabled, bool):
         return jsonify({'error': 'enabled must be a boolean'}), 400
     cfg = read_config()
+    if is_wpe(cfg):
+        return jsonify({'error': 'The on-screen keyboard needs X11; not available with the WPE browser engine'}), 400
     cfg['virtual_keyboard'] = enabled
     write_config(cfg)
     if enabled:
@@ -590,6 +868,122 @@ def set_keyboard():
     else:
         stop_onboard()
     return jsonify({'ok': True})
+
+
+# ── Node.js apps ───────────────────────────────────────────────────────────────
+
+def node_apps_enabled():
+    return bool(read_config().get('node_apps_enabled', False))
+
+
+def reserved_ports():
+    cfg = read_config()
+    return {cfg.get('osc_port', 9000), cfg.get('udp_text_port', 9100),
+            cfg.get('web_port', 8080), cfg.get('debug_port', 9222)}
+
+
+nodeapps.configure(node_apps_enabled, reserved_ports)
+nodeapps.init()
+if not node_apps_enabled():
+    try:
+        nodeapps.apply_enabled(False)  # e.g. config.yaml rewritten by the installer: keep apps in line
+    except nodeapps.AppError:
+        pass
+
+
+@app.errorhandler(nodeapps.AppError)
+def app_error(e):
+    return jsonify({'error': str(e)}), 400
+
+
+@app.errorhandler(413)
+def too_large(e):
+    return jsonify({'error': f'Upload too large (max {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)'}), 413
+
+
+@app.route('/api/apps', methods=['GET'])
+@require_auth
+def apps_list():
+    return jsonify({
+        'enabled': node_apps_enabled(),
+        'runtime': nodeapps.runtime_info(),
+        'apps': nodeapps.list_apps(),
+    })
+
+
+@app.route('/api/apps/enabled', methods=['POST'])
+@require_auth
+def apps_set_enabled():
+    body = request.get_json(force=True, silent=True) or {}
+    enabled = body.get('enabled')
+    if not isinstance(enabled, bool):
+        return jsonify({'error': 'enabled must be a boolean'}), 400
+    cfg = read_config()
+    cfg['node_apps_enabled'] = enabled
+    write_config(cfg)
+    nodeapps.apply_enabled(enabled)
+    return jsonify({'ok': True})
+
+
+@app.route('/api/apps/runtime', methods=['POST'])
+@require_auth
+def apps_install_runtime():
+    nodeapps.install_runtime()
+    return jsonify({'ok': True})
+
+
+@app.route('/api/apps', methods=['POST'])
+@require_auth
+def apps_upload():
+    upload = request.files.get('file')
+    if upload is None or not upload.filename:
+        return jsonify({'error': 'No file uploaded'}), 400
+    port = request.form.get('port', '').strip()
+    if port and not port.isdigit():
+        return jsonify({'error': 'Port must be a number'}), 400
+    result = nodeapps.install_upload(upload.stream, upload.filename,
+                                     name=request.form.get('name', '').strip() or None,
+                                     port=int(port) if port else None)
+    return jsonify(dict(result, ok=True))
+
+
+@app.route('/api/apps/<name>/<action>', methods=['POST'])
+@require_auth
+def apps_action(name, action):
+    body = request.get_json(force=True, silent=True) or {}
+    if action == 'start':
+        nodeapps.start(name)
+    elif action == 'stop':
+        nodeapps.stop(name)
+    elif action == 'restart':
+        nodeapps.restart(name)
+    elif action == 'reinstall':
+        nodeapps.reinstall(name)
+    elif action == 'autostart':
+        nodeapps.set_autostart(name, bool(body.get('enabled')))
+    elif action == 'show':
+        send_osc('goto', nodeapps.url(name))
+    elif action == 'home':
+        cfg = read_config()
+        cfg['start_url'] = nodeapps.url(name)
+        write_config(cfg)
+        restart_avakiosc_service()
+    else:
+        return jsonify({'error': f'Unknown action: {action}'}), 400
+    return jsonify({'ok': True})
+
+
+@app.route('/api/apps/<name>', methods=['DELETE'])
+@require_auth
+def apps_delete(name):
+    nodeapps.delete(name)
+    return jsonify({'ok': True})
+
+
+@app.route('/api/apps/<name>/log', methods=['GET'])
+@require_auth
+def apps_log(name):
+    return jsonify({'log': nodeapps.log(name)})
 
 
 if __name__ == '__main__':

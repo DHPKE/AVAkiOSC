@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # setup-avakiosc.sh
 # Run as root on Debian 12/13 (or Debian-derived) to install AVAkiOSC.
-# Usage: sudo ./setup-avakiosc.sh
+# Usage: sudo ./setup-avakiosc.sh [options]
+#   (no option)    install: checks the hardware, asks once, then installs
+#   --yes          do not ask
+#   --appliance    leave time zone, locale, time sync and automatic updates alone and install
+#                  only what the chosen browser needs (devices like the AMX Enzo)
+#   --detect-only  only print the hardware check and browser choice
+#   --update       replace the app and service files with the latest ones; settings are kept
+#   --uninstall    remove everything the install added and restore everything it changed
+# An install that fails part-way undoes itself.
 set -euo pipefail
 
 # Configurable defaults (can be overridden via env or edited after install)
@@ -16,169 +24,523 @@ WEBADMIN_BIND="${WEBADMIN_BIND:-0.0.0.0}"
 WEBADMIN_PORT="${WEBADMIN_PORT:-8080}"
 WEBADMIN_USER="${WEBADMIN_USER:-admin}"
 WEBADMIN_PASS="${WEBADMIN_PASS:-changeme}"
+# Node.js runtime (node + npm) for uploading Node.js apps via the WebAdmin. Set to "no" to skip;
+# it can still be installed later from the WebAdmin. NODE_MAJOR overrides the LTS line (24, or 22 on armv7).
+INSTALL_NODEJS="${INSTALL_NODEJS:-yes}"
+NODE_MAJOR="${NODE_MAJOR:-}"
+# Browser engine: auto (pick from the hardware check below), chromium, chrome or wpe
+BROWSER_ENGINE="${BROWSER_ENGINE:-auto}"
+# Install even when no display output is detected (e.g. a monitor-less build box)
+FORCE_INSTALL="${FORCE_INSTALL:-no}"
 CHROME_DEB_URL="https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
 VENV_DIR="/opt/avakiosc/venv"
 SERVICE_USER="${KIOSK_USER}"
 CONFIG_FILE="/etc/avakiosc/config.yaml"
 
-echo "AVAkiOSC installer"
-echo "This will create a kiosk user '${KIOSK_USER}', install Chromium (or Chrome fallback),"
-echo "and deploy the AVAkiOSC services (OSC, UDP text, WebAdmin)."
-read -rp "Continue? [y/N] " answer
-if [[ "${answer,,}" != "y" ]]; then
-  echo "Aborted."
-  exit 1
-fi
+# ── Display & browser capability detection ────────────────────────────────────
+# Decides, from plain sysfs/procfs facts, whether this machine can show a browser-rendered
+# page and which browser engine runs best on it. Deterministic: same hardware, same answer.
+#
+#   chromium  Chromium on X11 (full feature set: CDP control, on-screen keyboard, xrandr)
+#             - "gpu" profile when a 3D-capable GPU driver is present, "software" otherwise
+#             - "+lowmem" flags below LOW_MEM_MB of RAM
+#   chrome    Google Chrome .deb on X11 (amd64 only, used when Chromium is not installable)
+#   wpe       WPE WebKit (cog) drawing straight to DRM/KMS, no X server at all. Much lighter;
+#             preferred on 32-bit ARM SoCs and low-RAM boards that have a GPU (i.MX6, RPi 3...).
+#             No on-screen keyboard (onboard needs X11).
+#
+# AVK_SYS, AVK_DEV, AVK_ARCH, AVK_MEM_MB, AVK_CORES, AVK_APT_CHROMIUM, AVK_APT_COG only exist
+# to test this logic against other hardware; leave them unset.
+SYS_ROOT="${AVK_SYS:-/sys}"
+DEV_ROOT="${AVK_DEV:-/dev}"
+LOW_MEM_MB=1536
+# DRM drivers whose render node gives working 3D acceleration through Mesa
+ACCEL_DRIVERS=" i915 xe amdgpu radeon nouveau vc4 v3d etnaviv lima panfrost panthor msm virtio_gpu vmwgfx "
+# ...of those, the ones where Chromium's GPU blocklist is needlessly cautious; force GPU raster there
+CHROMIUM_FORCE_GPU_DRIVERS=" i915 xe amdgpu v3d vc4 panfrost "
+CHROMIUM_BASE_FLAGS="--no-first-run --disable-infobars --noerrdialogs --disable-session-crashed-bubble --kiosk --start-maximized --force-renderer-accessibility --remote-debugging-port={debug}"
+CHROMIUM_LOWMEM_FLAGS="--renderer-process-limit=2 --disable-site-isolation-trials --disk-cache-size=52428800 --disable-features=Translate,MediaRouter"
+WPE_PACKAGES="cog dbus-user-session libgl1-mesa-dri libegl-mesa0 libgbm1 gstreamer1.0-plugins-base gstreamer1.0-plugins-good"
 
-# Update & base deps
-apt update
-DEBIAN_FRONTEND=noninteractive apt install -y --no-install-recommends \
-  xserver-xorg xserver-xorg-legacy xinit openbox x11-xserver-utils fonts-dejavu-core unclutter \
-  ca-certificates wget curl gnupg lsb-release sudo dbus-x11 python3 python3-venv \
-  build-essential xdotool x11-utils xinput onboard at-spi2-core dconf-cli xprintidle \
-  unattended-upgrades
+driver_of() {  # driver name behind a /sys/class/drm entry, or nothing
+  local link
+  link="$(readlink -f "$1/device/driver" 2>/dev/null || true)"
+  if [ -n "$link" ]; then basename "$link"; fi
+}
 
-# Explicitly configure NTP time sync (instead of relying on commented-out defaults)
-mkdir -p /etc/systemd/timesyncd.conf.d
-cat > /etc/systemd/timesyncd.conf.d/avakiosc.conf <<'TIMESYNC'
+probe_hardware() {
+  HW_ARCH="${AVK_ARCH:-$(dpkg --print-architecture 2>/dev/null || uname -m)}"
+  HW_MEM_MB="${AVK_MEM_MB:-$(( $(awk '/^MemTotal:/{print $2}' /proc/meminfo) / 1024 ))}"
+  HW_CORES="${AVK_CORES:-$(nproc)}"
+  HW_CONNECTORS=0
+  HW_CONNECTED=0
+  HW_OUTPUTS=""
+  local status name entry drv
+  for status in "$SYS_ROOT"/class/drm/card*-*/status; do
+    [ -e "$status" ] || continue
+    HW_CONNECTORS=$((HW_CONNECTORS + 1))
+    if [ "$(cat "$status" 2>/dev/null)" = "connected" ]; then
+      HW_CONNECTED=$((HW_CONNECTED + 1))
+      name="$(basename "$(dirname "$status")")"
+      HW_OUTPUTS="${HW_OUTPUTS:+$HW_OUTPUTS }${name#card*-}"
+    fi
+  done
+  HW_FRAMEBUFFER=no
+  if [ -e "$DEV_ROOT/fb0" ]; then HW_FRAMEBUFFER=yes; fi
+  HW_DRM_DRIVERS=""
+  for entry in "$SYS_ROOT"/class/drm/card[0-9]*; do
+    case "$(basename "$entry")" in *-*) continue ;; esac
+    [ -e "$entry" ] || continue
+    drv="$(driver_of "$entry")"
+    case " $HW_DRM_DRIVERS " in *" ${drv:-?} "*) ;; *) HW_DRM_DRIVERS="${HW_DRM_DRIVERS:+$HW_DRM_DRIVERS }${drv:-?}" ;; esac
+  done
+  HW_GPU_DRIVER=""
+  for entry in "$SYS_ROOT"/class/drm/renderD*; do
+    [ -e "$entry" ] || continue
+    drv="$(driver_of "$entry")"
+    case "$ACCEL_DRIVERS" in *" $drv "*) HW_GPU_DRIVER="$drv"; break ;; esac
+  done
+  HW_GPU_ACCEL=no
+  if [ -n "$HW_GPU_DRIVER" ]; then HW_GPU_ACCEL=yes; fi
+
+  if [ "$HW_CONNECTED" -gt 0 ]; then
+    HW_DISPLAY=connected
+  elif [ "$HW_CONNECTORS" -gt 0 ]; then
+    HW_DISPLAY=no-monitor
+  elif [ "$HW_FRAMEBUFFER" = yes ]; then
+    HW_DISPLAY=framebuffer-only
+  else
+    HW_DISPLAY=none
+  fi
+}
+
+apt_has() {  # package has an install candidate for this machine's architecture
+  local candidate
+  candidate="$(apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/{print $2; exit}')"
+  [ -n "$candidate" ] && [ "$candidate" != "(none)" ]
+}
+
+can_chromium() { if [ -n "${AVK_APT_CHROMIUM:-}" ]; then [ "$AVK_APT_CHROMIUM" = yes ]; else apt_has chromium; fi; }
+can_chrome()   { [ "$HW_ARCH" = amd64 ]; }
+can_wpe() {      # cog needs real DRM/KMS outputs and an EGL-capable GPU
+  [ "$HW_CONNECTORS" -gt 0 ] && [ "$HW_GPU_ACCEL" = yes ] || return 1
+  if [ -n "${AVK_APT_COG:-}" ]; then [ "$AVK_APT_COG" = yes ]; else apt_has cog; fi
+}
+
+add_engine() {
+  case " $ENGINE_CANDIDATES " in *" $1 "*) ;; *) ENGINE_CANDIDATES="${ENGINE_CANDIDATES:+$ENGINE_CANDIDATES }$1" ;; esac
+}
+
+choose_engine() {  # sets ENGINE_CANDIDATES (best first) and ENGINE_REASON
+  ENGINE_CANDIDATES=""
+  ENGINE_REASON=""
+  if [ "$BROWSER_ENGINE" != auto ]; then
+    add_engine "$BROWSER_ENGINE"
+    ENGINE_REASON="BROWSER_ENGINE=${BROWSER_ENGINE} was set explicitly"
+    return 0
+  fi
+  if can_wpe; then
+    case "$HW_ARCH" in
+      armhf|armel)
+        add_engine wpe
+        ENGINE_REASON="32-bit ARM SoC (GPU driver ${HW_GPU_DRIVER}): WPE WebKit on DRM/KMS (no X server) is far lighter than Chromium" ;;
+    esac
+    if [ -z "$ENGINE_CANDIDATES" ] && [ "$HW_MEM_MB" -lt "$LOW_MEM_MB" ]; then
+      add_engine wpe
+      ENGINE_REASON="only ${HW_MEM_MB} MB RAM (GPU driver ${HW_GPU_DRIVER}): WPE WebKit needs a fraction of Chromium's memory"
+    fi
+  fi
+  if can_chromium; then
+    add_engine chromium
+    if [ -z "$ENGINE_REASON" ]; then
+      if [ "$HW_GPU_ACCEL" = yes ]; then
+        ENGINE_REASON="Chromium with GPU acceleration (${HW_GPU_DRIVER})"
+      else
+        ENGINE_REASON="no 3D-capable GPU driver found: Chromium with software rendering"
+      fi
+      if [ "$HW_MEM_MB" -lt "$LOW_MEM_MB" ]; then ENGINE_REASON="${ENGINE_REASON}, low-memory settings (${HW_MEM_MB} MB RAM)"; fi
+    fi
+  fi
+  if can_chrome; then
+    add_engine chrome
+    if [ -z "$ENGINE_REASON" ]; then ENGINE_REASON="Chromium is not installable here: Google Chrome (amd64)"; fi
+  fi
+  if can_wpe; then
+    add_engine wpe
+    if [ -z "$ENGINE_REASON" ]; then ENGINE_REASON="Chromium is not available for ${HW_ARCH}: WPE WebKit"; fi
+  fi
+  if [ -z "$ENGINE_CANDIDATES" ]; then
+    ENGINE_REASON="no browser engine is available for ${HW_ARCH} on this hardware"
+  fi
+}
+
+chromium_profile() {  # sets BROWSER_PROFILE and CHROMIUM_FLAGS for this hardware
+  CHROMIUM_FLAGS="$CHROMIUM_BASE_FLAGS"
+  if [ "$HW_GPU_ACCEL" = yes ]; then
+    BROWSER_PROFILE=gpu
+    case "$CHROMIUM_FORCE_GPU_DRIVERS" in
+      *" $HW_GPU_DRIVER "*) CHROMIUM_FLAGS="$CHROMIUM_FLAGS --ignore-gpu-blocklist --enable-gpu-rasterization" ;;
+    esac
+  else
+    BROWSER_PROFILE=software
+    CHROMIUM_FLAGS="$CHROMIUM_FLAGS --disable-gpu"
+  fi
+  if [ "$HW_MEM_MB" -lt "$LOW_MEM_MB" ]; then
+    BROWSER_PROFILE="${BROWSER_PROFILE}+lowmem"
+    CHROMIUM_FLAGS="$CHROMIUM_FLAGS $CHROMIUM_LOWMEM_FLAGS"
+  fi
+}
+
+print_hardware_report() {
+  echo "Hardware check"
+  echo "  Architecture : ${HW_ARCH} (${HW_CORES} cores, ${HW_MEM_MB} MB RAM)"
+  echo "  Display      : ${HW_DISPLAY} (${HW_CONNECTED}/${HW_CONNECTORS} outputs connected${HW_OUTPUTS:+: $HW_OUTPUTS}, framebuffer: ${HW_FRAMEBUFFER})"
+  echo "  DRM drivers  : ${HW_DRM_DRIVERS:-none}"
+  echo "  GPU 3D accel : ${HW_GPU_ACCEL}${HW_GPU_DRIVER:+ ($HW_GPU_DRIVER)}"
+  echo "  Browser      : ${ENGINE_CANDIDATES:-none} (first that installs and passes the render test wins)"
+  echo "  Why          : ${ENGINE_REASON}"
+}
+
+check_display_or_exit() {
+  case "$HW_DISPLAY" in
+    none)
+      echo "ERROR: this machine has no display output (no DRM/KMS connectors, no /dev/fb0)," >&2
+      echo "so a kiosk browser cannot show anything here. Set FORCE_INSTALL=yes to install anyway." >&2
+      [ "$FORCE_INSTALL" = yes ] || exit 2 ;;
+    no-monitor)
+      echo "NOTE: display outputs exist but no monitor is connected right now; connect one before rebooting." ;;
+    framebuffer-only)
+      echo "NOTE: only a legacy framebuffer (/dev/fb0), no DRM/KMS: Xorg's fbdev driver with software rendering will be used." ;;
+  esac
+  if [ -z "$ENGINE_CANDIDATES" ]; then
+    echo "ERROR: ${ENGINE_REASON}." >&2
+    exit 2
+  fi
+}
+
+install_engine() {  # $1 = chromium|chrome|wpe; sets BROWSER_BIN
+  case "$1" in
+    chromium)
+      DEBIAN_FRONTEND=noninteractive apt install -y --no-install-recommends chromium || return 1
+      BROWSER_BIN=chromium ;;
+    chrome)
+      can_chrome || { echo "Google Chrome is only available for amd64." >&2; return 1; }
+      local tmpdeb
+      tmpdeb="$(mktemp --suffix=.deb)"
+      if ! wget -O "${tmpdeb}" "${CHROME_DEB_URL}" || ! DEBIAN_FRONTEND=noninteractive apt install -y "${tmpdeb}"; then
+        rm -f "${tmpdeb}"
+        return 1
+      fi
+      rm -f "${tmpdeb}"
+      BROWSER_BIN=google-chrome-stable ;;
+    wpe)
+      # shellcheck disable=SC2086
+      DEBIAN_FRONTEND=noninteractive apt install -y --no-install-recommends ${WPE_PACKAGES} || return 1
+      BROWSER_BIN=cog ;;
+    *)
+      echo "Unknown browser engine: $1 (use auto, chromium, chrome or wpe)" >&2
+      return 1 ;;
+  esac
+}
+
+render_test() {  # $1 = engine: really render a page with the installed browser, as the kiosk user
+  local dir rc page bin
+  dir="$(mktemp -d)"
+  chown "${KIOSK_USER}:" "$dir"
+  page='data:text/html,<body style="background:%23128FCF;color:white"><h1>AVAkiOSC render test</h1></body>'
+  echo "Render test: $1 ..."
+  if [ "$1" = wpe ]; then
+    # Headless WPE renders through EGL like the real DRM session; a crash or missing GPU
+    # userspace makes cog exit early, while a working engine keeps running until the timeout.
+    rc=0
+    timeout 20 sudo -u "${KIOSK_USER}" -H "$(command -v dbus-run-session || echo dbus-run-session)" -- \
+      "$(command -v cog || echo cog)" --platform=headless "$page" >"$dir/log" 2>&1 || rc=$?
+    if [ "$rc" -eq 124 ]; then rm -rf "$dir"; echo "Render test passed (cog kept rendering for 20 s)."; return 0; fi
+  else
+    bin="$(command -v "${BROWSER_BIN}" || echo "${BROWSER_BIN}")"
+    if timeout 120 sudo -u "${KIOSK_USER}" -H "$bin" --headless=new --disable-gpu --no-first-run \
+         --user-data-dir="$dir/profile" --window-size=800,600 --screenshot="$dir/shot.png" "$page" >"$dir/log" 2>&1 \
+       && [ -s "$dir/shot.png" ] && head -c 8 "$dir/shot.png" | grep -q PNG; then
+      rm -rf "$dir"
+      echo "Render test passed (page rendered to a screenshot)."
+      return 0
+    fi
+  fi
+  echo "Render test FAILED for $1. Last output:" >&2
+  tail -n 15 "$dir/log" >&2 || true
+  rm -rf "$dir"
+  return 1
+}
+
+# ── Install record (exact uninstall) ──────────────────────────────────────────
+# Before the installer adds or changes anything, it writes it down in STATE_DIR:
+#   created / created-dirs    paths that did not exist: removed again (parent dirs only when empty)
+#   modified + backup/        paths that existed: put back from the backup
+#   pkgs-before, auto-before  installed packages and their auto/manual marks before the install
+#   users-before, groups-before  accounts, to drop the ones package scripts add
+#   fs-before.*               file list and /etc checksums, for the leftover check after an uninstall
+# --uninstall (and a failed install) undo everything from this record.
+STATE_DIR="${AVK_STATE_DIR:-/var/lib/avakiosc-install}"
+REPO_RAW="${AVK_REPO_RAW:-https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main}"
+UNIT_SRC="packaging/systemd"
+INSTALLER_SRC="scripts/setup-avakiosc.sh"
+APP_FILES="app/avakiosc.py app/webadmin.py app/screensaver.html app/nodeapps.py app/install-node.sh electron/webadmin/pke-logo.svg"
+BASE_PACKAGES="ca-certificates wget curl sudo dbus fonts-dejavu-core python3 python3-venv python3-yaml python3-flask python3-requests python3-websocket python3-click"
+# Chromium/Chrome need an X session; WPE does not
+X_PACKAGES="xserver-xorg xserver-xorg-legacy xinit openbox x11-xserver-utils unclutter xdotool x11-utils xinput onboard at-spi2-core dconf-cli xprintidle dbus-x11"
+# System-wide extras of a dedicated kiosk PC; left out with --appliance
+SYSTEM_PACKAGES="build-essential unattended-upgrades"
+# Paths that change on any running system (package lists, logs, caches): not part of the leftover check
+SNAPSHOT_PRUNE='^/(proc|sys|dev|run|tmp|var/tmp|mnt|media|lost\+found)(/|$)|^/var/(log|cache/apt|cache/debconf|cache/ldconfig|lib/apt|lib/dpkg|lib/ucf|lib/systemd|backups)(/|$)'
+VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-150}"
+
+log_step() { echo; echo "==> $*"; }
+
+installed_pkgs() {
+  dpkg-query -W -f='${db:Status-Status} ${Package}\n' 2>/dev/null | awk '$1 == "installed" { print $2 }' | LC_ALL=C sort -u
+}
+
+fs_snapshot() {  # $1 = file prefix: list of paths on the root filesystem, checksums of /etc
+  find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /tmp \) -prune -o -print 2>/dev/null \
+    | grep -v -E "$SNAPSHOT_PRUNE" | grep -v -E "^${STATE_DIR}(/|\$)" | LC_ALL=C sort > "$1.paths"
+  find /etc -xdev -type f -print0 2>/dev/null | LC_ALL=C sort -z | xargs -0 md5sum 2>/dev/null > "$1.etc"
+}
+
+record_begin() {
+  mkdir -p "$STATE_DIR/backup"
+  chmod 700 "$STATE_DIR"
+  : > "$STATE_DIR/created"; : > "$STATE_DIR/created-dirs"; : > "$STATE_DIR/modified"
+  installed_pkgs > "$STATE_DIR/pkgs-before"
+  apt-mark showauto 2>/dev/null | LC_ALL=C sort -u > "$STATE_DIR/auto-before"
+  cut -d: -f1 /etc/passwd | LC_ALL=C sort > "$STATE_DIR/users-before"
+  cut -d: -f1 /etc/group | LC_ALL=C sort > "$STATE_DIR/groups-before"
+  echo "${APPLIANCE}" > "$STATE_DIR/appliance"
+  # ucf (config files of some packages) keeps rotating backups of its registry
+  for f in /var/lib/ucf/hashfile.{1..6} /var/lib/ucf/registry.{1..6}; do track "$f"; done
+  fs_snapshot "$STATE_DIR/fs-before"
+}
+
+tracked() { grep -qxF "$1" "$STATE_DIR/created" "$STATE_DIR/created-dirs" "$STATE_DIR/modified" 2>/dev/null; }
+
+track() {  # $1 = path about to be created or changed
+  local p="$1" parent
+  case "$p" in /?*) ;; *) echo "track: not an absolute path: $p" >&2; return 1 ;; esac
+  if [ ! -d "$STATE_DIR" ] || tracked "$p"; then return 0; fi
+  if [ -e "$p" ] || [ -L "$p" ]; then
+    mkdir -p "$STATE_DIR/backup$(dirname "$p")"
+    cp -a "$p" "$STATE_DIR/backup$p"
+    echo "$p" >> "$STATE_DIR/modified"
+  else
+    parent="$(dirname "$p")"
+    track_parent "$parent"
+    echo "$p" >> "$STATE_DIR/created"
+  fi
+}
+
+track_parent() {  # missing parent dirs are recorded outermost first and only removed when empty
+  local d="$1"
+  if [ -e "$d" ] || tracked "$d"; then return 0; fi
+  track_parent "$(dirname "$d")"
+  echo "$d" >> "$STATE_DIR/created-dirs"
+}
+
+put() {  # put PATH MODE [OWNER] < content
+  track "$1"
+  mkdir -p "$(dirname "$1")"
+  cat > "$1"
+  chmod "$2" "$1"
+  if [ -n "${3:-}" ]; then chown "$3" "$1"; fi
+}
+
+tmkdir() {  # a directory of our own (removed with its content on uninstall)
+  if [ -d "$1" ]; then return 0; fi
+  track "$1"
+  mkdir -p "$1"
+}
+
+fetch() {  # fetch REPO_PATH DEST
+  wget -q --tries=3 --timeout=60 -O "$2" "${REPO_RAW}/$1"
+}
+
+apt_install() {
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"
+}
+
+purge_added() {  # $1 = file of package names: purge those still installed that nothing else needs
+  local list remove keep units
+  list="$(installed_pkgs | LC_ALL=C comm -12 - <(LC_ALL=C sort -u "$1"))"
+  if [ -z "$list" ]; then return 0; fi
+  # shellcheck disable=SC2086
+  apt-mark auto $list >/dev/null
+  # Only hard dependencies count: a package that something merely recommends is removed too
+  # (minimal systems such as the Enzo image install without recommends).
+  remove="$(apt-get -s -o APT::AutoRemove::RecommendsImportant=false -o APT::AutoRemove::SuggestsImportant=false \
+            autoremove 2>/dev/null | awk '/^Remv /{ print $2 }' | LC_ALL=C sort -u \
+            | LC_ALL=C comm -12 - <(echo "$list" | LC_ALL=C sort -u))"
+  keep="$(echo "$list" | LC_ALL=C comm -23 - <(echo "$remove" | LC_ALL=C sort -u) | tr '\n' ' ')"
+  if [ -n "$remove" ]; then
+    # Stop their services first: some packages leave them running from deleted files
+    # shellcheck disable=SC2086
+    units="$(dpkg -L $remove 2>/dev/null | grep -E '^(/usr)?/lib/systemd/system/[^/]+\.(service|socket|timer)$' | xargs -r -n1 basename | sort -u)"
+    # shellcheck disable=SC2086
+    if [ -n "$units" ]; then systemctl stop $units 2>/dev/null; fi
+    # shellcheck disable=SC2086
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y $remove
+  fi
+  if [ -n "${keep// /}" ]; then
+    echo "Kept (other installed software needs them): ${keep}"
+  fi
+}
+
+# ── Display output check ──────────────────────────────────────────────────────
+scanout_owners() {  # names of the processes whose framebuffers are shown on an active display pipe
+  local st
+  for st in /sys/kernel/debug/dri/*/state; do
+    [ -r "$st" ] || continue
+    awk '/^plane\[/ { crtc = "" }
+         /^[ \t]+crtc=/ { crtc = $0 }
+         /allocated by = / { if (crtc != "" && crtc !~ /\(null\)/) { sub(/.*allocated by = /, ""); print } }' "$st"
+  done
+}
+
+verify_output() {  # $1 = engine: wait until the browser's own frames are on the HDMI/display output
+  local owner=cog mounted=no i pid since=0
+  [ "$1" = wpe ] || owner=Xorg
+  if [ ! -d /sys/kernel/debug/dri ] && mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null; then mounted=yes; fi
+  echo "On-screen check: waiting up to ${VERIFY_TIMEOUT} s for ${owner} frames on ${HW_OUTPUTS:-the display} ..."
+  for i in $(seq 1 "$VERIFY_TIMEOUT"); do
+    if [ -d /sys/kernel/debug/dri ]; then
+      if scanout_owners | grep -qx "$owner"; then
+        sleep 5   # still there a moment later (no crash right after the first frame)
+        if scanout_owners | grep -qx "$owner"; then
+          echo "On-screen check passed after ${i} s: the display shows frames from ${owner} ($(scanout_owners | sort -u | tr '\n' ' '))."
+          [ "$mounted" = no ] || umount /sys/kernel/debug 2>/dev/null || true
+          return 0
+        fi
+      fi
+    else
+      # no kernel debugfs: the browser must hold the display device open and keep running for 20 s
+      pid="$(pgrep -xo "$owner" || true)"
+      if [ -n "$pid" ] && ls -l "/proc/$pid/fd" 2>/dev/null | grep -q '/dev/dri/card'; then
+        [ "$since" -gt 0 ] || since=$i
+        if [ $((i - since)) -ge 20 ]; then
+          echo "On-screen check passed: ${owner} drives the display device (kernel debugfs is not available, so the frames themselves were not inspected)."
+          return 0
+        fi
+      else
+        since=0
+      fi
+    fi
+    sleep 1
+  done
+  [ "$mounted" = no ] || umount /sys/kernel/debug 2>/dev/null || true
+  echo "On-screen check FAILED: no ${owner} frames on the display after ${VERIFY_TIMEOUT} s." >&2
+  journalctl -u avakiosc.service -n 25 --no-pager 2>/dev/null >&2 || true
+  return 1
+}
+
+# ── Install steps ─────────────────────────────────────────────────────────────
+configure_system() {  # time sync, time zone, locale, automatic updates: dedicated kiosk PCs only
+  log_step "System settings (time sync, time zone ${SYSTEM_TIMEZONE}, locale ${SYSTEM_LOCALE})"
+  # shellcheck disable=SC2086
+  apt_install ${SYSTEM_PACKAGES}
+  tmkdir /etc/systemd/timesyncd.conf.d
+  put /etc/systemd/timesyncd.conf.d/avakiosc.conf 0644 <<'TIMESYNC'
 [Time]
 NTP=0.debian.pool.ntp.org 1.debian.pool.ntp.org 2.debian.pool.ntp.org 3.debian.pool.ntp.org
 FallbackNTP=pool.ntp.org
 TIMESYNC
-systemctl restart systemd-timesyncd || true
+  systemctl restart systemd-timesyncd 2>/dev/null || true
+  track /etc/localtime; track /etc/timezone
+  timedatectl set-timezone "${SYSTEM_TIMEZONE}" || true
+  track /etc/locale.gen; track /etc/default/locale; track /usr/lib/locale/locale-archive
+  sed -i "s/^# *${SYSTEM_LOCALE} UTF-8/${SYSTEM_LOCALE} UTF-8/" /etc/locale.gen || true
+  grep -q "^${SYSTEM_LOCALE}" /etc/locale.gen || echo "${SYSTEM_LOCALE} UTF-8" >> /etc/locale.gen
+  locale-gen || true
+  update-locale LANG="${SYSTEM_LOCALE}" LC_TIME="${SYSTEM_LOCALE}" || true
+}
 
-# Set timezone and locale (24h time format)
-timedatectl set-timezone "${SYSTEM_TIMEZONE}" || true
-sed -i "s/^# *${SYSTEM_LOCALE} UTF-8/${SYSTEM_LOCALE} UTF-8/" /etc/locale.gen || true
-grep -q "^${SYSTEM_LOCALE}" /etc/locale.gen || echo "${SYSTEM_LOCALE} UTF-8" >> /etc/locale.gen
-locale-gen || true
-update-locale LANG="${SYSTEM_LOCALE}" LC_TIME="${SYSTEM_LOCALE}" || true
+setup_user() {
+  local grp
+  # useradd/usermod rewrite the account files and leave the old ones as *- backups
+  for f in /etc/passwd- /etc/group- /etc/shadow- /etc/gshadow- /etc/subuid- /etc/subgid-; do track "$f"; done
+  if ! id -u "${KIOSK_USER}" >/dev/null 2>&1; then
+    # The password stays locked: tty1 autologin needs none, and nobody can log in as this user.
+    useradd -m -s /bin/bash "${KIOSK_USER}"
+    echo yes > "$STATE_DIR/user-created"
+  fi
+  # GPU, display and input devices (WPE on DRM/KMS, its idle detection)
+  for grp in video render input; do
+    getent group "$grp" >/dev/null || continue
+    if id -nG "${KIOSK_USER}" | tr ' ' '\n' | grep -qx "$grp"; then continue; fi
+    usermod -aG "$grp" "${KIOSK_USER}"
+    echo "$grp" >> "$STATE_DIR/groups-added"
+  done
+  # The only root action the kiosk user may take: the WebAdmin restarts the browser service.
+  put "/etc/sudoers.d/${KIOSK_USER}-limited" 0440 root:root <<SUDO
+${KIOSK_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart avakiosc.service, /usr/bin/systemctl restart avakiosc-webadmin.service, /bin/systemctl restart avakiosc.service, /bin/systemctl restart avakiosc-webadmin.service
+SUDO
+  visudo -cf "/etc/sudoers.d/${KIOSK_USER}-limited" >/dev/null
+}
 
-# xserver-xorg-legacy provides the setuid Xorg.wrap needed so a non-logind
-# xinit session (autologin + .bash_profile) can access the VT/console.
-cat > /etc/X11/Xwrapper.config <<'XWRAP'
-allowed_users=anybody
-needs_root_rights=yes
-XWRAP
+setup_app() {
+  local f home
+  home="$(getent passwd "${KIOSK_USER}" | cut -d: -f6)"
+  log_step "AVAkiOSC app files"
+  tmkdir /opt/avakiosc
+  mkdir -p /opt/avakiosc/app /opt/avakiosc/apps
+  for f in ${APP_FILES}; do fetch "$f" "/opt/avakiosc/app/${f##*/}"; done
+  chmod 755 /opt/avakiosc/app/avakiosc.py /opt/avakiosc/app/webadmin.py /opt/avakiosc/app/install-node.sh
 
-# Pre-configure the onboard virtual keyboard to auto-show on focused text fields (via AT-SPI).
-# Written as a system default (no live D-Bus session required at install time).
-# The 'user' profile must explicitly chain in the 'local' system database, otherwise
-# a minimal Debian install (no full desktop session) ignores /etc/dconf/db/local.d entirely.
-mkdir -p /etc/dconf/profile
-cat > /etc/dconf/profile/user <<'DPROFILE'
-user-db:user
-system-db:local
-DPROFILE
-mkdir -p /etc/dconf/db/local.d
-cat > /etc/dconf/db/local.d/01-onboard <<'DCONF'
-[org/onboard/auto-show]
-enabled=true
+  log_step "Python environment"
+  # Flask, PyYAML, requests, websocket-client and click come from Debian (nothing to compile);
+  # only the two small pure-Python packages that Debian lacks come from PyPI.
+  python3 -m venv --system-site-packages "${VENV_DIR}"
+  "${VENV_DIR}/bin/pip" install --no-cache-dir --disable-pip-version-check -q python-osc pychrome
+  chown -R "${SERVICE_USER}:${SERVICE_USER}" /opt/avakiosc
 
-[org/onboard/window]
-docking-enabled=true
-docking-edge='bottom'
-DCONF
-dconf update || true
-
-# python3-distutils was removed from Debian repos for Python >= 3.12 (Debian 13/trixie);
-# it is only needed as a build-time shim, so install it if available and ignore failure otherwise.
-DEBIAN_FRONTEND=noninteractive apt install -y --no-install-recommends python3-distutils || true
-
-# Attempt to install chromium from apt without pulling snap
-CHROMIUM_OK=true
-if apt -y install --no-install-recommends chromium; then
-  echo "Chromium installed from apt."
-else
-  CHROMIUM_OK=false
+  # Node.js apps run as systemd user services of the kiosk user; lingering keeps that user
+  # manager (and its D-Bus session bus, used by WPE) running from boot.
+  track "/var/lib/systemd/linger/${KIOSK_USER}"
+  loginctl enable-linger "${KIOSK_USER}" || true
+  if [ "${INSTALL_NODEJS}" = "yes" ]; then
+    log_step "Node.js runtime for Node.js apps"
+    sudo -u "${SERVICE_USER}" -H env NODE_MAJOR="${NODE_MAJOR}" NODE_PREFIX=/opt/avakiosc/node \
+      bash /opt/avakiosc/app/install-node.sh \
+      || echo "WARNING: Node.js install failed; retry later from the WebAdmin (Node.js Apps card)."
+  fi
+  put /etc/profile.d/avakiosc-node.sh 0644 <<'NODEPATH'
+# node / npm / npx from the AVAkiOSC Node.js runtime
+if [ -d /opt/avakiosc/node/bin ]; then
+  PATH="/opt/avakiosc/node/bin:$PATH"
 fi
+NODEPATH
 
-if [ "${CHROMIUM_OK}" = "false" ]; then
-  echo "Falling back to Google Chrome .deb (non-snap)."
-  tmpdeb="$(mktemp --suffix=.deb)"
-  wget -O "${tmpdeb}" "${CHROME_DEB_URL}"
-  apt install -y "${tmpdeb}" || { echo "Failed to install Chrome"; rm -f "${tmpdeb}"; exit 1; }
-  rm -f "${tmpdeb}"
-fi
+  # avakiosc.py runs as SERVICE_USER and logs here; the file must exist and be writable
+  put /var/log/avakiosc.log 0644 "${SERVICE_USER}:${SERVICE_USER}" </dev/null
 
-# Create kiosk user (if missing)
-if ! id -u "${KIOSK_USER}" >/dev/null 2>&1; then
-  useradd -m -s /bin/bash -G sudo "${KIOSK_USER}"
-  passwd -d "${KIOSK_USER}" || true
-  echo "${KIOSK_USER} ALL=(ALL) NOPASSWD: /bin/systemctl restart avakiosc.service, /bin/systemctl restart avakiosc-webadmin.service" > /etc/sudoers.d/${KIOSK_USER}-limited || true
-fi
+  log_step "Services and console autologin"
+  track /etc/systemd/system/avakiosc.service
+  fetch "${UNIT_SRC}/avakiosc.service" /etc/systemd/system/avakiosc.service
+  track /etc/systemd/system/avakiosc-webadmin.service
+  fetch "${UNIT_SRC}/avakiosc-webadmin.service" /etc/systemd/system/avakiosc-webadmin.service
+  track /etc/systemd/system/multi-user.target.wants/avakiosc.service
+  track /etc/systemd/system/multi-user.target.wants/avakiosc-webadmin.service
 
-# Create directories
-mkdir -p /opt/avakiosc
-chown -R "${SERVICE_USER}:${SERVICE_USER}" /opt/avakiosc
-
-# Create python venv and install python deps
-python3 -m venv "${VENV_DIR}"
-"${VENV_DIR}/bin/pip" install --upgrade pip
-"${VENV_DIR}/bin/pip" install python-osc pychrome flask pyyaml websocket-client
-
-# Place application files (avakiosc service and webadmin)
-install -o "${SERVICE_USER}" -m 755 -d /opt/avakiosc/app
-
-# Download app files from repository
-wget -O /opt/avakiosc/app/avakiosc.py https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/app/avakiosc.py
-wget -O /opt/avakiosc/app/webadmin.py https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/app/webadmin.py
-wget -O /opt/avakiosc/app/pke-logo.svg https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/electron/webadmin/pke-logo.svg
-wget -O /opt/avakiosc/app/screensaver.html https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/app/screensaver.html
-
-chmod 755 /opt/avakiosc/app/avakiosc.py
-chmod 755 /opt/avakiosc/app/webadmin.py
-chown -R "${SERVICE_USER}:${SERVICE_USER}" /opt/avakiosc
-
-# avakiosc.py runs as SERVICE_USER and logs to /var/log/avakiosc.log; the file
-# must exist and be writable by that user, otherwise the service fails to start.
-touch /var/log/avakiosc.log
-chown "${SERVICE_USER}:${SERVICE_USER}" /var/log/avakiosc.log
-
-# Default config
-mkdir -p /etc/avakiosc
-cat > "${CONFIG_FILE}" <<YAML
-start_url: "${KIOSK_URL}"
-debug_port: 9222
-autostart: true
-osc_bind: "${OSC_BIND}"
-osc_port: ${OSC_PORT}
-udp_text_bind: "${OSC_BIND}"
-udp_text_port: ${UDP_TEXT_PORT}
-web_bind: "${WEBADMIN_BIND}"
-web_port: ${WEBADMIN_PORT}
-web_user: "${WEBADMIN_USER}"
-web_pass: "${WEBADMIN_PASS}"
-chrome_cmd_template: "chromium --no-first-run --disable-infobars --kiosk --start-maximized --force-renderer-accessibility --remote-debugging-port={debug} '{url}'"
-reset_time: 3600
-screen_rotation: "normal"
-virtual_keyboard: true
-screensaver_enabled: true
-screensaver_timeout: 120
-YAML
-
-chown -R "${SERVICE_USER}:${SERVICE_USER}" /etc/avakiosc
-
-# Download systemd units from repository
-wget -O /etc/systemd/system/avakiosc.service https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/packaging/systemd/avakiosc.service
-wget -O /etc/systemd/system/avakiosc-webadmin.service https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/packaging/systemd/avakiosc-webadmin.service
-
-# Configure getty autologin on tty1 for kiosk user
-mkdir -p /etc/systemd/system/getty@tty1.service.d
-cat > /etc/systemd/system/getty@tty1.service.d/override.conf <<'GETTY'
+  tmkdir /etc/systemd/system/getty@tty1.service.d
+  put /etc/systemd/system/getty@tty1.service.d/override.conf 0644 <<GETTY
 [Service]
 ExecStart=
-ExecStart=-/sbin/agetty --autologin kiosk --noclear %I $TERM
+ExecStart=-/sbin/agetty --autologin ${KIOSK_USER} --noclear %I \$TERM
 Type=simple
 GETTY
+  # No other text consoles on the kiosk screen
+  for f in 2 3 4 5 6; do
+    track "/etc/systemd/system/getty@tty${f}.service"
+    systemctl mask "getty@tty${f}.service" >/dev/null 2>&1 || true
+  done
 
-# Mask other gettys to reduce switching to other virtual consoles
-for tty in 2 3 4 5 6; do
-  systemctl mask getty@tty${tty}.service || true
-done
-
-# Create X startup files for kiosk user
-cat > /home/${KIOSK_USER}/.xinitrc <<'XINIT'
+  put "${home}/.xinitrc" 0755 "${KIOSK_USER}:${KIOSK_USER}" <<'XINIT'
 #!/bin/sh
 # Disable screen blanking / DPMS
 xset s off
@@ -212,33 +574,35 @@ case "$VKBD" in
   [Tt]rue) onboard & ;;
 esac
 
-# Disable common key combos via xmodmap (will be applied below)
-if [ -f /home/kiosk/.Xmodmap ]; then
-  xmodmap /home/kiosk/.Xmodmap
+# Disable common key combos via xmodmap
+if [ -f "$HOME/.Xmodmap" ]; then
+  xmodmap "$HOME/.Xmodmap"
 fi
 
-# Start AVAkiOSC controller runs Chromium; we still run openbox so session stays alive
+# The AVAkiOSC service runs Chromium; openbox keeps the session alive
 openbox-session
 XINIT
-chown ${KIOSK_USER}:${KIOSK_USER} /home/${KIOSK_USER}/.xinitrc
-chmod 755 /home/${KIOSK_USER}/.xinitrc
 
-# Create .bash_profile to auto-start X on tty1
-cat > /home/${KIOSK_USER}/.bash_profile <<'PROFILE'
-# Start X automatically on tty1
+  put "${home}/.bash_profile" 0644 "${KIOSK_USER}:${KIOSK_USER}" <<'PROFILE'
+# Start the kiosk display on tty1
 if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
+  ENGINE=$(/opt/avakiosc/venv/bin/python3 -c "import yaml; print((yaml.safe_load(open('/etc/avakiosc/config.yaml')) or {}).get('browser_engine','chromium'))" 2>/dev/null || echo chromium)
+  if [ "$ENGINE" = "wpe" ]; then
+    # WPE draws straight to the screen (DRM/KMS) from avakiosc.service; no X server.
+    # Keep tty1 blank and swallow keyboard input so nothing reaches a shell.
+    setterm --cursor off --blank 0 --powersave off 2>/dev/null
+    clear
+    exec sleep infinity
+  fi
   # prevent multiple instances
   if ! pgrep -u "$USER" -x Xorg >/dev/null 2>&1; then
-    exec /usr/bin/xinit /home/$(whoami)/.xinitrc -- :0
+    exec /usr/bin/xinit "$HOME/.xinitrc" -- :0
   fi
 fi
 PROFILE
-chown ${KIOSK_USER}:${KIOSK_USER} /home/${KIOSK_USER}/.bash_profile
-chmod 644 /home/${KIOSK_USER}/.bash_profile
 
-# Create an Xmodmap file to disable Alt+Tab / Alt+F4 / Ctrl+Alt+Fx handling in X (best-effort)
-cat > /home/${KIOSK_USER}/.Xmodmap <<'XMAP'
-! Remove Alt and Super from modifier list that cause switching; map F1-F12 to no-op via keysym
+  put "${home}/.Xmodmap" 0644 "${KIOSK_USER}:${KIOSK_USER}" <<'XMAP'
+! Map F1-F12 to no-op (best-effort lock-down of the X session)
 keysym F1 = VoidSymbol
 keysym F2 = VoidSymbol
 keysym F3 = VoidSymbol
@@ -251,14 +615,46 @@ keysym F9 = VoidSymbol
 keysym F10 = VoidSymbol
 keysym F11 = VoidSymbol
 keysym F12 = VoidSymbol
-! Unmap Alt+Tab by removing mod1 or mapping it away is tricky; this is best-effort.
 XMAP
-chown ${KIOSK_USER}:${KIOSK_USER} /home/${KIOSK_USER}/.Xmodmap
-chmod 644 /home/${KIOSK_USER}/.Xmodmap
+}
 
-# Chromium policies (managed) to lock browser UI & default URL
-mkdir -p /etc/chromium/policies/managed
-cat > /etc/chromium/policies/managed/avakiosc_policies.json <<POL
+configure_engine() {  # $1 = engine: the X session for Chromium/Chrome, and the browser settings
+  if [ "$1" = wpe ]; then
+    BROWSER_ENGINE_CFG=wpe
+    BROWSER_PROFILE=drm
+    CHROME_CMD_TEMPLATE="chromium ${CHROMIUM_BASE_FLAGS} '{url}'"
+    # dbus-user-session came with the WPE packages: restart the kiosk user's manager so its
+    # session bus (cog registers on it, cogctl talks over it) exists now and not only after a reboot
+    systemctl restart "user@$(id -u "${KIOSK_USER}").service" 2>/dev/null || true
+    return 0
+  fi
+  log_step "X session for ${1}"
+  # shellcheck disable=SC2086
+  apt_install ${X_PACKAGES} || return 1
+  # xserver-xorg-legacy's setuid Xorg.wrap lets the autologin xinit session use the console
+  put /etc/X11/Xwrapper.config 0644 <<'XWRAP'
+allowed_users=anybody
+needs_root_rights=yes
+XWRAP
+  # The on-screen keyboard auto-shows on focused text fields (AT-SPI). The 'user' profile must
+  # chain in the 'local' system database, or a minimal install ignores /etc/dconf/db/local.d.
+  put /etc/dconf/profile/user 0644 <<'DPROFILE'
+user-db:user
+system-db:local
+DPROFILE
+  put /etc/dconf/db/local.d/01-onboard 0644 <<'DCONF'
+[org/onboard/auto-show]
+enabled=true
+
+[org/onboard/window]
+docking-enabled=true
+docking-edge='bottom'
+DCONF
+  track /etc/dconf/db/local
+  dconf update || true
+  # Managed browser policies: lock the UI, home page = kiosk URL
+  local policy dir
+  policy="$(cat <<POL
 {
   "HomepageLocation": "${KIOSK_URL}",
   "HomepageIsNewTabPage": false,
@@ -273,16 +669,334 @@ cat > /etc/chromium/policies/managed/avakiosc_policies.json <<POL
   "PromptForDownload": false
 }
 POL
-mkdir -p /etc/opt/chrome/policies/managed
-cp /etc/chromium/policies/managed/avakiosc_policies.json /etc/opt/chrome/policies/managed/ 2>/dev/null || true
+)"
+  dir=/etc/chromium/policies/managed
+  [ "$1" = chromium ] || dir=/etc/opt/chrome/policies/managed
+  tmkdir "$dir"
+  put "$dir/avakiosc_policies.json" 0644 <<<"$policy"
+  BROWSER_ENGINE_CFG=chromium
+  chromium_profile
+  CHROME_CMD_TEMPLATE="${BROWSER_BIN} ${CHROMIUM_FLAGS} '{url}'"
+}
 
-# Enable services
-systemctl daemon-reload
-systemctl enable --now avakiosc.service avakiosc-webadmin.service || true
-systemctl restart getty@tty1.service || true
+write_config() {
+  tmkdir /etc/avakiosc
+  put "${CONFIG_FILE}" 0644 "${SERVICE_USER}:${SERVICE_USER}" <<YAML
+start_url: "${KIOSK_URL}"
+debug_port: 9222
+autostart: true
+osc_bind: "${OSC_BIND}"
+osc_port: ${OSC_PORT}
+udp_text_bind: "${OSC_BIND}"
+udp_text_port: ${UDP_TEXT_PORT}
+web_bind: "${WEBADMIN_BIND}"
+web_port: ${WEBADMIN_PORT}
+web_user: "${WEBADMIN_USER}"
+web_pass: "${WEBADMIN_PASS}"
+browser_engine: "${BROWSER_ENGINE_CFG}"
+browser_profile: "${BROWSER_PROFILE}"
+chrome_cmd_template: "${CHROME_CMD_TEMPLATE}"
+reset_time: 3600
+screen_rotation: "normal"
+virtual_keyboard: true
+screensaver_enabled: true
+screensaver_timeout: 120
+node_apps_enabled: false
+YAML
+  chown -R "${SERVICE_USER}:${SERVICE_USER}" /etc/avakiosc
+}
 
-echo "Installation finished. Review /etc/avakiosc/config.yaml and edit values (web credentials, bind addresses, URLs)."
-echo "Then reboot to get autologin and X running, or switch to tty1 (Ctrl+Alt+F1) to see kiosk user."
-echo "WebAdmin will be available on ${WEBADMIN_BIND}:${WEBADMIN_PORT} (if you left defaults)."
-echo "OSC is on ${OSC_BIND}:${OSC_PORT}; UDP text on ${OSC_BIND}:${UDP_TEXT_PORT}."
-echo "Default web admin user/pass: ${WEBADMIN_USER}/${WEBADMIN_PASS} (change immediately)."
+start_kiosk() {
+  systemctl daemon-reload
+  systemctl enable avakiosc.service avakiosc-webadmin.service >/dev/null 2>&1
+  systemctl restart avakiosc-webadmin.service
+  systemctl reset-failed getty@tty1.service 2>/dev/null || true
+  systemctl restart getty@tty1.service   # autologin: X for Chromium, a blank console for WPE
+  systemctl restart avakiosc.service
+}
+
+save_installer_copy() {  # kept for --uninstall, which then works offline
+  local dest="$STATE_DIR/setup-avakiosc.sh"
+  if [ -f "$0" ] && grep -q "AVAkiOSC" "$0" 2>/dev/null && [ "$(readlink -f "$0")" != "$(readlink -f "$dest")" ]; then
+    cp "$0" "$dest.new"
+  else
+    fetch "${INSTALLER_SRC}" "$dest.new"   # running from the saved copy: refresh it
+  fi
+  chmod 700 "$dest.new"
+  mv -f "$dest.new" "$dest"
+}
+
+do_install() {
+  local engine
+  if [ -f "$STATE_DIR/complete" ]; then
+    echo "AVAkiOSC is already installed. Use --update for the latest app files, or --uninstall first." >&2
+    exit 1
+  fi
+  if [ -d "$STATE_DIR" ]; then
+    echo "An earlier AVAkiOSC installation did not finish; undoing it first."
+    do_uninstall || true
+  fi
+  if [ -f /etc/systemd/system/avakiosc.service ]; then
+    echo "NOTE: AVAkiOSC was installed before by an older installer (no install record);"
+    echo "      --uninstall will only remove what this run adds."
+  fi
+
+  log_step "Recording the current state (for an exact uninstall)"
+  record_begin
+  TXN_ACTIVE=1
+
+  log_step "Base packages"
+  # shellcheck disable=SC2086
+  apt_install ${BASE_PACKAGES}
+  if [ "${APPLIANCE}" != yes ]; then configure_system; fi
+  setup_user
+  setup_app
+
+  # Browser: try the candidates from the hardware check in order. With a monitor connected, a
+  # candidate only counts when its frames really show up on the display; without one, it has
+  # to render a page off-screen. A candidate that fails is removed again.
+  SELECTED_ENGINE=""
+  for engine in ${ENGINE_CANDIDATES}; do
+    log_step "Browser: ${engine}"
+    installed_pkgs > "$STATE_DIR/pkgs-engine-before"
+    if install_engine "$engine" && configure_engine "$engine"; then
+      write_config
+      if [ "$HW_DISPLAY" = connected ]; then
+        start_kiosk
+        if verify_output "$engine"; then SELECTED_ENGINE="$engine"; break; fi
+        systemctl stop avakiosc.service || true
+      elif render_test "$engine"; then
+        SELECTED_ENGINE="$engine"
+        start_kiosk
+        echo "NOTE: no monitor is connected, so the on-screen check was skipped."
+        break
+      fi
+    fi
+    echo "-> ${engine} does not work on this machine; removing it and trying the next option."
+    installed_pkgs | LC_ALL=C comm -13 "$STATE_DIR/pkgs-engine-before" - > "$STATE_DIR/pkgs-engine-new"
+    purge_added "$STATE_DIR/pkgs-engine-new" || true
+  done
+  rm -f "$STATE_DIR/pkgs-engine-before" "$STATE_DIR/pkgs-engine-new"
+  if [ -z "${SELECTED_ENGINE}" ]; then
+    echo "ERROR: none of [${ENGINE_CANDIDATES}] could show a page on this machine." >&2
+    exit 1
+  fi
+
+  put /etc/avakiosc/hardware-report.txt 0644 "${SERVICE_USER}:${SERVICE_USER}" <<REPORT
+# Written by setup-avakiosc.sh on $(date '+%Y-%m-%d %H:%M')
+$(print_hardware_report)
+  Installed    : ${SELECTED_ENGINE} (${BROWSER_PROFILE})
+REPORT
+
+  # Finish the record: what this install added
+  installed_pkgs | LC_ALL=C comm -13 "$STATE_DIR/pkgs-before" - > "$STATE_DIR/pkgs-added"
+  cut -d: -f1 /etc/passwd | LC_ALL=C sort | LC_ALL=C comm -13 "$STATE_DIR/users-before" - | grep -vx "${KIOSK_USER}" > "$STATE_DIR/users-added" || true
+  cut -d: -f1 /etc/group | LC_ALL=C sort | LC_ALL=C comm -13 "$STATE_DIR/groups-before" - | grep -vx "${KIOSK_USER}" > "$STATE_DIR/groups-new" || true
+  save_installer_copy
+  date '+%Y-%m-%d %H:%M:%S' > "$STATE_DIR/complete"
+  TXN_ACTIVE=0
+
+  echo
+  echo "Installation finished. Browser: ${SELECTED_ENGINE} (${BROWSER_PROFILE}); details in /etc/avakiosc/hardware-report.txt."
+  echo "Packages added: $(wc -l < "$STATE_DIR/pkgs-added"); remove everything again with: ${STATE_DIR}/setup-avakiosc.sh --uninstall"
+  echo "WebAdmin: http://<this device>:${WEBADMIN_PORT}  (user/pass ${WEBADMIN_USER}/${WEBADMIN_PASS}: change it)"
+  echo "OSC on ${OSC_BIND}:${OSC_PORT}; UDP text on ${OSC_BIND}:${UDP_TEXT_PORT}."
+}
+
+do_update() {
+  local tmp f home
+  if [ ! -f /etc/systemd/system/avakiosc.service ]; then
+    echo "AVAkiOSC is not installed." >&2
+    exit 1
+  fi
+  tmp="$(mktemp -d)"
+  log_step "Downloading the latest AVAkiOSC files"
+  for f in ${APP_FILES} "${UNIT_SRC}/avakiosc.service" "${UNIT_SRC}/avakiosc-webadmin.service"; do
+    fetch "$f" "$tmp/${f##*/}"
+  done
+  for f in ${APP_FILES}; do
+    install -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0644 "$tmp/${f##*/}" "/opt/avakiosc/app/${f##*/}"
+  done
+  chmod 755 /opt/avakiosc/app/avakiosc.py /opt/avakiosc/app/webadmin.py /opt/avakiosc/app/install-node.sh
+  mkdir -p /opt/avakiosc/apps
+  chown "${SERVICE_USER}:${SERVICE_USER}" /opt/avakiosc/apps
+  install -m 0644 "$tmp/avakiosc.service" "$tmp/avakiosc-webadmin.service" /etc/systemd/system/
+  rm -rf "$tmp"
+  if [ ! -x "${VENV_DIR}/bin/python" ]; then
+    echo "WARNING: ${VENV_DIR} is missing; reinstall AVAkiOSC." >&2
+  fi
+  if [ -d "$STATE_DIR" ]; then save_installer_copy; fi
+  log_step "Restarting AVAkiOSC (settings are kept)"
+  systemctl daemon-reload
+  systemctl try-restart avakiosc-webadmin.service avakiosc.service || true
+  echo "AVAkiOSC updated."
+}
+
+leftover_report() {
+  local new gone changed
+  fs_snapshot "$STATE_DIR/fs-after"
+  new="$(LC_ALL=C comm -13 "$STATE_DIR/fs-before.paths" "$STATE_DIR/fs-after.paths")"
+  gone="$(LC_ALL=C comm -23 "$STATE_DIR/fs-before.paths" "$STATE_DIR/fs-after.paths")"
+  changed="$(awk 'NR == FNR { sum[$2] = $1; next } ($2 in sum) && sum[$2] != $1 { print $2 }' \
+             "$STATE_DIR/fs-before.etc" "$STATE_DIR/fs-after.etc")"
+  log_step "Leftover check (compared with the system before the install)"
+  if [ -z "$new$gone$changed" ]; then
+    echo "Clean: no file added, removed or changed outside logs and package lists."
+    return 0
+  fi
+  echo "Differences (they may also come from other software changed since the install):"
+  if [ -n "$new" ]; then echo "  added:";   echo "$new"     | head -50 | sed 's/^/    /'; fi
+  if [ -n "$gone" ]; then echo "  missing:"; echo "$gone"    | head -50 | sed 's/^/    /'; fi
+  if [ -n "$changed" ]; then echo "  changed:"; echo "$changed" | head -50 | sed 's/^/    /'; fi
+}
+
+do_uninstall() {  # undo everything in the install record; keeps going past individual errors
+  set +e
+  local p uid g restore_locale=no
+  if [ ! -d "$STATE_DIR" ]; then
+    echo "No install record in ${STATE_DIR}: this AVAkiOSC was installed by an older installer." >&2
+    return 3
+  fi
+  [ -f "$STATE_DIR/pkgs-added" ] || installed_pkgs | LC_ALL=C comm -13 "$STATE_DIR/pkgs-before" - > "$STATE_DIR/pkgs-added"
+  [ -f "$STATE_DIR/users-added" ] || cut -d: -f1 /etc/passwd | LC_ALL=C sort | LC_ALL=C comm -13 "$STATE_DIR/users-before" - | grep -vx "${KIOSK_USER}" > "$STATE_DIR/users-added"
+  [ -f "$STATE_DIR/groups-new" ] || cut -d: -f1 /etc/group | LC_ALL=C sort | LC_ALL=C comm -13 "$STATE_DIR/groups-before" - | grep -vx "${KIOSK_USER}" > "$STATE_DIR/groups-new"
+
+  log_step "Stopping AVAkiOSC"
+  systemctl disable --now avakiosc.service avakiosc-webadmin.service >/dev/null 2>&1
+  if id -u "${KIOSK_USER}" >/dev/null 2>&1 && [ -f "$STATE_DIR/user-created" ]; then
+    systemctl --user -M "${KIOSK_USER}@" stop 'avakiosc-app@*' >/dev/null 2>&1
+  fi
+
+  log_step "Removing the files it added and restoring the ones it changed"
+  grep -qx /etc/locale.gen "$STATE_DIR/modified" && restore_locale=yes
+  tac "$STATE_DIR/created" | while IFS= read -r p; do
+    case "$p" in /?*) rm -rf -- "$p" ;; esac
+  done
+  tac "$STATE_DIR/modified" | while IFS= read -r p; do
+    case "$p" in /?*) ;; *) continue ;; esac
+    rm -rf -- "$p"
+    cp -a "$STATE_DIR/backup$p" "$p"
+  done
+  tac "$STATE_DIR/created-dirs" | while IFS= read -r p; do rmdir -- "$p" 2>/dev/null; done
+  systemctl daemon-reload
+  systemctl reset-failed getty@tty1.service 2>/dev/null
+  systemctl restart getty@tty1.service   # back to the normal console login
+
+  if id -u "${KIOSK_USER}" >/dev/null 2>&1; then
+    if [ -f "$STATE_DIR/user-created" ]; then
+      log_step "Removing the user ${KIOSK_USER}"
+      uid="$(id -u "${KIOSK_USER}")"
+      loginctl disable-linger "${KIOSK_USER}" 2>/dev/null
+      systemctl stop "user@${uid}.service" 2>/dev/null
+      loginctl terminate-user "${KIOSK_USER}" 2>/dev/null
+      pkill -KILL -u "${KIOSK_USER}" 2>/dev/null; sleep 2
+      userdel -r "${KIOSK_USER}" 2>/dev/null || { pkill -KILL -u "${KIOSK_USER}"; sleep 2; userdel -r -f "${KIOSK_USER}"; }
+      rm -rf "/var/lib/systemd/linger/${KIOSK_USER}"
+    else
+      while IFS= read -r g; do gpasswd -d "${KIOSK_USER}" "$g" >/dev/null 2>&1; done < <(cat "$STATE_DIR/groups-added" 2>/dev/null)
+    fi
+  fi
+
+  log_step "Removing the packages AVAkiOSC installed"
+  purge_added "$STATE_DIR/pkgs-added"
+  # apt marks packages that were requested by name as manually installed: put the old marks back
+  p="$(apt-mark showmanual 2>/dev/null | LC_ALL=C sort -u | LC_ALL=C comm -12 - "$STATE_DIR/auto-before" | tr '\n' ' ')"
+  # shellcheck disable=SC2086
+  if [ -n "${p// /}" ]; then apt-mark auto $p >/dev/null; fi
+  # accounts that package scripts created (packages leave them behind on purpose)
+  while IFS= read -r p; do [ -n "$p" ] && userdel "$p" 2>/dev/null; done < "$STATE_DIR/users-added"
+  while IFS= read -r p; do [ -n "$p" ] && getent group "$p" >/dev/null && groupdel "$p" 2>/dev/null; done < "$STATE_DIR/groups-new"
+  # userdel and the package purge rewrite these once more: the account files' *- backups (they
+  # would name the removed accounts) and ucf's registry backups. Put them back again.
+  for p in /etc/passwd- /etc/group- /etc/shadow- /etc/gshadow- /etc/subuid- /etc/subgid- \
+           /var/lib/ucf/hashfile.{1..6} /var/lib/ucf/registry.{1..6}; do
+    if grep -qx "$p" "$STATE_DIR/modified"; then rm -f "$p"; cp -a "$STATE_DIR/backup$p" "$p"
+    elif grep -qx "$p" "$STATE_DIR/created"; then rm -f "$p"; fi
+  done
+  tac "$STATE_DIR/created-dirs" | while IFS= read -r p; do rmdir -- "$p" 2>/dev/null; done
+  if [ "$restore_locale" = yes ]; then locale-gen >/dev/null 2>&1; fi
+  systemctl try-restart systemd-timesyncd 2>/dev/null
+  systemctl daemon-reload
+
+  leftover_report
+  rm -rf "$STATE_DIR"
+  echo
+  echo "AVAkiOSC removed."
+  return 0
+}
+
+on_exit() {
+  local rc=$?
+  if [ "$rc" -ne 0 ] && [ "${TXN_ACTIVE:-0}" = 1 ]; then
+    TXN_ACTIVE=0
+    echo
+    echo "Installation failed (exit ${rc}): undoing everything it changed." >&2
+    do_uninstall
+    echo "The system is back to its state before the installation." >&2
+  fi
+  exit "$rc"
+}
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+# Sourcing this file (tests) only defines the functions above.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
+
+ACTION=install
+APPLIANCE=no
+ASSUME_YES=no
+for arg in "$@"; do
+  case "$arg" in
+    --detect-only) ACTION=detect ;;
+    --update)      ACTION=update ;;
+    --uninstall)   ACTION=uninstall ;;
+    --appliance)   APPLIANCE=yes ;;
+    --yes|-y)      ASSUME_YES=yes ;;
+    -h|--help)     sed -n '2,12p' "$0"; exit 0 ;;
+    *) echo "Unknown option: $arg (see --help)" >&2; exit 1 ;;
+  esac
+done
+
+if [ "$ACTION" != detect ] && [ "$(id -u)" -ne 0 ]; then
+  echo "Run as root (sudo)." >&2
+  exit 1
+fi
+case "$ACTION" in
+  update)    do_update; exit 0 ;;
+  uninstall) do_uninstall; exit $? ;;
+esac
+
+probe_hardware
+if [ "$(id -u)" -eq 0 ]; then
+  apt-get update -qq || true   # package availability below must reflect current lists
+fi
+choose_engine
+print_hardware_report
+if [ "$ACTION" = detect ]; then
+  exit 0
+fi
+check_display_or_exit
+
+echo
+echo "AVAkiOSC installer"
+echo "This will create a kiosk user '${KIOSK_USER}', install the browser chosen above,"
+echo "and deploy the AVAkiOSC services (OSC, UDP text, WebAdmin)."
+if [ "${INSTALL_NODEJS}" = "yes" ]; then
+  echo "It also installs the Node.js LTS runtime (node + npm) to /opt/avakiosc/node for Node.js apps."
+fi
+if [ "${APPLIANCE}" = yes ]; then
+  echo "Appliance mode: time zone, locale, time sync and automatic updates stay as they are."
+fi
+echo "Everything it adds or changes is recorded; '$0 --uninstall' undoes it."
+if [ "${ASSUME_YES}" != yes ]; then
+  read -rp "Continue? [y/N] " answer
+  if [[ "${answer,,}" != "y" ]]; then
+    echo "Aborted."
+    exit 1
+  fi
+fi
+
+TXN_ACTIVE=0
+trap on_exit EXIT
+do_install

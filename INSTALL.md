@@ -92,7 +92,7 @@ This downloads the latest arm64 AppImage, installs it to `/opt/AVAkiOSC/`, creat
 
 ---
 
-## 3. Dedicated Debian/Ubuntu kiosk machine (legacy Python installer)
+## 3. Dedicated Debian/Ubuntu kiosk machine (Python installer)
 
 For a headless machine that should boot straight into a locked-down Chromium kiosk (no desktop environment required), use [`Debian-installer/setup-avakiosc.sh`](Debian-installer/setup-avakiosc.sh). This installs Chromium (or Google Chrome as a fallback), a Python-based OSC/UDP + WebAdmin service, and configures autologin + X on `tty1`.
 
@@ -125,19 +125,70 @@ sudo -E bash setup-avakiosc.sh
 | `UDP_TEXT_PORT` | `9100` | Plaintext UDP listener |
 | `WEBADMIN_BIND` / `WEBADMIN_PORT` | `0.0.0.0` / `8080` | Web admin panel (reachable from other machines by default; set to `127.0.0.1` to restrict to localhost) |
 | `WEBADMIN_USER` / `WEBADMIN_PASS` | `admin` / `changeme` | Web admin credentials — **change this** |
+| `BROWSER_ENGINE` | `auto` | `auto` picks the browser from the [hardware check](#hardware-check-and-browser-choice); `chromium`, `chrome` or `wpe` forces one |
+| `FORCE_INSTALL` | `no` | `yes` installs even when the machine has no display output |
+| `INSTALL_NODEJS` | `yes` | Install the Node.js LTS runtime (node + npm) to `/opt/avakiosc/node` for [Node.js apps](#nodejs-apps); `no` skips it (it can be installed later from the WebAdmin) |
+| `NODE_MAJOR` | `24` (`22` on 32-bit ARM) | Node.js major version to install |
+
+Options:
+
+| Option | What it does |
+|---|---|
+| *(none)* | Install: checks the hardware, asks once, then installs |
+| `--yes` | Do not ask |
+| `--appliance` | Leave time zone, locale, time sync and automatic updates alone, and install only what the chosen browser needs. For devices that manage their own system settings, such as the AMX Enzo (its WebUI installs AVAkiOSC this way). |
+| `--detect-only` | Only print the hardware check and the browser choice; changes nothing |
+| `--update` | Replace the app and service files with the latest ones and restart; settings are kept |
+| `--uninstall` | Remove everything the install added and restore everything it changed (see [Uninstalling](#uninstalling)) |
 
 What the script does:
 
-1. Installs `xserver-xorg`, `openbox`, `chromium` (or Google Chrome fallback), Python 3 + venv, and supporting tools.
-2. Creates the `kiosk` Linux user with a passwordless sudo rule scoped to restarting the two services.
-3. Sets up a Python virtualenv at `/opt/avakiosc/venv` with `python-osc`, `pychrome`, `flask`, `pyyaml`.
-4. Writes `/etc/avakiosc/config.yaml`.
-5. Installs the systemd units [`Debian-installer/avakiosc.service`](Debian-installer/avakiosc.service) and [`Debian-installer/avakiosc-webadmin.service`](Debian-installer/avakiosc-webadmin.service).
-6. Configures autologin on `tty1` and an `.xinitrc` that starts Openbox.
-7. Applies Chromium managed policies to lock the homepage and disable incognito/download prompts/password manager.
-8. Enables and starts both services.
+0. Checks the hardware, picks the browser and stops if the machine has no display output (see below).
+1. Records the current state of the system in `/var/lib/avakiosc-install` (installed packages, accounts, file list), so `--uninstall` can undo exactly what the install does. If the install fails part-way, it undoes itself.
+2. Installs Python 3 with Flask, PyYAML, requests and websocket-client from Debian (nothing is compiled), plus `curl`, `wget`, `sudo` and fonts. Without `--appliance` it also sets time zone, locale and time sync, and installs `build-essential` and `unattended-upgrades`.
+3. Creates the `kiosk` Linux user. Its password stays locked (tty1 autologin needs none). Its only root right is a sudo rule for restarting the two services.
+4. Sets up a Python virtualenv at `/opt/avakiosc/venv` (Debian's packages plus `python-osc` and `pychrome` from PyPI).
+5. Installs the official Node.js LTS build to `/opt/avakiosc/node` (unless `INSTALL_NODEJS=no`) and enables systemd lingering for the kiosk user, so Node.js apps can start at boot.
+6. Installs the systemd units [`Debian-installer/avakiosc.service`](Debian-installer/avakiosc.service) and [`Debian-installer/avakiosc-webadmin.service`](Debian-installer/avakiosc-webadmin.service), and autologin on `tty1`.
+7. Installs the browser chosen by the hardware check. For Chromium/Chrome also an X session (Xorg, Openbox, on-screen keyboard) and managed policies that lock the homepage and disable incognito/download prompts/password manager. WPE needs no X server.
+8. Writes `/etc/avakiosc/config.yaml`, starts everything and **checks that the browser's picture reaches the display** (see below).
 
-After install, review `/etc/avakiosc/config.yaml`, change the web admin password, then reboot.
+After install, review `/etc/avakiosc/config.yaml` and change the web admin password.
+
+### Hardware check and browser choice
+
+Before installing anything, the script reads the hardware from `/sys` and `/proc`: CPU architecture, RAM, display outputs (DRM/KMS connectors and whether a monitor is connected, or a legacy `/dev/fb0`), and the GPU driver behind the render node. The decision is plain script logic, so the same hardware always gets the same result:
+
+| Situation | Result |
+|---|---|
+| No display output at all (no DRM connectors, no framebuffer), e.g. a server or a VM without a virtual GPU | Stops (exit 2) before changing anything. `FORCE_INSTALL=yes` overrides. |
+| Display outputs, but no monitor connected right now | Continues with a note to connect one before rebooting. |
+| 32-bit ARM (`armhf`/`armel`) with a 3D-capable GPU, e.g. i.MX6 (etnaviv) | **WPE WebKit** (`cog`) drawing straight to DRM/KMS, without an X server |
+| Less than 1.5 GB RAM with a 3D-capable GPU, e.g. Raspberry Pi 3 | **WPE WebKit** |
+| 3D-capable GPU and enough RAM, e.g. Raspberry Pi 4/5, Intel/AMD PCs | **Chromium** with GPU acceleration. Chromium's GPU blocklist is overridden for i915, xe, amdgpu, v3d, vc4 and panfrost. |
+| No 3D-capable GPU driver (simpledrm, VMs without virgl, fbdev only) | **Chromium** with software rendering (`--disable-gpu`) |
+| Less than 1.5 GB RAM and Chromium is used | Adds low-memory flags (fewer renderer processes, no site isolation, small disk cache) |
+| Chromium not installable for the architecture | Google Chrome (amd64 only), otherwise WPE WebKit if there is a GPU |
+
+"3D-capable" means a render node driven by one of: i915, xe, amdgpu, radeon, nouveau, vc4, v3d, etnaviv, lima, panfrost, panthor, msm, virtio_gpu or vmwgfx.
+
+The script then installs the first choice, starts the kiosk with it and **checks that its picture really reaches the display**:
+
+- **Monitor connected:** it reads the kernel's display state (`/sys/kernel/debug/dri/*/state`) and waits until the framebuffer on an active output belongs to the browser: `cog` for WPE, `Xorg` for Chromium (X draws Chromium's window). Without kernel debugfs, the browser has to hold the display device open and keep running for 20 seconds instead.
+- **No monitor connected:** the browser has to render a page off-screen, as the kiosk user. Chromium has to produce a screenshot in headless mode; cog has to keep rendering in headless mode for 20 seconds.
+
+If the install or the check fails (a missing package, a browser that crashes on this CPU or shows nothing), the script removes that browser again and moves on to the next option. If no option works, it undoes the whole install. The report is saved in `/etc/avakiosc/hardware-report.txt`, and the choice is stored in `config.yaml` as `browser_engine` and `browser_profile`.
+
+**WPE engine notes:** cog is controlled through `cogctl` over the kiosk user's D-Bus session bus. There is no X server, so:
+
+- The on-screen keyboard (onboard) is not available.
+- Rotation is passed to cog at launch: changing it in the WebAdmin restarts the browser.
+- The screensaver measures idle time from `/dev/input` (the kiosk user is in the `input` group).
+- Clear Cache restarts cog with empty cache and data folders.
+- `wpe_platform_params` in `config.yaml` (default `renderer=gles`) and `wpe_extra_args` are passed to cog.
+- If cog exits on its own, AVAkiOSC starts it again within a few seconds. cog's output of its last start is in `~kiosk/.cache/avakiosc-cog.log`.
+
+To switch engines later, set `browser_engine: chromium` or `wpe` in `config.yaml` and reboot. The other engine's package must be installed.
 
 ### Managing the services
 
@@ -146,6 +197,37 @@ sudo systemctl status avakiosc avakiosc-webadmin
 sudo systemctl restart avakiosc
 sudo journalctl -u avakiosc -f
 ```
+
+### Node.js apps
+
+The kiosk can run your own Node.js web apps and show them in the kiosk browser. This is off by default: turn it on with **Enable** in the WebAdmin's **Node.js Apps** card (or set `node_apps_enabled: true` in `config.yaml`).
+
+1. Pack the app as a tarball (`.tar.gz`, `.tgz`, `.tar.xz`, `.tar.bz2` or `.tar`). `package.json` must be at the top of the archive or in a single top-level folder, so all of these work:
+   ```bash
+   npm pack                                   # → my-app-1.0.0.tgz (files listed in package.json "files")
+   tar czf my-app.tgz --exclude=node_modules my-app/
+   ```
+   GitHub's "Download tar.gz" archives work too.
+2. Upload it in the WebAdmin. Optionally give it a name (default: the `name` from `package.json`) and a port (default: the next free port from 3001).
+3. AVAkiOSC installs and starts it the same way Heroku or Render would:
+   - `npm ci` if there is a `package-lock.json`, otherwise `npm install` (dev dependencies included), then `npm run build` if the app has a `build` script.
+   - If the tarball already contains `node_modules`, the app counts as prebuilt and is used as-is (no npm install, no build). This suits devices without internet access, but native modules must have been built for the device's CPU.
+   - It then runs `npm start` with `PORT=<port>` and `NODE_ENV=production`. The app must listen on `process.env.PORT`. Without a `start` script, npm runs `node server.js`.
+4. Use **Show in kiosk** to open `http://localhost:<port>/` in the kiosk browser, or **Set as home** to make it the start URL. At boot, the kiosk waits up to `local_url_wait` seconds (default 60) for a `localhost` start URL to answer before opening it.
+
+Uploading an app under an existing name replaces its code but keeps its port and autostart setting. Each app has a **Log** with npm's output and the app's stdout/stderr, plus Start/Stop/Restart, **Reinstall** (runs npm again) and **Delete**.
+
+How it works:
+
+- Apps live in `/opt/avakiosc/apps/<name>/`. Their settings and logs are in `/opt/avakiosc/apps/.state/`.
+- Each app runs as a systemd **user** service of the kiosk user (`avakiosc-app@<name>.service`), restarted if it crashes. Apps with autostart on start at boot.
+  ```bash
+  sudo -u kiosk XDG_RUNTIME_DIR=/run/user/$(id -u kiosk) systemctl --user status 'avakiosc-app@*'
+  ```
+- Turning the feature off in the WebAdmin stops all apps and keeps them from starting at boot.
+- `node`, `npm` and `npx` are on the `PATH` for login shells (`/etc/profile.d/avakiosc-node.sh`). **Install / Retry Node.js runtime** in the WebAdmin downloads the runtime again; this needs internet access.
+
+> Uploaded apps run with the kiosk user's permissions. Only upload code you trust, and protect the WebAdmin with a strong password.
 
 ---
 
@@ -157,13 +239,32 @@ sudo journalctl -u avakiosc -f
 sudo apt remove avakiosc
 ```
 
-**Legacy Debian kiosk installer:**
+**Debian kiosk installer:**
+
+```bash
+sudo bash /var/lib/avakiosc-install/setup-avakiosc.sh --uninstall
+```
+
+This uses the record the install wrote and works offline:
+
+- Stops the services and removes every file and folder the install created, including `/opt/avakiosc` (Node.js apps too), `/etc/avakiosc`, the units, the tty1 autologin and the console masks.
+- Puts back every file it changed from its backup.
+- Removes the `kiosk` user (if the install created it) and its lingering.
+- Purges the packages the install added, unless software installed later needs them (those are listed as kept).
+- Removes accounts that package scripts created, and restores apt's auto/manual marks.
+- Ends with a **leftover check** against the file list taken before the install: it lists any file still added, missing or changed outside logs and package lists, or says *Clean*.
+
+Not undone: packages that were already installed and got upgraded as a dependency stay at the newer version, and log entries and apt's package lists stay.
+
+**Older installs without an install record** (before `/var/lib/avakiosc-install` existed):
 
 ```bash
 sudo systemctl disable --now avakiosc avakiosc-webadmin
 sudo rm -rf /opt/avakiosc /etc/avakiosc
 sudo rm /etc/systemd/system/avakiosc.service /etc/systemd/system/avakiosc-webadmin.service
 sudo rm /etc/systemd/system/getty@tty1.service.d/override.conf
+sudo rm -f /etc/profile.d/avakiosc-node.sh
+sudo loginctl disable-linger kiosk
 sudo userdel -r kiosk   # optional — removes the kiosk user and its home directory
 sudo systemctl daemon-reload
 ```
