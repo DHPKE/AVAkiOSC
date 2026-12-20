@@ -227,7 +227,7 @@ install_engine() {  # $1 = chromium|chrome|wpe; sets BROWSER_BIN
       can_chrome || { echo "Google Chrome is only available for amd64." >&2; return 1; }
       local tmpdeb
       tmpdeb="$(mktemp --suffix=.deb)"
-      if ! wget -O "${tmpdeb}" "${CHROME_DEB_URL}" || ! DEBIAN_FRONTEND=noninteractive apt install -y "${tmpdeb}"; then
+      if ! wget --no-hsts -O "${tmpdeb}" "${CHROME_DEB_URL}" || ! DEBIAN_FRONTEND=noninteractive apt install -y "${tmpdeb}"; then
         rm -f "${tmpdeb}"
         return 1
       fi
@@ -359,7 +359,7 @@ tmkdir() {  # a directory of our own (removed with its content on uninstall)
 }
 
 fetch() {  # fetch REPO_PATH DEST
-  wget -q --tries=3 --timeout=60 -O "$2" "${REPO_RAW}/$1"
+  wget -q --no-hsts --tries=3 --timeout=60 -O "$2" "${REPO_RAW}/$1"
 }
 
 apt_install() {
