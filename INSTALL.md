@@ -127,7 +127,7 @@ sudo -E bash setup-avakiosc.sh
 | `WEBADMIN_USER` / `WEBADMIN_PASS` | `admin` / `changeme` | Web admin credentials — **change this** |
 | `BROWSER_ENGINE` | `auto` | `auto` picks the browser from the [hardware check](#hardware-check-and-browser-choice); `chromium`, `chrome` or `wpe` forces one |
 | `FORCE_INSTALL` | `no` | `yes` installs even when the machine has no display output |
-| `INSTALL_NODEJS` | `yes` | Install the Node.js LTS runtime (node + npm) to `/opt/avakiosc/node` for [Node.js apps](#nodejs-apps); `no` skips it (it can be installed later from the WebAdmin) |
+| `INSTALL_NODEJS` | `yes` | Install the Node.js LTS runtime (node + npm, yarn/pnpm through corepack) to `/opt/avakiosc/node` for [Node.js apps](#nodejs-apps), plus `make`, `gcc`, `g++` and `git` so npm can compile native addons and fetch git dependencies; `no` skips all of it (the runtime can be installed later from the WebAdmin, the compiler and git cannot) |
 | `NODE_MAJOR` | `24` (`22` on 32-bit ARM) | Node.js major version to install |
 
 Options:
@@ -210,17 +210,20 @@ The kiosk can run your own Node.js web apps and show them in the kiosk browser. 
    GitHub's "Download tar.gz" archives work too.
 2. Upload it in the WebAdmin. Optionally give it a name (default: the `name` from `package.json`) and a port (default: the next free port from 3001).
 3. AVAkiOSC installs and starts it the same way Heroku or Render would:
-   - `npm ci` if there is a `package-lock.json`, otherwise `npm install` (dev dependencies included), then `npm run build` if the app has a `build` script.
-   - If the tarball already contains `node_modules`, the app counts as prebuilt and is used as-is (no npm install, no build). This suits devices without internet access, but native modules must have been built for the device's CPU.
-   - It then runs `npm start` with `PORT=<port>` and `NODE_ENV=production`. The app must listen on `process.env.PORT`. Without a `start` script, npm runs `node server.js`.
-4. Use **Show in kiosk** to open `http://localhost:<port>/` in the kiosk browser, or **Set as home** to make it the start URL. At boot, the kiosk waits up to `local_url_wait` seconds (default 60) for a `localhost` start URL to answer before opening it.
+   - Dependencies, dev dependencies included: `npm ci` if there is a `package-lock.json` (plain `npm install` if that lockfile is out of sync with `package.json`), otherwise `npm install`. Projects with a `pnpm-lock.yaml` or `yarn.lock` (or a `packageManager` field) are installed with pnpm or yarn through corepack, with npm as the fallback. Native addons are compiled for the device (node-gyp, against the runtime's own headers), and `github:`/`git+` dependencies work.
+   - Then `npm run build` if the app has a `build` script.
+   - If the tarball already contains `node_modules`, the app counts as prebuilt: no install and no build, only `npm rebuild`, which compiles native addons for this device and recreates the `node_modules/.bin` links (a tarball made on Windows has none). This suits devices without internet access; if an addon cannot be rebuilt offline, the log says so.
+   - It then starts the app with `PORT=<port>` and `NODE_ENV=production`: `npm start` if there is a `start` script or a `server.js`, otherwise `node` with the file named in `"main"`, otherwise `node index.js`. An app with none of these is refused with a clear message (a static site needs a `start` script that serves it).
+   - The app should listen on `process.env.PORT`. If it listens on a fixed port instead, the WebAdmin says so and **Show in kiosk** opens the port it really uses.
+4. Use **Show in kiosk** to open the app in the kiosk browser, or **Set as home** to make it the start URL. At boot, the kiosk waits up to `local_url_wait` seconds (default 60) for a `localhost` start URL to answer before opening it.
 
-Uploading an app under an existing name replaces its code but keeps its port and autostart setting. Each app has a **Log** with npm's output and the app's stdout/stderr, plus Start/Stop/Restart, **Reinstall** (runs npm again) and **Delete**.
+Uploading an app under an existing name replaces its code but keeps its port and autostart setting. If the new version fails to install or build, the previous version is put back and keeps running, and the error is shown next to the app. Each app has a **Log** with npm's output and the app's stdout/stderr, plus Start/Stop/Restart, **Reinstall** (runs npm again) and **Delete**.
 
 How it works:
 
 - Apps live in `/opt/avakiosc/apps/<name>/`. Their settings and logs are in `/opt/avakiosc/apps/.state/`.
-- Each app runs as a systemd **user** service of the kiosk user (`avakiosc-app@<name>.service`), restarted if it crashes. Apps with autostart on start at boot.
+- Each app runs as a systemd **user** service of the kiosk user (`avakiosc-app@<name>.service`), restarted if it crashes. An app that crashes 5 times within 2 minutes stays stopped and shows as **crashed** until you start it again. Apps with autostart on start at boot.
+- An app's log is cut down to its last 256 KB once it grows past 2 MB, so a chatty app cannot fill the disk.
   ```bash
   sudo -u kiosk XDG_RUNTIME_DIR=/run/user/$(id -u kiosk) systemctl --user status 'avakiosc-app@*'
   ```

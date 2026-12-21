@@ -6,8 +6,14 @@ Layout (all owned by the kiosk user, no root needed at runtime):
   /opt/avakiosc/apps/.state/<name>.*  per-app settings (.json), env (.env), logs (.log, .install.log)
 
 Each app runs as a systemd *user* service (avakiosc-app@<name>.service) of the kiosk
-user, started with `npm start` and PORT=<port> in its environment. The kiosk browser
-shows it at http://localhost:<port>/.
+user with PORT=<port> in its environment, started with `npm start` (a "start" script or
+server.js) or else `node <"main" or index.js>`. The kiosk browser shows it at
+http://localhost:<port>/, or at the port the app really listens on if it ignores PORT.
+
+Install: npm ci (npm install if the lockfile is out of sync or missing), pnpm/yarn through
+corepack when the project uses them, then `npm run build` if there is a build script.
+A tarball that ships node_modules is used as-is after `npm rebuild` (native addons and
+.bin links for this machine). A failed update puts the previous version back.
 """
 
 import json
@@ -33,12 +39,20 @@ UNIT_TEMPLATE_NAME = 'avakiosc-app@.service'
 FIRST_PORT = 3001
 NAME_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,39}$')
 LOG_TAIL_BYTES = 64 * 1024
+LOG_MAX_BYTES = 2 * 1024 * 1024      # an app log above this is cut down to its last LOG_KEEP_BYTES
+LOG_KEEP_BYTES = 256 * 1024
+LOG_CHECK_SECONDS = 60
 NPM_TIMEOUT = 30 * 60
 TAR_SUFFIXES = ('.tar.gz', '.tar.xz', '.tar.bz2', '.tgz', '.txz', '.tbz2', '.tar')
+PREV_PREFIX = '.prev-'               # previous version of an app while its update installs
 
+# A crashing app is restarted 5 times, then left "failed" (shown as crashed) instead of looping.
+# AVK_MAIN (set in the app's .env) means: no start script and no server.js, run node <file>.
 UNIT_TEMPLATE = f"""# Managed by AVAkiOSC WebAdmin (nodeapps.py) - changes are overwritten.
 [Unit]
 Description=AVAkiOSC Node.js app %i
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -47,7 +61,7 @@ Environment=PATH={NODE_BIN}:/usr/local/bin:/usr/bin:/bin
 Environment=NODE_ENV=production
 EnvironmentFile={STATE_DIR}/%i.env
 ExecStartPre=-/bin/mv -f {STATE_DIR}/%i.log {STATE_DIR}/%i.log.1
-ExecStart={NODE_BIN}/npm start
+ExecStart=/bin/sh -c 'if [ -n "$$AVK_MAIN" ]; then exec node -- "$$AVK_MAIN"; else exec npm start; fi'
 StandardOutput=append:{STATE_DIR}/%i.log
 StandardError=inherit
 Restart=on-failure
@@ -78,17 +92,25 @@ def configure(is_enabled, reserved_ports):
 
 
 def init():
-    """Clean up after an interrupted upload or install (e.g. WebAdmin restarted mid-way)."""
-    if not os.path.isdir(APPS_DIR):
-        return
-    for entry in os.listdir(APPS_DIR):
-        if entry.startswith('.upload-'):
-            shutil.rmtree(os.path.join(APPS_DIR, entry), ignore_errors=True)
-    for name in _app_names():
-        meta = _read_meta(name)
-        if meta.get('status') == 'installing':
-            meta.update(status='failed', error='Install was interrupted, use Reinstall')
-            _write_meta(name, meta)
+    """Clean up after an interrupted upload or install (e.g. WebAdmin restarted mid-way)
+    and start the log size watcher."""
+    if os.path.isdir(APPS_DIR):
+        for entry in os.listdir(APPS_DIR):
+            if entry.startswith('.upload-'):
+                shutil.rmtree(os.path.join(APPS_DIR, entry), ignore_errors=True)
+            elif entry.startswith(PREV_PREFIX):
+                name = entry[len(PREV_PREFIX):]
+                if NAME_RE.match(name) and not os.path.exists(os.path.join(APPS_DIR, name)):
+                    os.rename(os.path.join(APPS_DIR, entry), os.path.join(APPS_DIR, name))
+        for name in _app_names():
+            meta = _read_meta(name)
+            if meta.get('status') == 'installing':
+                if _restore_previous(name, 'The update was interrupted'):
+                    continue
+                meta.update(status='failed', error='Install was interrupted, use Reinstall')
+                _write_meta(name, meta)
+            shutil.rmtree(_prev_dir(name), ignore_errors=True)
+    threading.Thread(target=_log_watcher, daemon=True).start()
 
 
 def upload_tmp_dir():
@@ -157,6 +179,12 @@ def _node_env():
     env['npm_config_update_notifier'] = 'false'
     env['npm_config_fund'] = 'false'
     env['npm_config_audit'] = 'false'
+    if os.path.isfile(os.path.join(NODE_DIR, 'include', 'node', 'common.gypi')):
+        # node-gyp compiles native addons against the headers of the official build
+        # instead of downloading them on every build
+        env['npm_config_nodedir'] = NODE_DIR
+    env['COREPACK_ENABLE_DOWNLOAD_PROMPT'] = '0'   # pnpm/yarn are fetched without asking
+    env['HUSKY'] = '0'                             # git hooks make no sense on the kiosk (no .git)
     return env
 
 
@@ -241,9 +269,42 @@ def _write_meta(name, meta):
     os.replace(path + '.tmp', path)
 
 
-def _write_env(name, port):
+def _prev_dir(name):
+    return os.path.join(APPS_DIR, PREV_PREFIX + name)
+
+
+def _write_env(name, port, main=None):
     with open(_state_file(name, '.env'), 'w') as f:
         f.write(f'PORT={port}\n')
+        if main:
+            f.write(f'AVK_MAIN={main}\n')
+
+
+def _start_spec(app_dir, pkg):
+    """How the app starts: (None, None) for `npm start` (a start script, or server.js which
+    npm runs by default), ('<file>', None) for node <file>, or (None, '<reason>') if it can't."""
+    scripts = pkg.get('scripts') if isinstance(pkg.get('scripts'), dict) else {}
+    if scripts.get('start') or os.path.isfile(os.path.join(app_dir, 'server.js')):
+        return None, None
+    candidates = []
+    main = pkg.get('main')
+    if isinstance(main, str) and main.strip():
+        main = os.path.normpath(main.strip())
+        candidates += [main, main + '.js', main + '.mjs', main + '.cjs', os.path.join(main, 'index.js')]
+    candidates.append('index.js')
+    base = os.path.realpath(app_dir)
+    for rel in candidates:
+        path = os.path.realpath(os.path.join(base, rel))
+        if _inside(base, path) and os.path.isfile(path):
+            return os.path.relpath(path, base), None
+    hint = ''
+    for out in ('dist', 'build', 'out', 'public'):
+        if os.path.isfile(os.path.join(app_dir, out, 'index.html')):
+            hint = (f' It looks like a static site ({out}/index.html): add a "start" script that '
+                    f'serves {out}/ on process.env.PORT.')
+            break
+    return None, ('No way to start the app: package.json has no "start" script and there is no '
+                  'server.js, "main" file or index.js.' + hint)
 
 
 def _read_pkg(app_dir):
@@ -270,6 +331,55 @@ def _tail(path, size=LOG_TAIL_BYTES):
         return ''
 
 
+def _listen_ports(name):
+    """TCP ports the app's processes listen on (from its cgroup and /proc), None if unknown."""
+    try:
+        cgroup = _systemctl('show', '-p', 'ControlGroup', '--value', _unit(name), check=False).stdout.strip()
+        with open(f'/sys/fs/cgroup{cgroup}/cgroup.procs') as f:
+            pids = f.read().split()
+    except (AppError, OSError):
+        return None
+    inodes = set()
+    for pid in pids:
+        try:
+            fds = os.listdir(f'/proc/{pid}/fd')
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                link = os.readlink(f'/proc/{pid}/fd/{fd}')
+            except OSError:
+                continue
+            if link.startswith('socket:['):
+                inodes.add(link[8:-1])
+    ports = set()
+    for table in ('/proc/net/tcp', '/proc/net/tcp6'):
+        try:
+            with open(table) as f:
+                next(f, None)
+                for line in f:
+                    p = line.split()
+                    if len(p) > 9 and p[3] == '0A' and p[9] in inodes:  # 0A = LISTEN
+                        ports.add(int(p[1].rsplit(':', 1)[1], 16))
+        except OSError:
+            pass
+    return sorted(ports)
+
+
+def _url_and_note(meta, state, ports):
+    """The URL the kiosk should open, and a hint when the app does not use its PORT."""
+    port = meta.get('port')
+    if not port:
+        return None, None
+    if state != 'active' or ports is None or port in ports:
+        return f'http://localhost:{port}/', None
+    if ports:
+        return (f'http://localhost:{ports[0]}/',
+                f'The app ignores PORT={port} and listens on {", ".join(map(str, ports))}; '
+                f'Show in kiosk uses {ports[0]}.')
+    return f'http://localhost:{port}/', f'Nothing listens on port {port} (the app should use process.env.PORT).'
+
+
 def list_apps():
     names = _app_names()
     states = {}
@@ -281,6 +391,9 @@ def list_apps():
     for name in names:
         meta = _read_meta(name)
         pkg = _read_pkg(os.path.join(APPS_DIR, name))
+        state = states.get(name, 'unknown')
+        ports = _listen_ports(name) if state == 'active' else None
+        url, note = _url_and_note(meta, state, ports)
         apps.append({
             'name': name,
             'package': pkg.get('name'),
@@ -290,8 +403,10 @@ def list_apps():
             'autostart': meta.get('autostart', True),
             'status': 'installing' if _busy(name) else meta.get('status', 'ready'),
             'error': meta.get('error'),
-            'state': states.get(name, 'unknown'),
-            'url': f"http://localhost:{meta.get('port')}/" if meta.get('port') else None,
+            'state': state,
+            'listening': None if ports is None else meta.get('port') in ports,
+            'note': note,
+            'url': url,
         })
     return apps
 
@@ -425,7 +540,14 @@ def install_upload(fileobj, filename, name=None, port=None):
             replaced = os.path.isdir(dest)
             if replaced:
                 _systemctl('stop', _unit(name), check=False)
-                os.rename(dest, os.path.join(staging, 'old'))
+                shutil.rmtree(_prev_dir(name), ignore_errors=True)
+                meta.pop('prev_meta', None)
+                if meta.get('status', 'ready') == 'ready':
+                    # a working version is kept until the new one installed; a failed update puts it back
+                    os.rename(dest, _prev_dir(name))
+                    meta['prev_meta'] = dict(meta)
+                else:
+                    os.rename(dest, os.path.join(staging, 'old'))
             os.rename(root, dest)
             meta.update(port=port, autostart=meta.get('autostart', True), status='installing', error=None,
                         npm_install=not os.path.isdir(os.path.join(dest, 'node_modules')),
@@ -446,44 +568,129 @@ def _start_install(name):
     t.start()
 
 
+def _package_manager(app_dir, pkg):
+    """npm, or pnpm/yarn when the project says so (packageManager field or its lockfile)."""
+    declared = pkg.get('packageManager') if isinstance(pkg.get('packageManager'), str) else ''
+    for pm, lock in (('pnpm', 'pnpm-lock.yaml'), ('yarn', 'yarn.lock')):
+        if declared.startswith(pm + '@') or os.path.isfile(os.path.join(app_dir, lock)):
+            return pm
+    return 'npm'
+
+
+def _install_steps(app_dir, pkg, shipped_modules):
+    """[(alternatives, fatal)]: each alternative is a command; the next one runs only if the
+    previous failed. Like Heroku/Render: all dependencies (dev too), then the build script."""
+    npm = os.path.join(NODE_BIN, 'npm')
+    corepack = os.path.join(NODE_BIN, 'corepack')
+    npm_install = [npm, 'install', '--include=dev']
+    if shipped_modules:
+        # prebuilt: compile native addons for this machine and recreate node_modules/.bin links
+        # (a tarball made on Windows has .cmd shims there, made on a PC x64 binaries)
+        return [([[npm, 'rebuild']], False)]
+    steps = []
+    pm = _package_manager(app_dir, pkg)
+    if pm == 'pnpm' and os.path.isfile(corepack):
+        steps.append(([[corepack, 'pnpm', 'install', '--frozen-lockfile'],
+                       [corepack, 'pnpm', 'install', '--no-frozen-lockfile'], npm_install], True))
+    elif pm == 'yarn' and os.path.isfile(corepack):
+        steps.append(([[corepack, 'yarn', 'install'], npm_install], True))
+    elif any(os.path.isfile(os.path.join(app_dir, f)) for f in ('package-lock.json', 'npm-shrinkwrap.json')):
+        # npm ci refuses a lockfile that is out of sync with package.json: then resolve again
+        steps.append(([[npm, 'ci', '--include=dev'], npm_install], True))
+    else:
+        steps.append(([npm_install], True))
+    scripts = pkg.get('scripts') if isinstance(pkg.get('scripts'), dict) else {}
+    if scripts.get('build'):
+        steps.append(([[npm, 'run', 'build']], True))
+    return steps
+
+
+def _run_steps(app_dir, steps, log):
+    for alternatives, fatal in steps:
+        for i, cmd in enumerate(alternatives):
+            label = ' '.join([os.path.basename(cmd[0])] + cmd[1:])
+            log.write(f'$ {label}\n')
+            log.flush()
+            env = _node_env()
+            if cmd[1:3] == ['run', 'build']:
+                env['NODE_ENV'] = 'production'     # production build; installs keep dev dependencies
+            env['YARN_NODE_LINKER'] = 'node-modules'   # yarn 2+: a normal node_modules, no Plug'n'Play
+            try:
+                rc = subprocess.run(cmd, cwd=app_dir, stdout=log, stderr=subprocess.STDOUT,
+                                    env=env, timeout=NPM_TIMEOUT).returncode
+            except subprocess.TimeoutExpired:
+                rc = 'timeout'
+            if rc == 0:
+                break
+            log.write(f'--> {label} failed (exit {rc})\n')
+            if i + 1 < len(alternatives):
+                log.write('--> trying the next way\n')
+        else:
+            if fatal:
+                raise AppError(f'{label} failed (exit {rc}), see log')
+            log.write('--> continuing anyway\n')
+
+
 def _install_worker(name):
     app_dir = os.path.join(APPS_DIR, name)
     meta = _read_meta(name)
-    npm = os.path.join(NODE_BIN, 'npm')
-    steps = []
-    if meta.get('npm_install', True):
-        # Like Heroku/Render: install all dependencies, then build if the app has a build script.
-        # A tarball that already ships node_modules is treated as prebuilt and used as-is.
-        has_lock = any(os.path.isfile(os.path.join(app_dir, f))
-                       for f in ('package-lock.json', 'npm-shrinkwrap.json'))
-        steps.append([npm, 'ci' if has_lock else 'install', '--include=dev'])
-        scripts = _read_pkg(app_dir).get('scripts')
-        if isinstance(scripts, dict) and scripts.get('build'):
-            steps.append([npm, 'run', 'build'])
     try:
+        pkg = _read_pkg(app_dir)
         with open(_state_file(name, '.install.log'), 'w') as log:
-            for cmd in steps:
-                log.write(f"$ {' '.join(['npm'] + cmd[1:])}\n")
-                log.flush()
-                r = subprocess.run(cmd, cwd=app_dir, stdout=log, stderr=subprocess.STDOUT,
-                                   env=dict(_node_env(), NODE_ENV='production'), timeout=NPM_TIMEOUT)
-                if r.returncode != 0:
-                    raise AppError(f"npm {cmd[1]} failed (exit {r.returncode}), see log")
-            log.write('Install finished.\n')
+            _run_steps(app_dir, _install_steps(app_dir, pkg, not meta.get('npm_install', True)), log)
+            pkg = _read_pkg(app_dir)
+            main, problem = _start_spec(app_dir, pkg)
+            if problem:
+                raise AppError(problem)
+            log.write(f"Start command: {'node ' + main if main else 'npm start'}\nInstall finished.\n")
         meta = _read_meta(name)
+        meta.pop('prev_meta', None)
         meta.update(status='ready', error=None)
+        _write_env(name, meta['port'], main)
         _write_meta(name, meta)
+        shutil.rmtree(_prev_dir(name), ignore_errors=True)
         if _is_enabled() and meta.get('autostart', True):
             _ensure_unit()
             _systemctl('enable', _unit(name))
-            _systemctl('restart', _unit(name))
+            _restart_unit(name)
     except Exception as e:
+        if _restore_previous(name, f'Update failed: {e}'):
+            return
         meta = _read_meta(name)
         if meta.get('status') == 'installing':
             meta.update(status='failed', error=str(e))
         else:
             meta['error'] = str(e)
         _write_meta(name, meta)
+
+
+def _restore_previous(name, why):
+    """Put back the version an update replaced. False if there is none."""
+    prev = _prev_dir(name)
+    if not os.path.isdir(prev):
+        return False
+    dest = os.path.join(APPS_DIR, name)
+    with _lock:
+        shutil.rmtree(dest, ignore_errors=True)
+        os.rename(prev, dest)
+        meta = dict(_read_meta(name).get('prev_meta') or {})
+        meta.update(status='ready', error=f'{why} - the previous version was put back')
+        _write_meta(name, meta)
+        main, _ = _start_spec(dest, _read_pkg(dest))
+        _write_env(name, meta.get('port'), main)
+    if _is_enabled() and meta.get('autostart', True):
+        try:
+            _ensure_unit()
+            _restart_unit(name)
+        except AppError:
+            pass
+    return True
+
+
+def _restart_unit(name, action='restart'):
+    # a unit that hit its start limit (crash loop) refuses to start until reset
+    _systemctl('reset-failed', _unit(name), check=False)
+    _systemctl(action, _unit(name))
 
 
 # ── Actions ────────────────────────────────────────────────────────────────────
@@ -501,7 +708,7 @@ def _require_ready(name):
 def start(name):
     _require_ready(name)
     _ensure_unit()
-    _systemctl('start', _unit(name))
+    _restart_unit(name, 'start')
 
 
 def stop(name):
@@ -512,7 +719,7 @@ def stop(name):
 def restart(name):
     _require_ready(name)
     _ensure_unit()
-    _systemctl('restart', _unit(name))
+    _restart_unit(name)
 
 
 def set_autostart(name, enabled):
@@ -549,7 +756,9 @@ def delete(name):
         if _busy(name):
             raise AppError(f'{name} is still installing')
         _systemctl('disable', '--now', _unit(name), check=False)
+        _systemctl('reset-failed', _unit(name), check=False)
         shutil.rmtree(os.path.join(APPS_DIR, name))
+        shutil.rmtree(_prev_dir(name), ignore_errors=True)
         for ext in ('.json', '.env', '.log', '.log.1', '.install.log'):
             try:
                 os.remove(_state_file(name, ext))
@@ -558,11 +767,13 @@ def delete(name):
 
 
 def url(name):
+    """The app's address for the kiosk: its PORT, or the port it really listens on."""
     _check_name(name)
-    port = _read_meta(name).get('port')
-    if not port:
+    meta = _read_meta(name)
+    if not meta.get('port'):
         raise AppError(f'{name} has no port')
-    return f'http://localhost:{port}/'
+    state = _active_states([name]).get(name, 'unknown')
+    return _url_and_note(meta, state, _listen_ports(name) if state == 'active' else None)[0]
 
 
 def log(name):
@@ -587,7 +798,32 @@ def apply_enabled(enabled):
         for name in names:
             meta = _read_meta(name)
             if meta.get('status', 'ready') == 'ready' and meta.get('autostart', True) and not _busy(name):
+                _systemctl('reset-failed', _unit(name), check=False)
                 _systemctl('enable', '--now', _unit(name), check=False)
     else:
         for name in names:
             _systemctl('disable', '--now', _unit(name), check=False)
+
+
+# ── Log size ───────────────────────────────────────────────────────────────────
+
+def _cap_log(path):
+    """systemd appends to the app log (O_APPEND), so it can be cut in place while the app runs."""
+    try:
+        if os.path.getsize(path) <= LOG_MAX_BYTES:
+            return
+        with open(path, 'rb') as f:
+            f.seek(-LOG_KEEP_BYTES, os.SEEK_END)
+            tail = f.read()
+        with open(path + '.1', 'wb') as f:
+            f.write(tail)
+        os.truncate(path, 0)
+    except OSError:
+        pass
+
+
+def _log_watcher():
+    while True:
+        time.sleep(LOG_CHECK_SECONDS)
+        for name in _app_names():
+            _cap_log(_state_file(name, '.log'))

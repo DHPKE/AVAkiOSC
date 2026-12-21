@@ -288,6 +288,8 @@ APP_FILES="app/avakiosc.py app/webadmin.py app/screensaver.html app/nodeapps.py 
 BASE_PACKAGES="ca-certificates wget curl sudo dbus fonts-dejavu-core python3 python3-venv python3-yaml python3-flask python3-requests python3-websocket python3-click"
 # Chromium/Chrome need an X session; WPE does not
 X_PACKAGES="xserver-xorg xserver-xorg-legacy xinit openbox x11-xserver-utils unclutter xdotool x11-utils xinput onboard at-spi2-core dconf-cli xprintidle dbus-x11"
+# Compiler and git for Node.js apps: npm builds native addons (node-gyp) and fetches git dependencies
+NODE_PACKAGES="make gcc g++ git"
 # System-wide extras of a dedicated kiosk PC; left out with --appliance
 SYSTEM_PACKAGES="build-essential unattended-upgrades"
 # Paths that change on any running system (package lists, logs, caches): not part of the leftover check
@@ -505,6 +507,8 @@ setup_app() {
   loginctl enable-linger "${KIOSK_USER}" || true
   if [ "${INSTALL_NODEJS}" = "yes" ]; then
     log_step "Node.js runtime for Node.js apps"
+    # shellcheck disable=SC2086
+    apt_install ${NODE_PACKAGES}
     sudo -u "${SERVICE_USER}" -H env NODE_MAJOR="${NODE_MAJOR}" NODE_PREFIX=/opt/avakiosc/node \
       bash /opt/avakiosc/app/install-node.sh \
       || echo "WARNING: Node.js install failed; retry later from the WebAdmin (Node.js Apps card)."

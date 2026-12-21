@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """AVAkiOSC Service - Browser remote control for kiosk systems"""
 
-import os, sys, time, glob, hmac, hashlib, select, shutil, socket, subprocess, threading, signal, yaml, logging
+import os, sys, time, glob, hmac, hashlib, select, shlex, shutil, socket, subprocess, threading, signal, yaml, logging
 from urllib.parse import urlparse
 from pythonosc.dispatcher import Dispatcher
 from pythonosc.osc_server import ThreadingOSCUDPServer
@@ -136,31 +136,49 @@ def _launch_browser(target_url=None):
         return
     
     url = target_url or state['config'].get('start_url')
+    if url and url.lstrip().startswith('-'):
+        # would be read as a browser option (Chromium has options that run programs)
+        logger.error(f"Refusing URL that looks like a command-line option: {url}")
+        url = state['config'].get('start_url')
     wait_for_local_url(url, state['config'].get('local_url_wait', 60))
     if browser_engine() == 'wpe':
         launch_wpe(url)
         return
     wait_for_x()
-    cmd = state['config'].get('chrome_cmd_template').format(
+    # The URL can come from the network (OSC/UDP "start <url>"): it is put into the argument
+    # list after splitting the template, never through a shell, so quotes in it can't run commands.
+    url_token = '\x00AVKURL\x00'
+    template = state['config'].get('chrome_cmd_template').format(
         debug=state['config'].get('debug_port', 9222),
-        url=url
+        url=url_token
     )
+    cmd = [part.replace(url_token, url or '') for part in shlex.split(template)]
     
     logger.info(f"Launching: {cmd}")
     # Output is discarded: an unread PIPE fills up and eventually blocks the browser.
-    state['chrome_process'] = subprocess.Popen(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(3)
-    
-    try:
-        state['chrome_browser'] = pychrome.Browser(url=f"http://127.0.0.1:{state['config'].get('debug_port', 9222)}")
-        tabs = state['chrome_browser'].list_tab()
-        if tabs:
-            state['chrome_tab'] = tabs[0]
-            state['chrome_tab'].start()
-            logger.info("Chrome connected")
-            schedule_auto_reset()
-    except Exception as e:
-        logger.error(f"Connection error: {e}")
+    state['chrome_process'] = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # Chromium opens its DevTools port only once it is up, which takes well over the old fixed
+    # 3 s on slow ARM boards: keep trying, otherwise every OSC/WebAdmin command is ignored.
+    deadline = time.time() + state['config'].get('devtools_wait', 60)
+    error = None
+    while True:
+        try:
+            state['chrome_browser'] = pychrome.Browser(url=f"http://127.0.0.1:{state['config'].get('debug_port', 9222)}")
+            tabs = state['chrome_browser'].list_tab()
+            if tabs:
+                state['chrome_tab'] = tabs[0]
+                state['chrome_tab'].start()
+                logger.info("Chrome connected")
+                schedule_auto_reset()
+                return
+            error = 'no tab open yet'
+        except Exception as e:
+            error = e
+        if time.time() > deadline or state['chrome_process'].poll() is not None:
+            logger.error(f"Connection error: {error}")
+            return
+        time.sleep(1)
 
 
 # ── WPE WebKit (cog) ──────────────────────────────────────────────────────────

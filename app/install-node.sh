@@ -48,4 +48,9 @@ mv "${PREFIX}.new" "$PREFIX"
 rm -rf "${PREFIX}.old"
 
 export PATH="${PREFIX}/bin:${PATH}"
+# yarn and pnpm shims next to node, so package.json scripts that call them work
+# (corepack fetches the version a project asks for on first use)
+if [ -x "${PREFIX}/bin/corepack" ]; then
+  corepack enable --install-directory "${PREFIX}/bin" || echo "WARNING: corepack enable failed (yarn/pnpm shims missing)"
+fi
 echo "Installed node $(node --version), npm $(npm --version) in ${PREFIX}"

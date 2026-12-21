@@ -270,6 +270,7 @@ input:focus { border-color: var(--accent2); }
 .apps-table .app-name { font-weight: 600; }
 .apps-table .app-sub { color: var(--muted); font-size: 0.75rem; margin-top: 2px; }
 .apps-table .app-err { color: var(--danger); font-size: 0.75rem; margin-top: 2px; }
+.apps-table .app-note { color: #facc15; font-size: 0.75rem; margin-top: 2px; }
 .mono { font-family: 'SF Mono', 'Fira Code', monospace; font-size: 0.92em; }
 .btn:disabled { opacity: 0.35; cursor: not-allowed; }
 .apps-table .btns { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -613,7 +614,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       const ready = a.status === 'ready'
       const sub = [a.version ? 'v' + a.version : '', a.description || ''].filter(Boolean).join(' · ')
       return `<tr>
-        <td><div class="app-name">${n}</div>${sub ? `<div class="app-sub">${esc(sub)}</div>` : ''}${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}</td>
+        <td><div class="app-name">${n}</div>${sub ? `<div class="app-sub">${esc(sub)}</div>` : ''}${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}</td>
         <td class="mono">${esc(a.port)}</td>
         <td>${appStatePill(a)}</td>
         <td><input type="checkbox" ${a.autostart ? 'checked' : ''} onchange="appAction('${n}', 'autostart', {enabled: this.checked})"></td>
