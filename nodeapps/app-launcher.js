@@ -55,7 +55,7 @@ function followParent () {
 
 /** Keeps the environment the same as the inputs in the WebAdmin. */
 function followInputs () {
-  const packaged = { ...process.env }
+  const packaged = { __proto__: null, ...process.env } // without a prototype, as an input may be called "constructor"
   let text = ''
   let inputs = {}
   const update = () => {
@@ -64,7 +64,7 @@ function followInputs () {
     if (newText === text) return []
     let list
     try { list = newText ? JSON.parse(newText).inputs : [] } catch { return [] }
-    const newInputs = Object.fromEntries(list.map(({ name, value }) => [name, value]))
+    const newInputs = { __proto__: null, ...Object.fromEntries(list.map(({ name, value }) => [name, value])) }
     const changed = Object.keys({ ...inputs, ...newInputs }).filter((name) => inputs[name] !== newInputs[name])
     for (const name of changed) {
       const value = newInputs[name] ?? packaged[name]
@@ -95,6 +95,7 @@ function followOutputs () {
     if (text.length > MAX_OUTPUT_LENGTH || (isNew && Object.keys(run.outputs).length >= MAX_OUTPUTS)) {
       return console.error(`The output "${name}" is too long for the WebAdmin, or there are too many.`)
     }
+    if (!isNew && JSON.stringify(run.outputs[name]) === text) return // apps may repeat a value for years, and flash memory wears out
     run.outputs[name] = JSON.parse(text)
     timer = timer || setTimeout(() => { timer = undefined; writeRun() }, 1000).unref()
   })

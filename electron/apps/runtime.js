@@ -9,6 +9,7 @@ const { spawnSync } = require('child_process')
 const { unzip } = require('../../nodeapps/unzip.js')
 
 const NODE_MAJOR = 24
+const DOWNLOAD_TIMEOUT = 15 * 60 * 1000
 const BASE_URL = `https://nodejs.org/dist/latest-v${NODE_MAJOR}.x`
 
 const getNodeFile = (dir, platform = process.platform) => path.join(dir, ...(platform === 'win32' ? ['node.exe'] : ['bin', 'node']))
@@ -29,7 +30,7 @@ function findRuntime (dirs) {
 }
 
 async function download (url) {
-  const response = await fetch(url)
+  const response = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT) })
   if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`)
   return Buffer.from(await response.arrayBuffer())
 }
