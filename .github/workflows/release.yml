@@ -37,6 +37,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Test
+        run: npm test
+
       - name: Build Electron app (${{ matrix.platform }})
         run: npx electron-builder --${{ matrix.platform }} --publish never
 

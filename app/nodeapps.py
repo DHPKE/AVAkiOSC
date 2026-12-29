@@ -1,14 +1,17 @@
-"""AVAkiOSC Node.js apps - upload tarballs, install them with npm, run them as services.
+"""AVAkiOSC apps - upload Node.js apps and Node-RED flows, install them with npm, run them as services.
 
 Layout (all owned by the kiosk user, no root needed at runtime):
   /opt/avakiosc/node/                 official Node.js LTS build (node + npm), see install-node.sh
   /opt/avakiosc/apps/<name>/          app code, the directory that holds package.json
-  /opt/avakiosc/apps/.state/<name>.*  per-app settings (.json), env (.env), logs (.log, .install.log)
+  /opt/avakiosc/apps/.state/<name>.*  per-app settings (.json), env (.env), logs (.log, .install.log),
+                                      what the upload is (.d/spec.json), App data (.inputs.json, .run.json)
+
+Opening, installing and launching is done by the files of nodeapps/ in the repository, which the
+Electron app uses too: app-tool.js, app-launcher.js and app-data.js.
 
 Each app runs as a systemd *user* service (avakiosc-app@<name>.service) of the kiosk
-user with PORT=<port> in its environment, started with `npm start` (a "start" script or
-server.js) or else `node <"main" or index.js>`. The kiosk browser shows it at
-http://localhost:<port>/, or at the port the app really listens on if it ignores PORT.
+user with PORT=<port> in its environment. The kiosk browser shows its page at
+http://localhost:<port>/..., or at the port the app really listens on if it ignores PORT.
 
 Install: npm ci (npm install if the lockfile is out of sync or missing), pnpm/yarn through
 corepack when the project uses them, then `npm run build` if there is a build script.
@@ -33,7 +36,10 @@ NODE_BIN = os.path.join(NODE_DIR, 'bin')
 APPS_DIR = os.path.join(BASE_DIR, 'apps')
 STATE_DIR = os.path.join(APPS_DIR, '.state')
 RUNTIME_LOG = os.path.join(STATE_DIR, 'runtime-install.log')
-INSTALL_NODE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'install-node.sh')
+HERE = os.path.dirname(os.path.abspath(__file__))
+INSTALL_NODE_SCRIPT = os.path.join(HERE, 'install-node.sh')
+# next to this file when installed, in nodeapps/ in the repository
+TOOLS = next((d for d in (HERE, os.path.join(HERE, '..', 'nodeapps')) if os.path.isfile(os.path.join(d, 'app-tool.js'))), HERE)
 
 UNIT_TEMPLATE_NAME = 'avakiosc-app@.service'
 FIRST_PORT = 3001
@@ -47,7 +53,8 @@ TAR_SUFFIXES = ('.tar.gz', '.tar.xz', '.tar.bz2', '.tgz', '.txz', '.tbz2', '.tar
 PREV_PREFIX = '.prev-'               # previous version of an app while its update installs
 
 # A crashing app is restarted 5 times, then left "failed" (shown as crashed) instead of looping.
-# AVK_MAIN (set in the app's .env) means: no start script and no server.js, run node <file>.
+# AVK_LAUNCH (set in the app's .env) is the launch file. Apps from before App data have none, and start as
+# they did then: with node <AVK_MAIN> or npm start.
 UNIT_TEMPLATE = f"""# Managed by AVAkiOSC WebAdmin (nodeapps.py) - changes are overwritten.
 [Unit]
 Description=AVAkiOSC Node.js app %i
@@ -61,7 +68,7 @@ Environment=PATH={NODE_BIN}:/usr/local/bin:/usr/bin:/bin
 Environment=NODE_ENV=production
 EnvironmentFile={STATE_DIR}/%i.env
 ExecStartPre=-/bin/mv -f {STATE_DIR}/%i.log {STATE_DIR}/%i.log.1
-ExecStart=/bin/sh -c 'if [ -n "$$AVK_MAIN" ]; then exec node -- "$$AVK_MAIN"; else exec npm start; fi'
+ExecStart=/bin/sh -c 'if [ -n "$$AVK_LAUNCH" ]; then exec node {TOOLS}/app-launcher.js "$$AVK_LAUNCH"; elif [ -n "$$AVK_MAIN" ]; then exec node -- "$$AVK_MAIN"; else exec npm start; fi'
 StandardOutput=append:{STATE_DIR}/%i.log
 StandardError=inherit
 Restart=on-failure
@@ -102,6 +109,8 @@ def init():
                 name = entry[len(PREV_PREFIX):]
                 if NAME_RE.match(name) and not os.path.exists(os.path.join(APPS_DIR, name)):
                     os.rename(os.path.join(APPS_DIR, entry), os.path.join(APPS_DIR, name))
+                    if os.path.isdir(_prev_work_dir(name)) and not os.path.isdir(_work_dir(name)):
+                        os.rename(_prev_work_dir(name), _work_dir(name))
         for name in _app_names():
             meta = _read_meta(name)
             if meta.get('status') == 'installing':
@@ -109,7 +118,7 @@ def init():
                     continue
                 meta.update(status='failed', error='Install was interrupted, use Reinstall')
                 _write_meta(name, meta)
-            shutil.rmtree(_prev_dir(name), ignore_errors=True)
+            _drop_previous(name)
     threading.Thread(target=_log_watcher, daemon=True).start()
 
 
@@ -273,38 +282,73 @@ def _prev_dir(name):
     return os.path.join(APPS_DIR, PREV_PREFIX + name)
 
 
-def _write_env(name, port, main=None):
+def _work_dir(name):
+    """Holds spec.json, in which app-tool.js describes the app."""
+    return os.path.join(STATE_DIR, f'{name}.d')
+
+
+def _prev_work_dir(name):
+    return os.path.join(STATE_DIR, f'{PREV_PREFIX}{name}.d')
+
+
+def _prev_env_file(name):
+    return os.path.join(STATE_DIR, f'{PREV_PREFIX}{name}.env')
+
+
+def _drop_previous(name):
+    shutil.rmtree(_prev_dir(name), ignore_errors=True)
+    shutil.rmtree(_prev_work_dir(name), ignore_errors=True)
+    _remove_file(_prev_env_file(name))
+
+
+def _remove_file(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _read_spec(name):
+    return _read_json(os.path.join(_work_dir(name), 'spec.json'))
+
+
+def _write_env(name, port):
+    """What the service needs to start the app."""
+    launch = _state_file(name, '.launch.json')
+    with open(os.open(launch, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+        json.dump({'dir': os.path.join(APPS_DIR, name), 'spec': _read_spec(name), 'port': port,
+                   'inputsFile': _state_file(name, '.inputs.json'), 'runFile': _state_file(name, '.run.json')}, f)
     with open(_state_file(name, '.env'), 'w') as f:
-        f.write(f'PORT={port}\n')
-        if main:
-            f.write(f'AVK_MAIN={main}\n')
+        f.write(f'PORT={port}\nAVK_LAUNCH={launch}\n')
 
 
-def _start_spec(app_dir, pkg):
-    """How the app starts: (None, None) for `npm start` (a start script, or server.js which
-    npm runs by default), ('<file>', None) for node <file>, or (None, '<reason>') if it can't."""
-    scripts = pkg.get('scripts') if isinstance(pkg.get('scripts'), dict) else {}
-    if scripts.get('start') or os.path.isfile(os.path.join(app_dir, 'server.js')):
-        return None, None
-    candidates = []
-    main = pkg.get('main')
-    if isinstance(main, str) and main.strip():
-        main = os.path.normpath(main.strip())
-        candidates += [main, main + '.js', main + '.mjs', main + '.cjs', os.path.join(main, 'index.js')]
-    candidates.append('index.js')
-    base = os.path.realpath(app_dir)
-    for rel in candidates:
-        path = os.path.realpath(os.path.join(base, rel))
-        if _inside(base, path) and os.path.isfile(path):
-            return os.path.relpath(path, base), None
-    hint = ''
-    for out in ('dist', 'build', 'out', 'public'):
-        if os.path.isfile(os.path.join(app_dir, out, 'index.html')):
-            hint = (f' It looks like a static site ({out}/index.html): add a "start" script that '
-                    f'serves {out}/ on process.env.PORT.')
-            break
-    return None, ('No way to start the app: package.json has no "start" script and there is no '
-                  'server.js, "main" file or index.js.' + hint)
+def _run_tool(args, work, log=subprocess.DEVNULL):
+    """Runs app-tool.js. Raises its message for the user."""
+    if not os.path.isfile(os.path.join(TOOLS, 'app-tool.js')):
+        # an installer from before these files were there updated only the files that it knew
+        raise AppError('app-tool.js is missing: run setup-avakiosc.sh --update once more')
+    error_file = os.path.join(work, 'error.txt')
+    if os.path.exists(error_file):
+        os.remove(error_file)
+    cmd = [os.path.join(NODE_BIN, 'node'), os.path.join(TOOLS, 'app-tool.js'), *args]
+    try:
+        rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=_node_env(), timeout=2 * NPM_TIMEOUT).returncode
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise AppError(f'app-tool.js failed: {e}')
+    if rc != 0:
+        try:
+            with open(error_file, encoding='utf-8') as f:
+                raise AppError(f.read())
+        except OSError:
+            raise AppError(f'app-tool.js failed (exit {rc})')
 
 
 def _read_pkg(app_dir):
@@ -366,18 +410,21 @@ def _listen_ports(name):
     return sorted(ports)
 
 
-def _url_and_note(meta, state, ports):
-    """The URL the kiosk should open, and a hint when the app does not use its PORT."""
+def _url_and_note(name, meta, state, ports):
+    """The URL the kiosk should open (None without a page), and a hint when the app does not use its PORT."""
     port = meta.get('port')
-    if not port:
+    page = meta.get('page') or _read_spec(name).get('page', '/')
+    if not port or not page:
         return None, None
+    if not page.startswith('/'):
+        return page, None
     if state != 'active' or ports is None or port in ports:
-        return f'http://localhost:{port}/', None
+        return f'http://localhost:{port}{page}', None
     if ports:
-        return (f'http://localhost:{ports[0]}/',
+        return (f'http://localhost:{ports[0]}{page}',
                 f'The app ignores PORT={port} and listens on {", ".join(map(str, ports))}; '
                 f'Show in kiosk uses {ports[0]}.')
-    return f'http://localhost:{port}/', f'Nothing listens on port {port} (the app should use process.env.PORT).'
+    return f'http://localhost:{port}{page}', f'Nothing listens on port {port} (the app should use process.env.PORT).'
 
 
 def list_apps():
@@ -393,8 +440,11 @@ def list_apps():
         pkg = _read_pkg(os.path.join(APPS_DIR, name))
         state = states.get(name, 'unknown')
         ports = _listen_ports(name) if state == 'active' else None
-        url, note = _url_and_note(meta, state, ports)
+        url, note = _url_and_note(name, meta, state, ports)
+        spec = _read_spec(name)
+        note = ' '.join(filter(None, [spec.get('warning'), note])) or None
         apps.append({
+            'kind': spec.get('kind', 'node'),
             'name': name,
             'package': pkg.get('name'),
             'version': pkg.get('version'),
@@ -451,33 +501,19 @@ def _safe_extract(fileobj, dest):
         tf.extractall(dest, members=members)
 
 
-def _find_app_root(extract_dir):
-    """package.json at the top, or inside a single top-level folder (npm pack's
-    'package/', GitHub's '<repo>-<ref>/', or 'tar czf app.tgz myapp/')."""
-    if os.path.isfile(os.path.join(extract_dir, 'package.json')):
-        return extract_dir
-    entries = [e for e in os.listdir(extract_dir) if e not in ('__MACOSX', '.DS_Store')]
-    if len(entries) == 1:
-        sub = os.path.join(extract_dir, entries[0])
-        if os.path.isdir(sub) and not os.path.islink(sub) and os.path.isfile(os.path.join(sub, 'package.json')):
-            return sub
-    raise AppError('No package.json found at the top of the archive (or in its single top-level folder)')
+def _open_upload(source, filename, staging):
+    """Lets app-tool.js turn an upload, or a folder with its content, into <staging>/app and spec.json."""
+    _run_tool(['open', source, filename, staging], staging)
+    return _read_json(os.path.join(staging, 'spec.json'))
 
 
-def _pick_name(requested, pkg, filename):
+def _pick_name(requested, suggested):
     if requested:
         name = requested.strip().lower()
         if not NAME_RE.match(name):
             raise AppError('App name: lowercase letters, digits, - and _ only (max 40 characters)')
         return name
-    base = pkg.get('name') if isinstance(pkg.get('name'), str) else ''
-    if not base:
-        base = os.path.basename(filename or '')
-        for suffix in TAR_SUFFIXES:
-            if base.lower().endswith(suffix):
-                base = base[:-len(suffix)]
-                break
-    base = base.split('/')[-1].lower()
+    base = str(suggested or '').split('/')[-1].lower()
     name = re.sub(r'[^a-z0-9_-]+', '-', base).strip('-_')[:40].strip('-_')
     return name or 'app'
 
@@ -490,7 +526,7 @@ def _port_in_use(port):
         return False
 
 
-def _pick_port(name, requested, meta):
+def _pick_port(name, requested, meta, packaged=None):
     used = {_read_meta(n).get('port') for n in _app_names() if n != name}
     reserved = set(_reserved_ports())
     if requested:
@@ -503,6 +539,9 @@ def _pick_port(name, requested, meta):
         return requested
     if meta.get('port') and meta['port'] not in used:
         return meta['port']
+    if (isinstance(packaged, int) and packaged >= 1024 and packaged not in used and packaged not in reserved
+            and not _port_in_use(packaged)):
+        return packaged
     port = FIRST_PORT
     while port in used or port in reserved or _port_in_use(port):
         port += 1
@@ -510,7 +549,7 @@ def _pick_port(name, requested, meta):
 
 
 def install_upload(fileobj, filename, name=None, port=None):
-    """Unpack an uploaded app tarball and start npm install in the background.
+    """Unpack an upload (project, flows, BrightSign Pack package) and install it in the background.
     Uploading under an existing name replaces that app's code but keeps its settings."""
     if not _is_enabled():
         raise AppError('Node.js apps are disabled')
@@ -519,38 +558,41 @@ def install_upload(fileobj, filename, name=None, port=None):
     os.makedirs(STATE_DIR, exist_ok=True)
     staging = tempfile.mkdtemp(prefix='.upload-', dir=APPS_DIR)
     try:
-        extract_dir = os.path.join(staging, 'x')
-        os.mkdir(extract_dir)
-        _safe_extract(fileobj, extract_dir)
-        root = _find_app_root(extract_dir)
-        try:
-            with open(os.path.join(root, 'package.json'), encoding='utf-8') as f:
-                pkg = json.load(f)
-        except (OSError, ValueError) as e:
-            raise AppError(f'package.json is not valid JSON: {e}')
-        if not isinstance(pkg, dict):
-            raise AppError('package.json must contain a JSON object')
-        name = _pick_name(name, pkg, filename)
+        filename = os.path.basename(filename or '')
+        source = os.path.join(staging, 'x')
+        if filename.lower().endswith(TAR_SUFFIXES):
+            os.mkdir(source)
+            _safe_extract(fileobj, source)
+        else:
+            with open(source, 'wb') as f:
+                shutil.copyfileobj(fileobj, f)
+        spec = _open_upload(source, filename, staging)
+        name = _pick_name(name, spec.get('name'))
         with _lock:
             if _busy(name):
                 raise AppError(f'{name} is still installing')
             dest = os.path.join(APPS_DIR, name)
             meta = _read_meta(name)
-            port = _pick_port(name, port, meta)
+            port = _pick_port(name, port, meta, spec.get('port'))
             replaced = os.path.isdir(dest)
             if replaced:
                 _systemctl('stop', _unit(name), check=False)
-                shutil.rmtree(_prev_dir(name), ignore_errors=True)
+                _drop_previous(name)
                 meta.pop('prev_meta', None)
                 if meta.get('status', 'ready') == 'ready':
                     # a working version is kept until the new one installed; a failed update puts it back
                     os.rename(dest, _prev_dir(name))
+                    if os.path.isdir(_work_dir(name)):
+                        os.rename(_work_dir(name), _prev_work_dir(name))
+                    if os.path.isfile(_state_file(name, '.env')):
+                        shutil.copyfile(_state_file(name, '.env'), _prev_env_file(name))
                     meta['prev_meta'] = dict(meta)
                 else:
                     os.rename(dest, os.path.join(staging, 'old'))
-            os.rename(root, dest)
+            os.rename(os.path.join(staging, 'app'), dest)
+            _store_spec(name, staging)
             meta.update(port=port, autostart=meta.get('autostart', True), status='installing', error=None,
-                        npm_install=not os.path.isdir(os.path.join(dest, 'node_modules')),
+                        npm_install=not spec.get('prebuilt'),
                         uploaded=time.strftime('%Y-%m-%d %H:%M:%S'))
             _write_meta(name, meta)
             _write_env(name, port)
@@ -568,87 +610,24 @@ def _start_install(name):
     t.start()
 
 
-def _package_manager(app_dir, pkg):
-    """npm, or pnpm/yarn when the project says so (packageManager field or its lockfile)."""
-    declared = pkg.get('packageManager') if isinstance(pkg.get('packageManager'), str) else ''
-    for pm, lock in (('pnpm', 'pnpm-lock.yaml'), ('yarn', 'yarn.lock')):
-        if declared.startswith(pm + '@') or os.path.isfile(os.path.join(app_dir, lock)):
-            return pm
-    return 'npm'
-
-
-def _install_steps(app_dir, pkg, shipped_modules):
-    """[(alternatives, fatal)]: each alternative is a command; the next one runs only if the
-    previous failed. Like Heroku/Render: all dependencies (dev too), then the build script."""
-    npm = os.path.join(NODE_BIN, 'npm')
-    corepack = os.path.join(NODE_BIN, 'corepack')
-    npm_install = [npm, 'install', '--include=dev']
-    if shipped_modules:
-        # prebuilt: compile native addons for this machine and recreate node_modules/.bin links
-        # (a tarball made on Windows has .cmd shims there, made on a PC x64 binaries)
-        return [([[npm, 'rebuild']], False)]
-    steps = []
-    pm = _package_manager(app_dir, pkg)
-    if pm == 'pnpm' and os.path.isfile(corepack):
-        steps.append(([[corepack, 'pnpm', 'install', '--frozen-lockfile'],
-                       [corepack, 'pnpm', 'install', '--no-frozen-lockfile'], npm_install], True))
-    elif pm == 'yarn' and os.path.isfile(corepack):
-        steps.append(([[corepack, 'yarn', 'install'], npm_install], True))
-    elif any(os.path.isfile(os.path.join(app_dir, f)) for f in ('package-lock.json', 'npm-shrinkwrap.json')):
-        # npm ci refuses a lockfile that is out of sync with package.json: then resolve again
-        steps.append(([[npm, 'ci', '--include=dev'], npm_install], True))
-    else:
-        steps.append(([npm_install], True))
-    scripts = pkg.get('scripts') if isinstance(pkg.get('scripts'), dict) else {}
-    if scripts.get('build'):
-        steps.append(([[npm, 'run', 'build']], True))
-    return steps
-
-
-def _run_steps(app_dir, steps, log):
-    for alternatives, fatal in steps:
-        for i, cmd in enumerate(alternatives):
-            label = ' '.join([os.path.basename(cmd[0])] + cmd[1:])
-            log.write(f'$ {label}\n')
-            log.flush()
-            env = _node_env()
-            if cmd[1:3] == ['run', 'build']:
-                env['NODE_ENV'] = 'production'     # production build; installs keep dev dependencies
-            env['YARN_NODE_LINKER'] = 'node-modules'   # yarn 2+: a normal node_modules, no Plug'n'Play
-            try:
-                rc = subprocess.run(cmd, cwd=app_dir, stdout=log, stderr=subprocess.STDOUT,
-                                    env=env, timeout=NPM_TIMEOUT).returncode
-            except subprocess.TimeoutExpired:
-                rc = 'timeout'
-            if rc == 0:
-                break
-            log.write(f'--> {label} failed (exit {rc})\n')
-            if i + 1 < len(alternatives):
-                log.write('--> trying the next way\n')
-        else:
-            if fatal:
-                raise AppError(f'{label} failed (exit {rc}), see log')
-            log.write('--> continuing anyway\n')
+def _store_spec(name, staging):
+    shutil.rmtree(_work_dir(name), ignore_errors=True)
+    os.mkdir(_work_dir(name))
+    os.rename(os.path.join(staging, 'spec.json'), os.path.join(_work_dir(name), 'spec.json'))
 
 
 def _install_worker(name):
     app_dir = os.path.join(APPS_DIR, name)
     meta = _read_meta(name)
     try:
-        pkg = _read_pkg(app_dir)
         with open(_state_file(name, '.install.log'), 'w') as log:
-            _run_steps(app_dir, _install_steps(app_dir, pkg, not meta.get('npm_install', True)), log)
-            pkg = _read_pkg(app_dir)
-            main, problem = _start_spec(app_dir, pkg)
-            if problem:
-                raise AppError(problem)
-            log.write(f"Start command: {'node ' + main if main else 'npm start'}\nInstall finished.\n")
+            _run_tool(['install', _work_dir(name), app_dir], _work_dir(name), log)
         meta = _read_meta(name)
         meta.pop('prev_meta', None)
         meta.update(status='ready', error=None)
-        _write_env(name, meta['port'], main)
+        _write_env(name, meta['port'])
         _write_meta(name, meta)
-        shutil.rmtree(_prev_dir(name), ignore_errors=True)
+        _drop_previous(name)
         if _is_enabled() and meta.get('autostart', True):
             _ensure_unit()
             _systemctl('enable', _unit(name))
@@ -673,11 +652,19 @@ def _restore_previous(name, why):
     with _lock:
         shutil.rmtree(dest, ignore_errors=True)
         os.rename(prev, dest)
+        shutil.rmtree(_work_dir(name), ignore_errors=True)
         meta = dict(_read_meta(name).get('prev_meta') or {})
         meta.update(status='ready', error=f'{why} - the previous version was put back')
         _write_meta(name, meta)
-        main, _ = _start_spec(dest, _read_pkg(dest))
-        _write_env(name, meta.get('port'), main)
+        if os.path.isdir(_prev_work_dir(name)):
+            os.rename(_prev_work_dir(name), _work_dir(name))
+            _write_env(name, meta.get('port'))
+        else:
+            # From before there was a spec: it starts with its old .env again
+            _remove_file(_state_file(name, '.launch.json'))
+            if os.path.isfile(_prev_env_file(name)):
+                os.replace(_prev_env_file(name), _state_file(name, '.env'))
+        _drop_previous(name)
     if _is_enabled() and meta.get('autostart', True):
         try:
             _ensure_unit()
@@ -685,6 +672,13 @@ def _restore_previous(name, why):
         except AppError:
             pass
     return True
+
+
+def _describe_old_app(name, meta):
+    """Writes spec.json for an app that was installed before there was one. Does not change the app."""
+    os.makedirs(_work_dir(name), exist_ok=True)
+    prebuilt = '' if meta.get('npm_install', True) else 'modules'
+    _run_tool(['describe', _work_dir(name), os.path.join(APPS_DIR, name), prebuilt], _work_dir(name))
 
 
 def _restart_unit(name, action='restart'):
@@ -741,8 +735,10 @@ def reinstall(name):
     with _lock:
         if _busy(name):
             raise AppError(f'{name} is still installing')
-        _systemctl('stop', _unit(name), check=False)
         meta = _read_meta(name)
+        if not _read_spec(name):
+            _describe_old_app(name, meta)  # first, because it can fail
+        _systemctl('stop', _unit(name), check=False)
         if meta.get('npm_install', True):
             shutil.rmtree(os.path.join(APPS_DIR, name, 'node_modules'), ignore_errors=True)
         meta.update(status='installing', error=None)
@@ -758,8 +754,9 @@ def delete(name):
         _systemctl('disable', '--now', _unit(name), check=False)
         _systemctl('reset-failed', _unit(name), check=False)
         shutil.rmtree(os.path.join(APPS_DIR, name))
-        shutil.rmtree(_prev_dir(name), ignore_errors=True)
-        for ext in ('.json', '.env', '.log', '.log.1', '.install.log'):
+        _drop_previous(name)
+        shutil.rmtree(_work_dir(name), ignore_errors=True)
+        for ext in ('.json', '.env', '.log', '.log.1', '.install.log', '.launch.json', '.inputs.json', '.run.json'):
             try:
                 os.remove(_state_file(name, ext))
             except OSError:
@@ -773,7 +770,66 @@ def url(name):
     if not meta.get('port'):
         raise AppError(f'{name} has no port')
     state = _active_states([name]).get(name, 'unknown')
-    return _url_and_note(meta, state, _listen_ports(name) if state == 'active' else None)[0]
+    result = _url_and_note(name, meta, state, _listen_ports(name) if state == 'active' else None)[0]
+    if not result:
+        raise AppError(f'{name} has no page. Enter one under Data')
+    return result
+
+
+def home_url(config):
+    """The page that the kiosk loads at the start: the website, or the page of the chosen app."""
+    if config.get('start_mode') == 'app':
+        try:
+            return url(config.get('start_app'))
+        except (AppError, OSError):
+            pass  # the app was deleted
+    return config.get('start_url')
+
+
+def page(name):
+    """The page that somebody has entered for the app"""
+    _check_name(name)
+    return _read_meta(name).get('page', '')
+
+
+def set_page(name, page):
+    """The page to show: a path on the app or an address. Empty for the one that was found."""
+    _check_name(name)
+    page = str(page or '').strip()
+    if page and not re.match(r'/|https?://[^/]', page):
+        raise AppError('The page has to start with / or http://')
+    meta = _read_meta(name)
+    meta['page'] = page
+    _write_meta(name, meta)
+
+
+def _app_data(action, name, text=''):
+    _check_name(name)
+    if not os.path.isfile(_state_file(name, '.launch.json')):
+        raise AppError(f'{name} was installed before App data was there, use Reinstall')
+    cmd = [os.path.join(NODE_BIN, 'node'), os.path.join(TOOLS, 'app-data.js'), action,
+           os.path.join(_work_dir(name), 'spec.json'), _state_file(name, '.inputs.json'), _state_file(name, '.run.json')]
+    try:
+        r = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=20, env=_node_env())
+        result = json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        raise AppError(f'app-data.js failed: {e}')
+    if result.get('error'):
+        raise AppError(result['error'])
+    return result
+
+
+def app_data(name):
+    """Inputs and outputs of the app, for the WebAdmin."""
+    data = _app_data('get', name)
+    return dict(data, page=_read_meta(name).get('page', ''), found_page=_read_spec(name).get('page', ''))
+
+
+def set_inputs(name, changes):
+    """Changes App data. The launcher in the running app notices it by itself."""
+    _app_data('set', name, json.dumps(changes))
+    # Apps that do not listen for changes start again, which must not count as a crash (StartLimitBurst)
+    _systemctl('reset-failed', _unit(name), check=False)
 
 
 def log(name):

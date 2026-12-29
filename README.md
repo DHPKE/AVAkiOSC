@@ -11,13 +11,14 @@ A full-screen browser window is controlled remotely via OSC or plain UDP text me
 1. [Quick start (desktop)](#quick-start-desktop)
 2. [Escaping kiosk mode](#escaping-kiosk-mode)
 3. [Web admin panel](#web-admin-panel)
-4. [OSC command reference](#osc-command-reference)
-5. [UDP plaintext command reference](#udp-plaintext-command-reference)
-6. [Finding devices on the network (mDNS)](#finding-devices-on-the-network-mdns)
-7. [Configuration file](#configuration-file)
-8. [Building from source](#building-from-source)
-9. [Mobile (Android / iOS)](#mobile-android--ios)
-10. [Linux kiosk machine setup](#linux-kiosk-machine-setup)
+4. [Node.js apps and Node-RED flows](#nodejs-apps-and-node-red-flows)
+5. [OSC command reference](#osc-command-reference)
+6. [UDP plaintext command reference](#udp-plaintext-command-reference)
+7. [Finding devices on the network (mDNS)](#finding-devices-on-the-network-mdns)
+8. [Configuration file](#configuration-file)
+9. [Building from source](#building-from-source)
+10. [Mobile (Android / iOS)](#mobile-android--ios)
+11. [Linux kiosk machine setup](#linux-kiosk-machine-setup)
 
 ---
 
@@ -114,7 +115,40 @@ Protected by HTTP Basic Auth — default credentials: `admin` / `changeme`.
 | **Status** | Live view of current URL, active state, auto-reset timer |
 | **Find this device** | mDNS hostname and copy buttons for OSC port, UDP port, web admin URL |
 | **Navigate** | Type any URL and press Go, or use Reload / Home / Stop / Clear Cache |
-| **Settings** | Change home URL, auto-reset timer, mDNS device name (saved to disk) |
+| **Settings** | Choose what loads at the start (a website or an app), auto-reset timer, mDNS device name (saved to disk) |
+| **Apps** | Upload Node.js apps and Node-RED flows, show them on the kiosk, see their log and data |
+
+---
+
+## Node.js apps and Node-RED flows
+
+AVAkiOSC runs your own apps on the kiosk and shows their pages, on macOS, Windows and Linux. It takes the same projects as [BrightSign Pack](https://github.com/DHPKE/BrightsignApp), and its packages and backups too. The installers include Node.js 24, so nothing else has to be installed.
+
+1. Open the web admin panel and press **Switch on** in the **Apps** card. It is off at first.
+2. Choose a file or a folder, or paste flows from the clipboard, and press **Upload**.
+3. Press **Show on kiosk** to show it now, or **Load at start** to show it after every start. The same choice is in the **Settings** card: **Load at start: Website / App**.
+
+| Upload | What happens |
+|---|---|
+| Flows exported from Node-RED (`.json`) | Installs Node-RED 4.1.20 and the modules of all nodes, also of those that the export does not name |
+| Node-RED user folder (`.zip`, `.tgz`) | The same, with its settings, modules and credentials. Include hidden files such as `.config.runtime.json`, which has the key of the credentials |
+| Node.js project (`.zip`, `.tgz`, `.tar`...) | `npm ci` or `npm install` (or pnpm, yarn), `npm run build` if there is one, then the `start` script, `main`, `index.js`, `server.js` or `app.js` |
+| Package or backup of BrightSign Pack (`.zip`) | Runs as it is, also without internet. Projects in BrightScript and packages that only show a website are refused |
+| Script (`.js`) | Runs it |
+
+Good to know:
+
+- **Node-RED has no editor on the kiosk.** Change the flows on your computer and upload them again.
+- **Folders:** the browser packs a folder before it uploads it. It leaves out `.git`, and `node_modules` of projects, so npm installs the modules again. For a kiosk without internet, upload a `.zip` or `.tgz` with `node_modules` instead.
+- **Port:** the app gets a free one as `PORT`, a package keeps its own if it is free. If an app ignores `PORT`, AVAkiOSC finds out where it listens.
+- **Page:** a Node-RED dashboard is found automatically. Enter another page under **Data**. While the app starts, the kiosk says so, and loads the page as soon as it is there.
+- **Updates:** upload an app with the same name. The old version runs until the new one is installed, and stays if that fails. Files that the app wrote into its own folder are lost.
+- **Crashes:** an app that ends is started again, after a longer pause each time (up to a minute).
+- **Data:** the inputs and outputs work as in [App data of BrightSign Pack](https://github.com/DHPKE/BrightsignApp/blob/main/docs/app-data.md): `brightsign` in `package.json`, empty variables in flow tabs, `process.on('brightsign-inputs')`, `process.emit('brightsign-output')` and `setOutput` in function nodes. You can add any other environment variable. They are stored as plain text.
+- **Differences to a player:** modules with compiled code work here. What needs a BrightSign player, such as `@brightsign/...` modules, does not.
+- **Security:** apps can do everything that AVAkiOSC may do on the computer, and whoever has the password of the web admin panel can upload them. Change the default password first.
+
+Apps are stored in the folder `apps` of [userData](#where-is-userdata).
 
 ---
 
@@ -128,6 +162,7 @@ Default port: **9000 UDP**
 | `/start` | *(optional)* `string url` | Navigate to URL (or home if no arg) |
 | `/home` | — | Navigate to home URL |
 | `/stop` | — | Navigate to `about:blank` |
+| `/app` | `string name` | Show an uploaded app (desktop app only) |
 | `/reload` | — | Reload current page |
 | `/restart` | *(optional)* `string url` | Navigate to URL (or home) |
 | `/clear` | — | Clear browser cache and storage |
@@ -148,6 +183,7 @@ Send a plain UTF-8 text packet:
 
 ```
 goto https://example.com
+app my-app
 reload
 home
 stop
@@ -208,13 +244,15 @@ If none is found, built-in defaults are used.
 ### Full config reference
 
 ```yaml
-# URL to load on startup and after auto-reset
+# What to load on startup and after auto-reset: website (start_url) or app (start_app)
+start_mode: website
 start_url: "https://example.com"
+start_app: ""            # name of an uploaded app
 
 # Enable full-screen kiosk mode (false = windowed, useful for development)
 kiosk: true
 
-# Automatically load start_url after this many seconds of inactivity (0 = disabled)
+# Automatically load the website or app again after this many seconds of inactivity (0 = disabled)
 reset_time: 3600
 
 # mDNS device name — shown in OSC browser and web admin
@@ -247,6 +285,9 @@ hmac_secret: ""
 
 # Start kiosk browser on launch
 autostart: true
+
+# Run uploaded Node.js apps and Node-RED flows
+node_apps_enabled: false
 ```
 
 ### Where is userData?
@@ -274,7 +315,10 @@ npm run dev
 # Production kiosk
 npm start
 
-# Package for distribution
+# Tests of the apps
+npm test
+
+# Package for distribution (downloads the Node.js of the apps)
 npm run build:mac      # → dist/*.dmg
 npm run build:linux    # → dist/*.deb + *.AppImage
 npm run build:win      # → dist/*-Setup.exe
@@ -329,7 +373,7 @@ For a dedicated Debian/Ubuntu kiosk machine that boots straight into the browser
 sudo bash Debian-installer/setup-avakiosc.sh
 ```
 
-The Debian kiosk can also host **Node.js apps** and show them in the kiosk browser: upload an app tarball in the WebAdmin's *Node.js Apps* card, and AVAkiOSC installs it with npm and runs it. Node.js and npm are installed by the setup script. See [INSTALL.md › Node.js apps](INSTALL.md#nodejs-apps).
+The Debian kiosk can also host **Node.js apps and Node-RED flows** and show them in the kiosk browser: upload them in the WebAdmin's *Apps* card, and AVAkiOSC installs and runs them. Node.js and npm are installed by the setup script. See [INSTALL.md › Node.js apps](INSTALL.md#nodejs-apps).
 
 For the new Electron-based service on Linux, install the `.deb` from Releases and enable it as a systemd service:
 

@@ -273,12 +273,22 @@ input:focus { border-color: var(--accent2); }
 .apps-table .app-note { color: #facc15; font-size: 0.75rem; margin-top: 2px; }
 .mono { font-family: 'SF Mono', 'Fira Code', monospace; font-size: 0.92em; }
 .btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.data-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.data-grid select, .data-grid input[type=password] { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 9px 12px; }
+.data-grid small, .data-grid a { color: var(--muted); font-size: 0.74rem; }
 .apps-table .btns { display: flex; flex-wrap: wrap; gap: 6px; }
 .btn-sm { padding: 5px 10px; font-size: 0.76rem; }
 .pill { display: inline-block; padding: 2px 9px; border-radius: 10px; font-size: 0.75rem; font-weight: 600; background: rgba(107,114,128,0.15); color: var(--muted); }
 .pill.ok   { background: rgba(18,143,207,0.15); color: var(--accent2); }
 .pill.warn { background: rgba(250,204,21,0.12); color: #facc15; }
 .pill.bad  { background: rgba(248,113,113,0.15); color: var(--danger); }
+.start-switch { display:grid; grid-template-columns:1fr 1fr; border:1px solid var(--border); border-radius:6px; overflow:hidden; }
+.start-switch label { margin:0; cursor:pointer; }
+.start-switch input { position:absolute; opacity:0; width:auto; }
+.start-switch span { display:block; padding:9px; text-align:center; font-size:0.88rem; color:var(--muted); background:var(--bg); }
+.start-switch input:checked + span { background:var(--accent); color:#fff; font-weight:600; }
+.start-switch input:focus-visible + span { outline:2px solid var(--accent2); outline-offset:-2px; }
+#start-app select { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 9px 12px; }
 .upload-row { display: grid; grid-template-columns: 2fr 1fr 110px auto; gap: 8px; align-items: end; }
 .upload-row .field { margin-bottom: 0; }
 input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
@@ -352,8 +362,26 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
   <div class="card">
     <h2>Settings</h2>
     <div class="field">
-      <label>Home URL</label>
+      <label>Load at start</label>
+      <div class="start-switch">
+        <label><input type="radio" name="start-mode" value="website" checked onchange="showStartMode()"><span>Website</span></label>
+        <label><input type="radio" name="start-mode" value="app" onchange="showStartMode()"><span>App</span></label>
+      </div>
+    </div>
+    <div class="field" id="start-website">
+      <label>Website URL</label>
       <input type="url" id="cfg-start-url" placeholder="https://example.com">
+    </div>
+    <div id="start-app" hidden>
+      <div class="field">
+        <label>App</label>
+        <select id="cfg-start-app" onchange="showStartPage()"></select>
+      </div>
+      <div class="field">
+        <label>Page of the app</label>
+        <input type="text" id="cfg-start-page" placeholder="/dashboard" autocomplete="off">
+      </div>
+      <p class="muted" id="start-app-hint" style="margin-bottom:12px"></p>
     </div>
     <div class="field">
       <label>Auto-reset timer (seconds, 0 = disabled)</label>
@@ -406,7 +434,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
   </div>
 
   <div class="card wide" id="apps-card">
-    <h2>Node.js Apps</h2>
+    <h2>Apps: Node.js and Node-RED</h2>
     <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:6px">
       <div class="status-badge" id="apps-badge" style="margin-bottom:0">
         <span class="led"></span>
@@ -418,17 +446,19 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       <button class="btn btn-primary btn-sm" id="apps-enable-btn" onclick="setAppsEnabled(true)">Enable</button>
       <button class="btn btn-secondary btn-sm" id="apps-disable-btn" onclick="setAppsEnabled(false)">Disable</button>
     </div>
-    <p class="current-url" style="margin:10px 0 14px">Upload a Node.js app as a tarball (.tar.gz / .tgz / .tar.xz / .tar) with <span class="mono">package.json</span> at the top or in a single top-level folder, e.g. from <span class="mono">npm pack</span>. AVAkiOSC runs <span class="mono">npm ci</span> / <span class="mono">npm install</span> (and <span class="mono">npm run build</span> if present), then <span class="mono">npm start</span> with <span class="mono">PORT</span> set. Uploading an existing name replaces that app.</p>
+    <p class="current-url" style="margin:10px 0 14px">Upload Node-RED flows (.json), a Node.js project or Node-RED user folder (.zip, .tgz, .tar.xz ...), a package or backup of BrightSign Pack (.zip), or a script (.js). AVAkiOSC installs the modules, runs the app with <span class="mono">PORT</span> set and finds its page. Uploading an existing name replaces that app.</p>
     <pre class="log-box" id="apps-runtime-log" style="display:none"></pre>
 
     <div id="apps-body" style="display:none">
       <div class="upload-row">
         <div class="field">
-          <label>App tarball</label>
-          <input type="file" id="app-file" accept=".tar,.tgz,.gz,.txz,.xz,.tbz2,.bz2">
+          <label>App or flows</label>
+          <input type="file" id="app-file" accept=".json,.zip,.js,.cjs,.mjs,.tar,.tgz,.gz,.txz,.xz,.tbz2,.bz2" onchange="clearOther('app-folder')">
+          <label style="margin-top:8px">or a whole folder: project, Node-RED folder, package</label>
+          <input type="file" id="app-folder" webkitdirectory onchange="clearOther('app-file')">
         </div>
         <div class="field">
-          <label>Name (optional, from package.json)</label>
+          <label>Name (optional)</label>
           <input type="text" id="app-name" placeholder="my-app" autocomplete="off">
         </div>
         <div class="field">
@@ -443,6 +473,22 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
         <thead><tr><th>App</th><th>Port</th><th>State</th><th>Autostart</th><th>Actions</th></tr></thead>
         <tbody id="apps-rows"><tr><td colspan="5" class="muted">No apps uploaded yet.</td></tr></tbody>
       </table>
+
+      <form id="app-data-wrap" style="display:none;margin-top:16px" onsubmit="saveData();return false">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
+          <span class="muted">Data: <strong id="app-data-name" style="color:var(--text)"></strong></span>
+          <div style="flex:1"></div>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="closeData()">Close</button>
+        </div>
+        <div class="data-grid" id="app-inputs"></div>
+        <div class="data-grid">
+          <div class="field"><label>Add a variable (process.env)</label><input type="text" id="new-name" placeholder="NAME" autocomplete="off"></div>
+          <div class="field"><label>Its value</label><input type="text" id="new-value" autocomplete="off"></div>
+          <div class="field"><label>Page on the kiosk</label><input type="text" id="app-page" autocomplete="off"></div>
+        </div>
+        <button class="btn btn-primary btn-sm">Save</button>
+        <table class="apps-table"><thead><tr><th>Output</th><th>Value</th></tr></thead><tbody id="app-outputs"></tbody></table>
+      </form>
 
       <div id="app-log-wrap" style="display:none">
         <div style="display:flex;align-items:center;gap:8px;margin-top:16px">
@@ -490,7 +536,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       const badge = $('status-badge')
       badge.className = 'status-badge' + (s.active ? ' active' : '')
       $('status-label').textContent = s.active ? 'Active' : 'Inactive'
-      $('status-home').textContent = s.start_url || '—'
+      $('status-home').textContent = s.home || '—'
       $('status-reset').textContent = s.reset_time > 0 ? `${s.reset_time}s` : 'disabled'
       const engine = s.browser_engine === 'wpe' ? 'WPE WebKit (DRM/KMS)' : 'Chromium'
       $('status-engine').textContent = s.browser_profile ? `${engine} · ${s.browser_profile}` : engine
@@ -503,12 +549,81 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
   async function loadSettings() {
     try {
       const c = await apiFetch('GET', '/api/status')
-      $('cfg-start-url').value  = c.start_url  || ''
+      loadStart(c)
       $('cfg-reset-time').value = c.reset_time != null ? c.reset_time : 3600
       $('cfg-rotation').value   = c.screen_rotation || 'normal'
       $('cfg-screensaver-enabled').value = (c.screensaver_enabled !== false) ? 'true' : 'false'
       $('cfg-screensaver-timeout').value = c.screensaver_timeout != null ? c.screensaver_timeout : 120
     } catch (e) { /* ignore */ }
+  }
+
+  // ── What loads at the start ────────────────────────────────────────────
+  let startApp = ''      // the saved choice, which may be an app that was deleted
+  let startPageOf = null // the app that the page field belongs to
+
+  const getStartMode = () => document.querySelector('[name=start-mode]:checked').value
+
+  function loadStart (c) {
+    startApp = c.start_app || ''
+    startPageOf = null
+    $('cfg-start-url').value = c.start_url || ''
+    document.querySelector(`[name=start-mode][value=${c.start_mode === 'app' ? 'app' : 'website'}]`).checked = true
+    $('cfg-start-app').innerHTML = ''
+    showStartMode()
+  }
+
+  function showStartMode () {
+    $('start-website').hidden = getStartMode() === 'app'
+    $('start-app').hidden = getStartMode() !== 'app'
+    renderStartApps()
+  }
+
+  /** Runs whenever the list of apps was loaded, and keeps what is chosen. */
+  function renderStartApps () {
+    if (!appsState) return
+    const select = $('cfg-start-app')
+    const chosen = select.value || startApp
+    const names = appsState.apps.map(a => a.name)
+    if (chosen && !names.includes(chosen)) names.unshift(chosen)
+    const html = names.map(n => `<option value="${esc(n)}">${esc(n)}${appsState.apps.some(a => a.name === n) ? '' : ' (deleted)'}</option>`).join('')
+    if (select.dataset.html !== html || !select.options.length) {
+      select.innerHTML = select.dataset.html = html
+      if (chosen) select.value = chosen
+    }
+    $('start-app-hint').textContent = !appsState.enabled ? 'Apps are switched off. Switch them on in the Apps card.'
+      : !names.length ? 'Upload an app in the Apps card first.'
+        : 'The page is found automatically if the app has a dashboard. Otherwise enter it, such as /hello.'
+    showStartPage()
+  }
+
+  function showStartPage () {
+    const name = $('cfg-start-app').value
+    const app = appsState.apps.find(a => a.name === name)
+    const field = $('cfg-start-page')
+    const isEdited = name === startPageOf && field.value !== field.dataset.old
+    if (isEdited) return
+    if (!app) {
+      // Deleted, or there is none yet: nothing to save, so that the other settings can be saved
+      startPageOf = null
+      field.value = field.dataset.old = ''
+      return
+    }
+    startPageOf = name
+    field.value = field.dataset.old = pageOf(app)
+  }
+
+  /** The page as somebody would enter it: without the address if it is a page of the app itself. */
+  const pageOf = (app) => (app.url || '').replace(/^http:\\/\\/localhost:\\d+/, '')
+
+  /** What the form says about the start */
+  function readStart () {
+    const start = { start_mode: getStartMode(), start_url: $('cfg-start-url').value.trim() }
+    if (start.start_mode === 'website') return start
+    start.start_app = $('cfg-start-app').value
+    if (!start.start_app) throw new Error('Choose an app')
+    const field = $('cfg-start-page')
+    if (field.value.trim() !== field.dataset.old) start.start_page = field.value.trim()
+    return start
   }
 
   async function sendNav() {
@@ -527,14 +642,13 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
   }
 
   async function saveSettings() {
-    const patch = {
-      start_url:  $('cfg-start-url').value.trim(),
-      reset_time: parseInt($('cfg-reset-time').value, 10) || 0,
-      screensaver_enabled: $('cfg-screensaver-enabled').value === 'true',
-      screensaver_timeout: parseInt($('cfg-screensaver-timeout').value, 10) || 120
-    }
     try {
-      await apiFetch('POST', '/api/config', patch)
+      await apiFetch('POST', '/api/config', {
+        ...readStart(),
+        reset_time: parseInt($('cfg-reset-time').value, 10) || 0,
+        screensaver_enabled: $('cfg-screensaver-enabled').value === 'true',
+        screensaver_timeout: parseInt($('cfg-screensaver-timeout').value, 10) || 120
+      })
       toast('Settings saved, restarting service…')
       setTimeout(() => { refresh(); loadSettings() }, 1500)
     } catch (e) {
@@ -612,20 +726,21 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       const n = esc(a.name)
       const running = a.state === 'active' || a.state === 'activating'
       const ready = a.status === 'ready'
-      const sub = [a.version ? 'v' + a.version : '', a.description || ''].filter(Boolean).join(' · ')
+      const sub = [a.kind === 'node-red' ? 'Node-RED' : '', a.version ? 'v' + a.version : '', a.description || ''].filter(Boolean).join(' · ')
       return `<tr>
-        <td><div class="app-name">${n}</div>${sub ? `<div class="app-sub">${esc(sub)}</div>` : ''}${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}</td>
+        <td><div class="app-name">${n}</div>${sub ? `<div class="app-sub">${esc(sub)}</div>` : ''}${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}${ready && !a.url ? '<div class="app-note">No page found. To show the app on the kiosk, enter its page under Data or in the Settings.</div>' : ''}</td>
         <td class="mono">${esc(a.port)}</td>
         <td>${appStatePill(a)}</td>
         <td><input type="checkbox" ${a.autostart ? 'checked' : ''} onchange="appAction('${n}', 'autostart', {enabled: this.checked})"></td>
         <td><div class="btns">
-          <button class="btn btn-primary btn-sm" ${running ? '' : 'disabled'} onclick="appAction('${n}', 'show')">Show in kiosk</button>
+          <button class="btn btn-primary btn-sm" ${running && a.url ? '' : 'disabled'} onclick="appAction('${n}', 'show')">Show in kiosk</button>
           ${running
             ? `<button class="btn btn-secondary btn-sm" onclick="appAction('${n}', 'stop')">Stop</button>`
             : `<button class="btn btn-secondary btn-sm" ${ready ? '' : 'disabled'} onclick="appAction('${n}', 'start')">Start</button>`}
           <button class="btn btn-secondary btn-sm" ${ready ? '' : 'disabled'} onclick="appAction('${n}', 'restart')">Restart</button>
           <button class="btn btn-secondary btn-sm" onclick="openLog('${n}')">Log</button>
-          <button class="btn btn-secondary btn-sm" ${ready ? '' : 'disabled'} onclick="setAppHome('${n}', '${esc(a.url)}')">Set as home</button>
+          <button class="btn btn-secondary btn-sm" onclick="openData('${n}')">Data</button>
+          <button class="btn btn-secondary btn-sm" ${ready && a.url ? '' : 'disabled'} onclick="setAppHome('${n}')">Load at start</button>
           <button class="btn btn-secondary btn-sm" ${a.status === 'installing' ? 'disabled' : ''} onclick="appAction('${n}', 'reinstall')">Reinstall</button>
           <button class="btn btn-danger btn-sm" ${a.status === 'installing' ? 'disabled' : ''} onclick="deleteApp('${n}')">Delete</button>
         </div></td>
@@ -638,7 +753,9 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
     try {
       appsState = await apiFetch('GET', '/api/apps')
       renderApps()
+      renderStartApps()
       if (logApp) loadLog()
+      if (dataApp) loadOutputs()
     } catch (e) { /* ignore */ }
   }
 
@@ -666,8 +783,9 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
     loadApps()
   }
 
-  async function setAppHome(name, url) {
-    if (!confirm(`Set ${url} as the kiosk home URL and restart the kiosk?`)) return
+  async function setAppHome(name) {
+    const { url } = appsState.apps.find(a => a.name === name)
+    if (!confirm(`Load ${url} at every start, and restart the kiosk now?`)) return
     await appAction(name, 'home')
     loadSettings()
   }
@@ -678,13 +796,65 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       await apiFetch('DELETE', `/api/apps/${encodeURIComponent(name)}`)
       toast(`${name} deleted`)
       if (logApp === name) closeLog()
+      if (dataApp === name) closeData()
     } catch (e) { toast(`${name}: ${e.message}`) }
     loadApps()
   }
 
+  // ── Folders ────────────────────────────────────────────────────────────
+  /** Puts the files of a chosen folder into a .tar, which both kiosks can open. The files are only read during the upload. */
+  function packFolder (files) {
+    const paths = files.map(f => f.webkitRelativePath)
+    const top = paths[0].split('/')[0]
+    // Like the kiosk, which opens the only folder in a folder
+    const wanted = paths.filter(name => !/\\/\\.git\\/|[\\x00-\\x1f]|\\.DS_Store$/.test(name))
+    const isWanted = new Set(wanted)
+    let root = `${top}/`
+    for (let next; wanted.length; root = next) {
+      next = root + wanted[0].slice(root.length).split('/')[0] + '/'
+      if (!wanted.every(name => name.startsWith(next))) break
+    }
+    const has = name => paths.includes(root + name)
+    // The browser cannot pass on which files are programs or links, so npm has to install the modules again.
+    // Packages of BrightSign Pack are not installed, they need theirs.
+    const skipsModules = has('package.json') && !has('brightsign-start.js')
+    const encoder = new TextEncoder()
+    const parts = []
+    const add = (name, content, size, type) => {
+      const header = new Uint8Array(512)
+      const put = (text, at) => header.set(encoder.encode(text), at)
+      const octal = (number, length) => number.toString(8).padStart(length, '0')
+      put(name, 0)
+      put('0000755\\0' + '0000000\\0' + '0000000\\0' + octal(size, 11) + '\\0' + octal(Math.floor(Date.now() / 1000), 11) + '\\0' + '        ' + type, 100)
+      put('ustar\\0' + '00' + 'avakiosc', 257) // the last is the owner, by which the kiosk knows these files
+      put(octal(header.reduce((sum, byte) => sum + byte, 0), 6) + '\\0 ', 148)
+      parts.push(header, content, new Uint8Array((512 - size % 512) % 512))
+    }
+    files.forEach((file, i) => {
+      const name = paths[i]
+      if (!isWanted.has(name) || (skipsModules && name.startsWith(`${root}node_modules/`))) return
+      if (/^[\\x20-\\x7e]{1,100}$/.test(name)) return add(name, file, file.size, '0')
+      // Long names and other characters go into a record of their own, which starts with its own length
+      const record = encoder.encode(` path=${name}\\n`)
+      let length = record.length
+      while (String(length).length + record.length !== length) length = String(length).length + record.length
+      const pax = encoder.encode(`${length} path=${name}\\n`)
+      add('pax', pax, pax.length, 'x')
+      add(`file${i}`, file, file.size, '0')
+    })
+    parts.push(new Uint8Array(1024))
+    return new File(parts, `${top}.tar`)
+  }
+
+  /** Only one of the two can be uploaded. */
+  function clearOther (id) {
+    if ($(id).value) $(id).value = ''
+  }
+
   function uploadApp() {
-    const file = $('app-file').files[0]
-    if (!file) { toast('Choose a tarball first'); return }
+    const folder = [...$('app-folder').files]
+    const file = $('app-file').files[0] || (folder.length && packFolder(folder))
+    if (!file) { toast('Choose a file or a folder first'); return }
     const form = new FormData()
     form.append('file', file)
     form.append('name', $('app-name').value.trim())
@@ -704,6 +874,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       if (xhr.status === 200 && data.ok) {
         toast(`${data.name} ${data.replaced ? 'replaced' : 'uploaded'} on port ${data.port}, installing…`)
         $('app-file').value = ''
+        $('app-folder').value = ''
         $('app-name').value = ''
         $('app-port').value = ''
         openLog(data.name)
@@ -713,6 +884,77 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       loadApps()
     }
     xhr.send(form)
+  }
+
+  function inputField (i) {
+    const attributes = Object.entries(i.attributes || {}).map(([k, v]) => v === true ? k : v === false ? '' : `${k}="${esc(v)}"`).join(' ')
+    const common = `data-input="${esc(i.name)}" data-type="${esc(i.type)}" data-old="${esc(i.value || '')}"`
+    let field
+    if (i.type === 'select') {
+      // Without a valid value nothing is chosen, so that saving does not choose the first one
+      const isKnown = Object.hasOwn(i.options || {}, i.value)
+      field = `<select ${isKnown ? common : common.replace(/data-old="[^"]*"/, 'data-old=""')}>${isKnown ? '' : '<option value="" selected></option>'}${Object.entries(i.options || {}).map(([k, v]) => `<option value="${esc(k)}" ${k === i.value ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>`
+    } else if (i.type === 'secret') {
+      field = `<input type="password" autocomplete="new-password" ${common} ${attributes.replace('required', '')} placeholder="${i.is_set ? '•••••• (set, leave empty to keep)' : 'not set'}">`
+    } else {
+      field = `<input type="${i.type === 'number' ? 'number' : 'text'}" ${i.type === 'number' && !/step=/.test(attributes) ? 'step="any"' : ''} ${common} value="${esc(i.value || '')}" ${attributes}>`
+    }
+    const reset = i.is_entered ? ` <a href="#" onclick="removeInput('${esc(i.name)}');return false">${i.is_extra ? 'remove' : 'reset'}</a>` : ''
+    return `<div class="field"><label>${esc(i.label)}${reset}</label>${field}${i.hint ? `<small>${esc(i.hint)}</small>` : ''}</div>`
+  }
+
+  let dataApp = null
+
+  function openData(name) {
+    dataApp = name
+    $('app-data-name').textContent = name
+    $('app-data-wrap').style.display = ''
+    loadData()
+  }
+
+  function closeData() {
+    dataApp = null
+    $('app-data-wrap').style.display = 'none'
+  }
+
+  async function loadData() {
+    try {
+      const d = await apiFetch('GET', `/api/apps/${encodeURIComponent(dataApp)}/data`)
+      $('app-inputs').innerHTML = d.inputs.map(inputField).join('') || '<span class="muted">This app does not ask for any inputs.</span>'
+      $('new-name').value = $('new-value').value = ''
+      $('app-page').value = $('app-page').dataset.old = d.page
+      $('app-page').placeholder = d.found_page || 'none found, such as /dashboard'
+      renderOutputs(d.outputs)
+    } catch (e) { toast(e.message); closeData() }
+  }
+
+  function renderOutputs(outputs) {
+    const text = v => v === undefined ? '—' : typeof v === 'string' ? v : JSON.stringify(v)
+    $('app-outputs').innerHTML = outputs.map(o => `<tr><td>${esc(o.label)}</td><td class="mono">${esc(text(o.value))}</td></tr>`).join('') || '<tr><td colspan="2" class="muted">None yet.</td></tr>'
+  }
+
+  async function loadOutputs() {
+    try { renderOutputs((await apiFetch('GET', `/api/apps/${encodeURIComponent(dataApp)}/data`)).outputs) } catch (e) { /* ignore */ }
+  }
+
+  async function saveData() {
+    const fields = [...document.querySelectorAll('#app-inputs [data-input]')].filter(f => f.value !== f.dataset.old)
+    const inputs = fields.map(f => ({ name: f.dataset.input, value: f.value, type: f.dataset.type }))
+    if ($('new-name').value.trim()) inputs.push({ name: $('new-name').value.trim(), value: $('new-value').value })
+    const base = `/api/apps/${encodeURIComponent(dataApp)}/`
+    try {
+      if ($('app-page').value !== $('app-page').dataset.old) await apiFetch('POST', base + 'page', { page: $('app-page').value })
+      if (inputs.length) await apiFetch('POST', base + 'inputs', { inputs })
+      toast('Saved')
+      loadData()
+    } catch (e) { toast(e.message) }
+  }
+
+  async function removeInput(input) {
+    try {
+      await apiFetch('POST', `/api/apps/${encodeURIComponent(dataApp)}/inputs`, { inputs: [{ name: input, remove: true }] })
+      loadData()
+    } catch (e) { toast(e.message) }
   }
 
   function openLog(name) {
@@ -781,6 +1023,7 @@ def status():
     safe['hostname'] = socket.gethostname()
     safe['ip_addresses'] = get_ip_addresses()
     safe['active'] = is_chrome_active(cfg)
+    safe['home'] = nodeapps.home_url(cfg)
     return jsonify(safe)
 
 
@@ -797,12 +1040,39 @@ def command():
     return jsonify({'ok': True})
 
 
+def set_home(cfg, body, force=False):
+    """Changes what loads at the start. An app has to have a page, and starts at boot from now on."""
+    home = {key: body.get(key, cfg.get(key, default))
+            for key, default in (('start_mode', 'website'), ('start_app', ''), ('start_url', ''))}
+    if home['start_mode'] not in ('website', 'app'):
+        raise nodeapps.AppError('start_mode must be website or app')
+    changed = force or any(home[key] != cfg.get(key) for key in ('start_mode', 'start_app'))
+    if home['start_mode'] == 'app' and (changed or 'start_page' in body):
+        name = home['start_app']
+        old_page = nodeapps.page(name)
+        if 'start_page' in body:
+            nodeapps.set_page(name, body['start_page'])
+        try:
+            nodeapps.url(name)  # refuses an app without a page
+        except nodeapps.AppError:
+            nodeapps.set_page(name, old_page)
+            raise
+        nodeapps.set_autostart(name, True)
+        if node_apps_enabled():
+            try:
+                nodeapps.start(name)
+            except nodeapps.AppError:
+                pass  # still being installed, starts afterwards
+    cfg.update(home)
+
+
 @app.route('/api/config', methods=['POST'])
 @require_auth
 def update_config():
     body = request.get_json(force=True, silent=True) or {}
     cfg = read_config()
-    for key in ('start_url', 'reset_time', 'screensaver_enabled', 'screensaver_timeout'):
+    set_home(cfg, body)
+    for key in ('reset_time', 'screensaver_enabled', 'screensaver_timeout'):
         if key in body:
             cfg[key] = body[key]
     write_config(cfg)
@@ -962,11 +1232,15 @@ def apps_action(name, action):
         nodeapps.reinstall(name)
     elif action == 'autostart':
         nodeapps.set_autostart(name, bool(body.get('enabled')))
+    elif action == 'inputs':
+        nodeapps.set_inputs(name, body.get('inputs'))
+    elif action == 'page':
+        nodeapps.set_page(name, body.get('page'))
     elif action == 'show':
         send_osc('goto', nodeapps.url(name))
     elif action == 'home':
         cfg = read_config()
-        cfg['start_url'] = nodeapps.url(name)
+        set_home(cfg, {'start_mode': 'app', 'start_app': name}, force=True)
         write_config(cfg)
         restart_avakiosc_service()
     else:
@@ -979,6 +1253,12 @@ def apps_action(name, action):
 def apps_delete(name):
     nodeapps.delete(name)
     return jsonify({'ok': True})
+
+
+@app.route('/api/apps/<name>/data', methods=['GET'])
+@require_auth
+def apps_data(name):
+    return jsonify(nodeapps.app_data(name))
 
 
 @app.route('/api/apps/<name>/log', methods=['GET'])

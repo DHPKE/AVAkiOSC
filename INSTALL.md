@@ -200,22 +200,27 @@ sudo journalctl -u avakiosc -f
 
 ### Node.js apps
 
-The kiosk can run your own Node.js web apps and show them in the kiosk browser. This is off by default: turn it on with **Enable** in the WebAdmin's **Node.js Apps** card (or set `node_apps_enabled: true` in `config.yaml`).
+The kiosk can run your own Node.js apps and Node-RED flows and show them in the kiosk browser. This is off by default: turn it on with **Enable** in the WebAdmin's **Apps** card (or set `node_apps_enabled: true` in `config.yaml`).
 
-1. Pack the app as a tarball (`.tar.gz`, `.tgz`, `.tar.xz`, `.tar.bz2` or `.tar`). `package.json` must be at the top of the archive or in a single top-level folder, so all of these work:
-   ```bash
-   npm pack                                   # → my-app-1.0.0.tgz (files listed in package.json "files")
-   tar czf my-app.tgz --exclude=node_modules my-app/
-   ```
-   GitHub's "Download tar.gz" archives work too.
-2. Upload it in the WebAdmin. Optionally give it a name (default: the `name` from `package.json`) and a port (default: the next free port from 3001).
-3. AVAkiOSC installs and starts it the same way Heroku or Render would:
+1. Choose what to upload. [README › Node.js apps and Node-RED flows](README.md#nodejs-apps-and-node-red-flows) lists everything that works, such as:
+   - flows exported from Node-RED (`.json`), or a zipped Node-RED user folder
+   - a package or backup of BrightSign Pack (`.zip`)
+   - a Node.js project (`.zip`, `.tar.gz`, `.tgz`, `.tar.xz`, `.tar.bz2` or `.tar`) with `package.json` at the top or in a single top-level folder:
+     ```bash
+     npm pack                                   # → my-app-1.0.0.tgz (files listed in package.json "files")
+     tar czf my-app.tgz --exclude=node_modules my-app/
+     ```
+     GitHub's "Download tar.gz" archives work too.
+2. Upload it in the WebAdmin, or choose the folder of the project itself: the browser packs it, without `.git` and `node_modules`. Optionally give it a name (default: the `name` from `package.json`, or the file name) and a port (default: the one of the package if it is free, otherwise the next free port from 3001).
+3. AVAkiOSC installs and starts it:
    - Dependencies, dev dependencies included: `npm ci` if there is a `package-lock.json` (plain `npm install` if that lockfile is out of sync with `package.json`), otherwise `npm install`. Projects with a `pnpm-lock.yaml` or `yarn.lock` (or a `packageManager` field) are installed with pnpm or yarn through corepack, with npm as the fallback. Native addons are compiled for the device (node-gyp, against the runtime's own headers), and `github:`/`git+` dependencies work.
    - Then `npm run build` if the app has a `build` script.
-   - If the tarball already contains `node_modules`, the app counts as prebuilt: no install and no build, only `npm rebuild`, which compiles native addons for this device and recreates the `node_modules/.bin` links (a tarball made on Windows has none). This suits devices without internet access; if an addon cannot be rebuilt offline, the log says so.
-   - It then starts the app with `PORT=<port>` and `NODE_ENV=production`: `npm start` if there is a `start` script or a `server.js`, otherwise `node` with the file named in `"main"`, otherwise `node index.js`. An app with none of these is refused with a clear message (a static site needs a `start` script that serves it).
+   - If the archive already contains `node_modules`, the app counts as prebuilt: no install and no build, only `npm rebuild`, which compiles native addons for this device and recreates the `node_modules/.bin` links. This suits devices without internet access; if an addon cannot be rebuilt offline, the log says so. Packages of BrightSign Pack run as they are.
+   - Flows run in Node-RED 4.1.20 without its editor.
+   - It then starts the app with `PORT=<port>` and `NODE_ENV=production`: the `start` script if there is one, otherwise the file named in `"main"`, `index.js`, `server.js` or `app.js`. An app with none of these is refused with a clear message (a static site needs a `start` script that serves it).
    - The app should listen on `process.env.PORT`. If it listens on a fixed port instead, the WebAdmin says so and **Show in kiosk** opens the port it really uses.
-4. Use **Show in kiosk** to open the app in the kiosk browser, or **Set as home** to make it the start URL. At boot, the kiosk waits up to `local_url_wait` seconds (default 60) for a `localhost` start URL to answer before opening it.
+4. Use **Show in kiosk** to open the app in the kiosk browser, or **Load at start** to load it at every boot. The **Settings** card has the same choice (**Website** / **App**), where you can also enter the page of an app that has no dashboard. At boot, the kiosk waits up to `local_url_wait` seconds (default 60) for a `localhost` start URL to answer with its page before opening it.
+5. **Data** has the inputs and outputs of the app, other environment variables, and the page to show. Apps from an earlier version of AVAkiOSC need a **Reinstall** first.
 
 Uploading an app under an existing name replaces its code but keeps its port and autostart setting. If the new version fails to install or build, the previous version is put back and keeps running, and the error is shown next to the app. Each app has a **Log** with npm's output and the app's stdout/stderr, plus Start/Stop/Restart, **Reinstall** (runs npm again) and **Delete**.
 
@@ -229,6 +234,8 @@ How it works:
   ```
 - Turning the feature off in the WebAdmin stops all apps and keeps them from starting at boot.
 - `node`, `npm` and `npx` are on the `PATH` for login shells (`/etc/profile.d/avakiosc-node.sh`). **Install / Retry Node.js runtime** in the WebAdmin downloads the runtime again; this needs internet access.
+
+> After an update from a version without Node-RED support, run `--update` a second time: the first run still uses the old list of files.
 
 > Uploaded apps run with the kiosk user's permissions. Only upload code you trust, and protect the WebAdmin with a strong password.
 
