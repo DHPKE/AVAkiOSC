@@ -1,6 +1,6 @@
 {
   "name": "avakiosc",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "OSC/UDP-controlled browser kiosk — Electron (Linux / macOS / Windows)",
   "author": {
     "name": "DHPKE",
