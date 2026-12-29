@@ -9,6 +9,7 @@ const { spawnSync } = require('child_process')
 const { readAppData, linkOpenVariables } = require('./app-data.js')
 const { NODE_RED_VERSION, parseFlows, getDeclaredModules, findDashboardPage, createSettings } = require('./app-flows.js')
 const { unzip } = require('./unzip.js')
+const { isPackedFolder, unpackFolder } = require('./unpack-folder.js')
 
 const ARCHIVE = /\.(tar|tgz|txz|tbz2|tar\.(gz|xz|bz2))$/i
 const SCRIPT = /\.[cm]?js$/i
@@ -65,6 +66,7 @@ function openSource (upload, fileName, work) {
   } else {
     fs.mkdirSync(folder)
     if (/\.zip$/i.test(fileName)) unzip(upload, folder)
+    else if (isPackedFolder(upload)) unpackFolder(upload, folder)
     else if (ARCHIVE.test(fileName)) untar(upload, folder)
     else throw new Error('Upload a flow file (.json), a script (.js), or a project as .zip, .tgz or .tar')
   }

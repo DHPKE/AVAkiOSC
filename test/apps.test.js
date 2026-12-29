@@ -366,23 +366,43 @@ describe('apps', { concurrency: 6 }, () => {
     ].map((text) => /  function packFolder[^]*?\n  }\r?\n/.exec(text)[0].replaceAll('\r', ''))
     assert.equal(pages[0], pages[1])
     const packFolder = new Function(`${pages[0]}; return packFolder`)()
-    const pack = async (files) => {
-      const list = Object.entries(files).map(([name, text]) => Object.defineProperty(new File([text], path.basename(name)), 'webkitRelativePath', { value: `Mein Projekt/${name}` }))
+    const pack = async (files, top = 'Mein Projekt') => {
+      const list = Object.entries(files).map(([name, text]) => Object.defineProperty(new File([text], path.basename(name)), 'webkitRelativePath', { value: `${top}/${name}` }))
       const file = packFolder(list)
       return open(Buffer.from(await file.arrayBuffer()), file.name)
     }
     const long = `public/${'long-folder-name/'.repeat(9)}page.html`
     const { spec, app } = await pack({
       'package.json': '{"scripts":{"start":"node index.js"}}', 'index.js': 'x'.repeat(512), 'public/Übersicht 1.html': 'ü', [long]: 'long', empty: '',
-      '.config.json': '{}', '.git/HEAD': 'x', 'node_modules/a/index.js': 'x'
+      '.config.json': '{}', '.git/HEAD': 'x', 'node_modules/a/index.js': 'x', 'client/package.json': '{}', 'client/node_modules/b/index.js': 'b',
+      '測試/😀.txt': 'emoji', 'Icon\r': '', 'public/.DS_Store': 'x'
     })
     assert.deepEqual([spec.kind, spec.name, spec.prebuilt], ['node', 'Mein Projekt', ''])
-    assert.deepEqual(fs.readdirSync(app).sort(), ['.config.json', 'empty', 'index.js', 'package.json', 'public'])
+    assert.deepEqual(fs.readdirSync(app).sort(), ['.config.json', 'client', 'empty', 'index.js', 'package.json', 'public', '測試'].sort())
+    assert.equal(fs.readFileSync(path.join(app, '測試/😀.txt'), 'utf8'), 'emoji')
+    assert.ok(fs.existsSync(path.join(app, 'client/node_modules/b/index.js'))) // nobody would install these again
     assert.equal(fs.readFileSync(path.join(app, 'index.js'), 'utf8').length, 512)
     assert.equal(fs.readFileSync(path.join(app, 'public/Übersicht 1.html'), 'utf8'), 'ü')
     assert.equal(fs.readFileSync(path.join(app, long), 'utf8'), 'long')
     assert.equal((await pack({ 'flows.json': '[{"id":"1","type":"tab"}]' })).spec.kind, 'node-red')
     assert.equal((await pack({ 'index.js': '', 'node_modules/a/index.js': '' })).spec.prebuilt, 'modules')
+  })
+
+  test('the kiosk refuses unsafe names in packed folders', () => {
+    const entry = (name, type, content) => {
+      const block = Buffer.alloc(1024)
+      block.write(name, 0)
+      block.write(content.length.toString(8).padStart(11, '0'), 124)
+      block.write(type, 156)
+      block.write('ustar\0' + '00avakiosc', 257)
+      block.write(content, 512)
+      return block
+    }
+    const tar = (name) => Buffer.concat([entry('pax', 'x', `${name.length + 9} path=${name}\n`), entry('a', '0', 'x'), Buffer.alloc(1024)])
+    assert.throws(() => open(tar('../../evil.js'), 'a.tar'), /Unsafe path/)
+    assert.throws(() => open(tar('/evil.js'), 'a.tar'), /Unsafe path/)
+    assert.throws(() => open(tar('a/index.js').subarray(0, 1536), 'a.tar'), /not complete/)
+    if (process.platform === 'win32') assert.throws(() => open(tar('a/x:y.js'), 'a.tar'), /Windows cannot store/)
   })
 
   test('data files are not flows, and Node-RED folders keep their own names', () => {

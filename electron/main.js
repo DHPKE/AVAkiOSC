@@ -213,14 +213,17 @@ function getHomeUrl () {
 }
 
 /** Changes what loads at the start. An app has to have a page, and starts with AVAkiOSC from now on. */
-function setHome (changes) {
+function setHome (changes, isForced = false) {
   const { start_mode: mode = cfg.start_mode, start_app: name = cfg.start_app, start_url: url = cfg.start_url, start_page: page } = changes
   if (!['website', 'app'].includes(mode)) throw new Error('start_mode must be website or app')
-  if (mode === 'app' && (page !== undefined || mode !== cfg.start_mode || name !== cfg.start_app)) {
+  if (mode === 'app' && (isForced || page !== undefined || mode !== cfg.start_mode || name !== cfg.start_app)) {
     if (!name) throw new Error('Choose an app')
-    const { current } = apps.check(name)
+    const { current, page: oldPage } = apps.check(name)
     if (page !== undefined) apps.setPage(name, page)
-    if (!apps.getUrl(name)) throw new Error(`${name} has no page. Enter one, such as /dashboard`)
+    if (!apps.getUrl(name)) {
+      apps.setPage(name, oldPage)
+      throw new Error(`${name} has no page. Enter one, such as /dashboard`)
+    }
     apps.setAutostart(name, true)
     if (current && cfg.node_apps_enabled && apps.getState(name) === 'inactive') apps.start(name)
   }
@@ -767,7 +770,7 @@ function startApps () {
 const appKiosk = {
   show: navigate,
   setHome (name) {
-    setHome({ start_mode: 'app', start_app: name })
+    setHome({ start_mode: 'app', start_app: name }, true) // starts it, also if it is the home page already
     saveConfig()
     navigate(getHomeUrl())
   },

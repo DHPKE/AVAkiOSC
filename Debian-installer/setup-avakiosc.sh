@@ -284,7 +284,7 @@ STATE_DIR="${AVK_STATE_DIR:-/var/lib/avakiosc-install}"
 REPO_RAW="${AVK_REPO_RAW:-https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main}"
 UNIT_SRC="Debian-installer"
 INSTALLER_SRC="Debian-installer/setup-avakiosc.sh"
-APP_FILES="app/avakiosc.py app/webadmin.py app/screensaver.html app/nodeapps.py app/install-node.sh electron/webadmin/pke-logo.svg nodeapps/app-tool.js nodeapps/app-source.js nodeapps/app-flows.js nodeapps/app-data.js nodeapps/app-install.js nodeapps/app-launcher.js nodeapps/unzip.js"
+APP_FILES="app/avakiosc.py app/webadmin.py app/screensaver.html app/nodeapps.py app/install-node.sh electron/webadmin/pke-logo.svg nodeapps/app-tool.js nodeapps/app-source.js nodeapps/app-flows.js nodeapps/app-data.js nodeapps/app-install.js nodeapps/app-launcher.js nodeapps/unzip.js nodeapps/unpack-folder.js"
 BASE_PACKAGES="ca-certificates wget curl sudo dbus fonts-dejavu-core python3 python3-venv python3-yaml python3-flask python3-requests python3-websocket python3-click"
 # Chromium/Chrome need an X session; WPE does not
 X_PACKAGES="xserver-xorg xserver-xorg-legacy xinit openbox x11-xserver-utils unclutter xdotool x11-utils xinput onboard at-spi2-core dconf-cli xprintidle dbus-x11"

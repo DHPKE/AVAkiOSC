@@ -601,7 +601,13 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
     const app = appsState.apps.find(a => a.name === name)
     const field = $('cfg-start-page')
     const isEdited = name === startPageOf && field.value !== field.dataset.old
-    if (!app || isEdited) return
+    if (isEdited) return
+    if (!app) {
+      // Deleted, or there is none yet: nothing to save, so that the other settings can be saved
+      startPageOf = null
+      field.value = field.dataset.old = ''
+      return
+    }
     startPageOf = name
     field.value = field.dataset.old = pageOf(app)
   }
@@ -800,7 +806,15 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
   function packFolder (files) {
     const paths = files.map(f => f.webkitRelativePath)
     const top = paths[0].split('/')[0]
-    const has = name => paths.includes(`${top}/${name}`)
+    // Like the kiosk, which opens the only folder in a folder
+    const wanted = paths.filter(name => !/\\/\\.git\\/|[\\x00-\\x1f]|\\.DS_Store$/.test(name))
+    const isWanted = new Set(wanted)
+    let root = `${top}/`
+    for (let next; wanted.length; root = next) {
+      next = root + wanted[0].slice(root.length).split('/')[0] + '/'
+      if (!wanted.every(name => name.startsWith(next))) break
+    }
+    const has = name => paths.includes(root + name)
     // The browser cannot pass on which files are programs or links, so npm has to install the modules again.
     // Packages of BrightSign Pack are not installed, they need theirs.
     const skipsModules = has('package.json') && !has('brightsign-start.js')
@@ -812,13 +826,13 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       const octal = (number, length) => number.toString(8).padStart(length, '0')
       put(name, 0)
       put('0000755\\0' + '0000000\\0' + '0000000\\0' + octal(size, 11) + '\\0' + octal(Math.floor(Date.now() / 1000), 11) + '\\0' + '        ' + type, 100)
-      put('ustar\\0' + '00', 257)
+      put('ustar\\0' + '00' + 'avakiosc', 257) // the last is the owner, by which the kiosk knows these files
       put(octal(header.reduce((sum, byte) => sum + byte, 0), 6) + '\\0 ', 148)
       parts.push(header, content, new Uint8Array((512 - size % 512) % 512))
     }
     files.forEach((file, i) => {
       const name = paths[i]
-      if (name.includes('/.git/') || (skipsModules && name.startsWith(`${top}/node_modules/`))) return
+      if (!isWanted.has(name) || (skipsModules && name.startsWith(`${root}node_modules/`))) return
       if (/^[\\x20-\\x7e]{1,100}$/.test(name)) return add(name, file, file.size, '0')
       // Long names and other characters go into a record of their own, which starts with its own length
       const record = encoder.encode(` path=${name}\\n`)
@@ -1026,18 +1040,23 @@ def command():
     return jsonify({'ok': True})
 
 
-def set_home(cfg, body):
+def set_home(cfg, body, force=False):
     """Changes what loads at the start. An app has to have a page, and starts at boot from now on."""
     home = {key: body.get(key, cfg.get(key, default))
             for key, default in (('start_mode', 'website'), ('start_app', ''), ('start_url', ''))}
     if home['start_mode'] not in ('website', 'app'):
         raise nodeapps.AppError('start_mode must be website or app')
-    changed = any(home[key] != cfg.get(key) for key in ('start_mode', 'start_app'))
+    changed = force or any(home[key] != cfg.get(key) for key in ('start_mode', 'start_app'))
     if home['start_mode'] == 'app' and (changed or 'start_page' in body):
         name = home['start_app']
+        old_page = nodeapps.page(name)
         if 'start_page' in body:
             nodeapps.set_page(name, body['start_page'])
-        nodeapps.url(name)  # refuses an app that does not exist or has no page
+        try:
+            nodeapps.url(name)  # refuses an app without a page
+        except nodeapps.AppError:
+            nodeapps.set_page(name, old_page)
+            raise
         nodeapps.set_autostart(name, True)
         if node_apps_enabled():
             try:
@@ -1221,7 +1240,7 @@ def apps_action(name, action):
         send_osc('goto', nodeapps.url(name))
     elif action == 'home':
         cfg = read_config()
-        set_home(cfg, {'start_mode': 'app', 'start_app': name})
+        set_home(cfg, {'start_mode': 'app', 'start_app': name}, force=True)
         write_config(cfg)
         restart_avakiosc_service()
     else:

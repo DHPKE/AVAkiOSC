@@ -786,6 +786,12 @@ def home_url(config):
     return config.get('start_url')
 
 
+def page(name):
+    """The page that somebody has entered for the app"""
+    _check_name(name)
+    return _read_meta(name).get('page', '')
+
+
 def set_page(name, page):
     """The page to show: a path on the app or an address. Empty for the one that was found."""
     _check_name(name)
