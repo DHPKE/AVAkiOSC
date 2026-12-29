@@ -6,7 +6,7 @@
  *  - Listens for OSC on a configurable UDP port
  *  - Advertises itself via mDNS (_osc._udp) so controllers can find it
  *  - Browses mDNS to discover other AVAkiOSC instances on the LAN
- *  - Triple-tap anywhere opens the settings/admin overlay
+ *  - Triple-tap on the top left corner opens the settings/admin overlay
  *
  * Build:
  *   cd src/mobile
@@ -20,7 +20,7 @@
  */
 
 import { UdpPlugin }  from '@capacitor-community/udp'
-import { Zeroconf }   from 'capacitor-zeroconf'
+import { ZeroConf }   from 'capacitor-zeroconf'
 import { StatusBar, Style } from '@capacitor/status-bar'
 
 // ── Persistent config (localStorage) ──────────────────────────────────────
@@ -65,6 +65,11 @@ let currentUrl   = cfg.home_url
 
 function goTo (url) {
   if (!url) return
+  // javascript:, file: and data: addresses could run code in the app or read its files
+  if (!/^https?:\/\//i.test(url)) {
+    toast('Only http(s) addresses can be opened')
+    return
+  }
   currentUrl = url
   kiosk.src  = url
   scheduleReset()
@@ -104,6 +109,9 @@ function dispatchCmd (cmd, params = {}) {
       break
   }
 }
+
+// Load the page again when the network comes back
+window.addEventListener('online', doReload)
 
 // ── OSC packet parser ──────────────────────────────────────────────────────
 //  Parses the most common OSC types: s (string), i (int32), f (float32)
@@ -154,6 +162,32 @@ function parseOsc (buf) {
 
 let socketId = null
 
+function onPacket (info) {
+  let msg = null
+  try {
+    msg = parseOsc(Uint8Array.from(atob(info.data), c => c.charCodeAt(0)))
+  } catch (e) {
+    console.warn('[udp] unreadable packet', e.message)
+  }
+  if (!msg) return
+
+  const cmd   = msg.address.replace(/^\//, '')
+  const parms = {}
+  if (['start', 'restart', 'goto'].includes(cmd)) parms.url = msg.args[0]
+  if (cmd === 'set_reset_time') parms.seconds = msg.args[0]
+  dispatchCmd(cmd, parms)
+}
+
+// Once: startUdp runs again on every settings change
+function listenUdp () {
+  try {
+    UdpPlugin.addListener('receive', onPacket)
+    UdpPlugin.addListener('receiveError', (err) => console.error('[udp] error', err))
+  } catch (e) {
+    console.error('[udp] listen failed', e)
+  }
+}
+
 async function startUdp (port) {
   try {
     if (socketId !== null) {
@@ -166,22 +200,6 @@ async function startUdp (port) {
 
     await UdpPlugin.bind({ socketId, address: '0.0.0.0', port })
 
-    UdpPlugin.addListener('receive', (info) => {
-      const raw = Uint8Array.from(atob(info.data), c => c.charCodeAt(0))
-      const msg = parseOsc(raw)
-      if (!msg) return
-
-      const cmd   = msg.address.replace(/^\//, '')
-      const parms = {}
-      if (['start', 'restart', 'goto'].includes(cmd)) parms.url = msg.args[0]
-      if (cmd === 'set_reset_time') parms.seconds = msg.args[0]
-      dispatchCmd(cmd, parms)
-    })
-
-    UdpPlugin.addListener('receiveError', (err) => {
-      console.error('[udp] error', err)
-    })
-
     oscStatus.textContent = `listening on :${port}`
     console.log(`[udp] bound to 0.0.0.0:${port}`)
   } catch (e) {
@@ -192,12 +210,13 @@ async function startUdp (port) {
 
 // ── mDNS: advertise + browse ───────────────────────────────────────────────
 
-const peers = new Map()   // name → { hostname, port, ipv4 }
+const peers  = new Map()   // name → { hostname, port, ipv4 } of the OSC service
+const admins = new Map()   // same name → the web admin of that device
 
 async function startMdns () {
   try {
     // Advertise this device so OSC controllers can discover it
-    await Zeroconf.register({
+    await ZeroConf.register({
       domain: 'local.',
       type:   '_osc._udp',
       name:   `AVAkiOSC (${cfg.device_name})`,
@@ -206,23 +225,38 @@ async function startMdns () {
     })
     console.log(`[mdns] advertising "${cfg.device_name}" on :${cfg.osc_port}`)
 
-    // Browse for other instances on the LAN
-    await Zeroconf.watch({ type: '_osc._udp', domain: 'local.' })
-
-    Zeroconf.addListener('update', (result) => {
-      const { action, service } = result
-      if (!service) return
-
-      if (action === 'added' || action === 'resolved') {
-        peers.set(service.name, service)
-      } else if (action === 'removed') {
-        peers.delete(service.name)
-      }
-      renderDeviceList()
-    })
+    // Browse for other instances on the LAN, and for their web admins
+    await watchMdns('_osc._udp', peers, name => name)
+    await watchMdns('_http._tcp', admins, name =>
+      name.startsWith('AVAkiOSC Admin (') ? name.replace(' Admin (', ' (') : null)
   } catch (e) {
     console.warn('[mdns] not available:', e.message)
   }
+}
+
+async function watchMdns (type, found, keyOf) {
+  await ZeroConf.watch({ type, domain: 'local.' }, (result) => {
+    const { action, service } = result || {}
+    const key = service && keyOf(service.name)
+    if (!key) return
+
+    if (action === 'added' || action === 'resolved') {
+      found.set(key, service)
+    } else if (action === 'removed') {
+      found.delete(key)
+    }
+    renderDeviceList()
+  })
+}
+
+const addressOf = (svc) => (svc.ipv4Addresses && svc.ipv4Addresses[0]) || svc.hostname || ''
+
+// Names and addresses come from the network: only ever set as text
+function element (tag, className, text) {
+  const el = document.createElement(tag)
+  el.className = className
+  el.textContent = text
+  return el
 }
 
 function renderDeviceList () {
@@ -231,31 +265,31 @@ function renderDeviceList () {
     return
   }
 
-  const isSelf = (name) => name === `AVAkiOSC (${cfg.device_name})`
-
   deviceList.innerHTML = ''
   for (const [name, svc] of peers) {
-    const ip   = (svc.ipv4Addresses && svc.ipv4Addresses[0]) || svc.hostname || ''
-    const port = svc.port || 9000
-    const self = isSelf(name)
+    const self  = name === `AVAkiOSC (${cfg.device_name})`
+    const admin = !self && admins.get(name)
 
-    const div = document.createElement('div')
-    div.className = 'device-item' + (self ? ' own' : '')
-    div.innerHTML = `
-      <div>
-        <div class="dname">${esc(name)}${self ? ' (this device)' : ''}</div>
-        <div class="daddr">${esc(ip)}:${port}</div>
-      </div>
-      ${!self ? `<button onclick="relayTo('${esc(ip)}',${port})">Control</button>` : ''}
-    `
+    const info = element('div', '', '')
+    info.append(
+      element('div', 'dname', name + (self ? ' (this device)' : '')),
+      element('div', 'daddr', `${addressOf(svc)}:${svc.port || 9000}`)
+    )
+    const div = element('div', 'device-item' + (self ? ' own' : ''), '')
+    div.append(info)
+
+    if (admin) {
+      const button = element('button', '', 'Control')
+      button.addEventListener('click', () => openAdmin(addressOf(admin), admin.port))
+      div.append(button)
+    }
     deviceList.appendChild(div)
   }
 }
 
 // Open the web admin of a discovered peer in the kiosk iframe
-window.relayTo = (ip, port) => {
-  const url = `http://${ip}:${port}`
-  goTo(url)
+function openAdmin (ip, port) {
+  goTo(`http://${ip}:${port}`)
   closeOverlay()
   toast(`Opening admin for ${ip}:${port}`)
 }
@@ -284,9 +318,9 @@ window.applySettings = async () => {
   closeOverlay()
 }
 
-// Triple-tap anywhere to open overlay
+// Triple-tap on the corner to open overlay: taps on the iframe never reach this page
 let tapCount = 0, tapTimer = null
-document.addEventListener('click', () => {
+document.getElementById('corner').addEventListener('click', () => {
   tapCount++
   if (tapCount === 3) {
     tapCount = 0
@@ -307,12 +341,6 @@ window.toast = (msg) => {
   toastTimer = setTimeout(() => t.classList.remove('show'), 2400)
 }
 
-function esc (s) {
-  return String(s)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
-}
-
 // ── Init ───────────────────────────────────────────────────────────────────
 
 async function init () {
@@ -323,6 +351,7 @@ async function init () {
   goTo(cfg.home_url)
 
   // Start OSC listener
+  listenUdp()
   await startUdp(cfg.osc_port)
 
   // mDNS (native only)
