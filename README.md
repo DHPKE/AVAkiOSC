@@ -36,6 +36,8 @@ Go to [Releases](https://github.com/DHPKE/AVAkiOSC/releases) and download the fi
 | Linux (any distro) | `AVAkiOSC-*.AppImage` |
 | Windows | `AVAkiOSC-Setup-*.exe` |
 
+macOS 13 (Ventura) or newer is required.
+
 ### Run in development mode (no kiosk)
 
 ```bash
