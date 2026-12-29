@@ -1,92 +1,46 @@
 'use strict'
 
-const { app, BrowserWindow, dialog } = require('electron')
+const { app, BrowserWindow, Menu, powerSaveBlocker, session } = require('electron')
 const path  = require('path')
 const fs    = require('fs')
 const os    = require('os')
 const http  = require('http')
 const dgram = require('dgram')
-const yaml  = require('js-yaml')
+const { isIPv4 } = require('net')
 const { execFileSync, execFile } = require('child_process')
 const { Server: OscServer } = require('node-osc')
 const { Bonjour } = require('bonjour-service')
 const { AppManager } = require('./apps/manager')
-const { PageLoader } = require('./apps/page-loader')
+const { PageLoader, escape } = require('./apps/page-loader')
 const { createAppRoutes } = require('./apps/routes')
+const { DEFAULTS, parseBool, checkUrl, cleanConfig, loadConfig, saveConfig: writeConfig, isSame, checkSignature } = require('./config')
+
+const PORT_RETRY = 10 * 1000
+const HANG_TIMEOUT = 30 * 1000
+const MAX_TIMEOUT = 2 ** 31 - 1 // setTimeout fires at once if it is longer
+const MAX_BODY = 1024 * 1024
+
+// Without these, Electron shows an error box over the kiosk and waits for somebody to close it
+process.on('uncaughtException', (e) => console.error('[app]', e))
+process.on('unhandledRejection', (e) => console.error('[app]', e))
+// When the terminal is gone, logging that a line could not be written would fail as well, without end
+for (const output of [process.stdout, process.stderr]) output.on('error', () => {})
 
 // ── Config ─────────────────────────────────────────────────────────────────
 
-const DEFAULTS = {
-  start_mode:     'website', // or 'app'
-  start_url:      'https://example.com',
-  start_app:      '',        // the name of an uploaded app, for start_mode 'app'
-  osc_bind:       '0.0.0.0',
-  osc_port:       9000,
-  udp_text_bind:  '0.0.0.0',
-  udp_text_port:  9100,
-  web_bind:       '0.0.0.0',
-  web_port:       8080,
-  web_user:       'admin',
-  web_pass:       'changeme',
-  reset_time:     3600,
-  hmac_secret:    '',
-  allowed_ips:    [],
-  kiosk:            true,
-  mdns_name:        os.hostname(),
-  autostart:        true,
-  hide_cursor:      false,
-  disable_touch:    false,
-  disable_keyboard: false,
-  test_mode:        false,
-  always_on_top:    false,
-  launch_at_login:  false,
-  ntp_server:       '',
-  reload_schedules: [],
-  node_apps_enabled: false
-  // reload_schedules entries: { enabled, time: 'HH:MM', days: [0-6], type: 'daily'|'weekly' }
-  // days: 0=Sun,1=Mon,...,6=Sat
-}
-
 let cfg = { ...DEFAULTS }
-
-function getConfigPaths () {
-  return [
-    process.env.AVAKIOSC_CONFIG,
-    path.join(app.getPath('userData'), 'config.yaml'),
-    '/etc/avakiosc/config.yaml'
-  ].filter(Boolean)
-}
-
 let configFilePath = null
 
-function userDataConfigPath () {
-  return path.join(app.getPath('userData'), 'config.yaml')
-}
-
-function loadConfig () {
-  for (const p of getConfigPaths()) {
-    if (fs.existsSync(p)) {
-      try {
-        const loaded = yaml.load(fs.readFileSync(p, 'utf8'))
-        cfg = { ...DEFAULTS, ...loaded }
-        configFilePath = p
-        console.log(`[config] loaded: ${p}`)
-        return
-      } catch (e) {
-        console.error(`[config] ${p}: ${e.message}`)
-      }
-    }
-  }
-  // No config found — always write to userData (writable without root)
-  configFilePath = userDataConfigPath()
-  console.log('[config] using defaults')
+function readConfig () {
+  const userDataPath = path.join(app.getPath('userData'), 'config.yaml')
+  const loaded = loadConfig([process.env.AVAKIOSC_CONFIG, userDataPath, '/etc/avakiosc/config.yaml'].filter(Boolean))
+  cfg = loaded.config
+  configFilePath = loaded.path || userDataPath // writable without root
+  console.log(loaded.path ? `[config] loaded: ${loaded.path}` : '[config] using defaults')
 }
 
 function saveConfig () {
-  const p = configFilePath || userDataConfigPath()
-  fs.mkdirSync(path.dirname(p), { recursive: true })
-  fs.writeFileSync(p, yaml.dump(cfg), 'utf8')
-  console.log(`[config] saved: ${p}`)
+  if (writeConfig(configFilePath, cfg)) console.log(`[config] saved: ${configFilePath}`)
 }
 
 // ── State ──────────────────────────────────────────────────────────────────
@@ -99,11 +53,40 @@ let resetTimer      = null
 let currentUrl      = null
 let keyboardBlocker      = null
 let blurRefocusHandler   = null
-let scheduleTimer        = null  // fires every minute to check reload_schedules
+let scheduleTimer        = null  // fires at the next minute to check reload_schedules
+let lastMinute           = 0     // the last minute that was checked
 let ntpTimer             = null  // periodic NTP sync
 let apps                 = null  // uploaded Node.js apps and Node-RED flows
 
 const pages = new PageLoader(() => mainWindow, () => apps)
+
+let isQuitting = false
+
+const logged = new Set()
+setInterval(() => logged.clear(), 60 * 60 * 1000)
+
+/** For what anybody on the network can cause as often as they like. */
+function warnOnce (message) {
+  const text = message.slice(0, 300)
+  if (logged.has(text) || logged.size >= 200) return
+  logged.add(text)
+  console.warn(text)
+  if (logged.size === 200) console.warn('[app] too many different warnings, the next ones are not logged for up to an hour')
+}
+
+/** Calls listen() again until the port is free: that must not keep the kiosk from starting. */
+function keepListening (name, server, address, listen) {
+  let isListening = false
+  let lastError = ''
+  server.on('listening', () => {
+    isListening = true
+    console.log(`[${name}] listening on ${address}`)
+  })
+  server.on('error', (e) => {
+    if (e.message !== lastError) console.error(`[${name}] ${lastError = e.message}`)
+    if (!isListening) setTimeout(() => { if (!isQuitting) listen() }, PORT_RETRY)
+  })
+}
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -199,7 +182,7 @@ function getStatus () {
     always_on_top:    cfg.always_on_top,
     launch_at_login:  cfg.launch_at_login,
     ntp_server:       cfg.ntp_server,
-    reload_schedules: cfg.reload_schedules || []
+    reload_schedules: cfg.reload_schedules
   }
 }
 
@@ -214,8 +197,10 @@ function getHomeUrl () {
 
 /** Changes what loads at the start. An app has to have a page, and starts with AVAkiOSC from now on. */
 function setHome (changes, isForced = false) {
-  const { start_mode: mode = cfg.start_mode, start_app: name = cfg.start_app, start_url: url = cfg.start_url, start_page: page } = changes
+  const { start_mode: mode = cfg.start_mode, start_app: name = cfg.start_app, start_page: page } = changes
   if (!['website', 'app'].includes(mode)) throw new Error('start_mode must be website or app')
+  // The form also sends the address while an app is chosen, and it may be empty then
+  const url = changes.start_url === undefined || (mode === 'app' && !changes.start_url) ? cfg.start_url : checkUrl(changes.start_url)
   if (mode === 'app' && (isForced || page !== undefined || mode !== cfg.start_mode || name !== cfg.start_app)) {
     if (!name) throw new Error('Choose an app')
     const { current, page: oldPage } = apps.check(name)
@@ -230,14 +215,20 @@ function setHome (changes, isForced = false) {
   Object.assign(cfg, { start_mode: mode, start_app: name, start_url: url })
 }
 
-// ── Commands ───────────────────────────────────────────────────────────────
+// ── Navigation ─────────────────────────────────────────────────────────────
 
-function navigate (url) {
-  if (!url) return
+function navigate (address) {
+  const url = checkUrl(address)
   currentUrl = url
-  pages.show(url)
   scheduleReset()
+  pages.show(url)
   console.log(`[nav] → ${url}`)
+}
+
+/** Shows again what should be on the screen. Leaves the reset timer alone, so that it also ends a page that keeps crashing. */
+function showCurrent () {
+  if (cfg.test_mode) loadTestMode()
+  else pages.show(currentUrl || getHomeUrl())
 }
 
 function reload () {
@@ -258,17 +249,16 @@ function clearData () {
 function showApp (name) {
   const url = apps.names().includes(name) && apps.getUrl(name)
   if (url) navigate(url)
-  else console.warn(`[apps] no app with a page is called "${name}"`)
+  else warnOnce(`[apps] no app with a page is called ${JSON.stringify(name)}`)
 }
 
 function scheduleReset () {
-  if (resetTimer) clearTimeout(resetTimer)
-  if (cfg.reset_time > 0) {
-    resetTimer = setTimeout(() => {
-      console.log('[reset] auto-reset to home')
-      navigate(getHomeUrl())
-    }, cfg.reset_time * 1000)
-  }
+  clearTimeout(resetTimer)
+  if (cfg.test_mode || !cfg.reset_time) return // navigate() would end the test mode
+  resetTimer = setTimeout(() => {
+    console.log('[reset] auto-reset to home')
+    navigate(getHomeUrl())
+  }, Math.min(cfg.reset_time * 1000, MAX_TIMEOUT))
 }
 
 // ── NTP sync ───────────────────────────────────────────────────────────────
@@ -281,9 +271,9 @@ function scheduleReset () {
  * A non-zero exit is logged but does not throw.
  */
 function syncNtp (server) {
-  if (!server || typeof server !== 'string') return
   const host = server.trim()
   if (!host) return
+  if (!/^[\w.:][\w.:-]*$/.test(host)) return console.warn('[ntp] ntp_server is not the name of a server')
   console.log(`[ntp] syncing from ${host}`)
   let cmd, args
   if (process.platform === 'win32') {
@@ -327,7 +317,7 @@ function startNtpSync () {
  */
 function scheduleMatchesNow (entry, now) {
   if (!entry.enabled) return false
-  const [hStr, mStr] = (entry.time || '').split(':')
+  const [hStr, mStr] = String(entry.time || '').split(':')
   const h = parseInt(hStr, 10)
   const m = parseInt(mStr, 10)
   if (isNaN(h) || isNaN(m)) return false
@@ -341,8 +331,10 @@ function scheduleMatchesNow (entry, now) {
 }
 
 function tickScheduler () {
-  if (!cfg.reload_schedules || !cfg.reload_schedules.length) return
   const now = new Date()
+  const minute = Math.floor(now / 60000)
+  if (minute === lastMinute) return // the clock was set back, or the timer was a little early
+  lastMinute = minute
   for (const entry of cfg.reload_schedules) {
     if (scheduleMatchesNow(entry, now)) {
       console.log(`[scheduler] reload triggered by schedule: ${entry.time} type=${entry.type}`)
@@ -352,28 +344,17 @@ function tickScheduler () {
   }
 }
 
+/** One timer for the start of the next minute, which then sets the next one. */
 function startScheduler () {
-  if (scheduleTimer) clearInterval(scheduleTimer)
-  scheduleTimer = null
-  if (!cfg.reload_schedules || !cfg.reload_schedules.length) return
-  // Align timer to fire at the start of each minute
-  const now = new Date()
-  const msUntilNextMinute = (60 - now.getSeconds()) * 1000 - now.getMilliseconds()
-  setTimeout(() => {
+  clearTimeout(scheduleTimer)
+  if (!cfg.reload_schedules.length) return
+  scheduleTimer = setTimeout(() => {
+    startScheduler()
     tickScheduler()
-    scheduleTimer = setInterval(tickScheduler, 60 * 1000)
-  }, msUntilNextMinute)
-  console.log('[scheduler] started, next tick in', Math.round(msUntilNextMinute / 1000), 's')
+  }, 60000 - Date.now() % 60000)
 }
 
 // ── Input / Display helpers ────────────────────────────────────────────────
-
-function parseBool (v) {
-  if (typeof v === 'boolean') return v
-  if (typeof v === 'number')  return v !== 0
-  if (typeof v === 'string')  return ['1', 'true', 'on', 'yes'].includes(v.toLowerCase())
-  return !!v
-}
 
 function testModeHtml () {
   const name   = cfg.mdns_name || os.hostname()
@@ -411,7 +392,7 @@ body{background:#000;color:#fff;font-family:-apple-system,BlinkMacSystemFont,'Se
 <div class="badge">Test Mode</div>
 <div class="version">AVAkiOSC v2</div>
 <div class="label">Kiosk Name</div>
-<div class="name">${name}</div>
+<div class="name">${escape(name)}</div>
 <div class="ips">${ipRows}</div>
 <div class="clock" id="clk"></div>
 <script>
@@ -421,7 +402,7 @@ function tick(){
   setTimeout(tick,1000-n.getMilliseconds())
 }
 tick()
-<\/script>
+</script>
 </body></html>`
 }
 
@@ -465,13 +446,9 @@ function applyInputSettings () {
 }
 
 function loadTestMode () {
-  // Serve via the local HTTP server so file:// path-resolution and CSP
-  // sandbox restrictions cannot interfere with inline scripts/styles.
-  // Cancel any pending auto-reset so it can't call navigate() and exit test mode.
-  if (resetTimer) clearTimeout(resetTimer)
-  resetTimer = null
   pages.cancel()
-  mainWindow.loadURL(`http://127.0.0.1:${cfg.web_port}/__testmode`)
+  // Not from the WebAdmin, whose port may be in use, or only be open on another address
+  pages.load('data:text/html;charset=utf-8,' + encodeURIComponent(testModeHtml()))
 }
 
 let isRestarting = false
@@ -482,7 +459,9 @@ async function restartApp () {
   console.log('[app] restarting…')
   // The new AVAkiOSC needs the ports of the apps
   await apps.close().catch((e) => console.error('[apps]', e.message))
-  app.relaunch()
+  // The program of an AppImage is in a folder that is gone when AVAkiOSC ends
+  const { APPIMAGE } = process.env
+  app.relaunch(APPIMAGE ? { execPath: APPIMAGE, args: process.argv.slice(1) } : undefined)
   app.quit()
 }
 
@@ -497,7 +476,7 @@ function applyLoginItem () {
           '[Desktop Entry]',
           'Type=Application',
           'Name=AVAkiOSC',
-          `Exec=${process.execPath}`,
+          `Exec="${(process.env.APPIMAGE || process.execPath).replace(/%/g, '%%')}"`,
           'Hidden=false',
           'NoDisplay=false',
           'X-GNOME-Autostart-enabled=true'
@@ -552,7 +531,6 @@ function applyWindowBehavior () {
 // ── Commands ───────────────────────────────────────────────────────────────
 
 function dispatch (cmd, params = {}) {
-  console.log(`[cmd] ${cmd}`, params)
   switch (cmd) {
     case 'goto':
     case 'start':
@@ -565,8 +543,7 @@ function dispatch (cmd, params = {}) {
       showApp(String(params.name || ''))
       break
     case 'stop':
-      pages.cancel()
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL('about:blank')
+      navigate('about:blank')
       break
     case 'restart':
       navigate(params.url || getHomeUrl())
@@ -577,10 +554,14 @@ function dispatch (cmd, params = {}) {
     case 'clear':
       clearData()
       break
-    case 'set_reset_time':
-      cfg.reset_time = parseInt(params.seconds, 10) || 0
+    case 'set_reset_time': {
+      const seconds = parseInt(params.seconds, 10)
+      if (isNaN(seconds)) throw new Error('set_reset_time needs a number of seconds')
+      cfg.reset_time = Math.max(seconds, 0)
       scheduleReset()
+      saveConfig()
       break
+    }
     case 'hide_cursor':
       cfg.hide_cursor = parseBool(params.value)
       applyInputSettings()
@@ -601,11 +582,8 @@ function dispatch (cmd, params = {}) {
       break
     case 'test_mode':
       cfg.test_mode = parseBool(params.value)
-      if (cfg.test_mode) {
-        if (mainWindow && !mainWindow.isDestroyed()) loadTestMode()
-      } else {
-        navigate(currentUrl || getHomeUrl())
-      }
+      showCurrent()
+      scheduleReset()
       saveConfig()
       console.log(`[input] test_mode=${cfg.test_mode}`)
       break
@@ -628,68 +606,67 @@ function dispatch (cmd, params = {}) {
       console.log(`[autostart] launch_at_login=${cfg.launch_at_login}`)
       break
     case 'status':
-      console.log('[status]', JSON.stringify(getStatus(), null, 2))
+      console.log('[status]', JSON.stringify(getStatus()))
       break
     default:
-      console.warn(`[cmd] unknown command: ${cmd}`)
+      return warnOnce(`[cmd] unknown command: ${JSON.stringify(cmd)}`)
+  }
+  console.log(`[cmd] ${cmd}`, params)
+}
+
+function isAllowed (source, address) {
+  if (!cfg.allowed_ips.length || cfg.allowed_ips.includes(address)) return true
+  warnOnce(`[${source}] blocked ${address}`)
+  return false
+}
+
+/** A command from the network. Whatever is in it, AVAkiOSC has to go on. */
+function receive (source, address, cmd, value) {
+  const params = {}
+  if (['start', 'restart', 'goto'].includes(cmd)) params.url = value
+  if (cmd === 'set_reset_time') params.seconds = value
+  if (cmd === 'app') params.name = value
+  if (['hide_cursor', 'disable_touch', 'disable_keyboard', 'test_mode',
+       'always_on_top', 'launch_at_login'].includes(cmd)) params.value = value
+  try {
+    dispatch(cmd, params)
+  } catch (e) {
+    warnOnce(`[${source}] ${address}: ${e.message}`)
   }
 }
 
 // ── OSC server ─────────────────────────────────────────────────────────────
 
 function startOsc () {
-  oscServer = new OscServer(cfg.osc_port, cfg.osc_bind, () => {
-    console.log(`[osc] listening on ${cfg.osc_bind}:${cfg.osc_port}`)
-  })
+  oscServer = new OscServer(cfg.osc_port, cfg.osc_bind)
+  const socket = oscServer._sock // node-osc does not pass on its errors
+  keepListening('osc', socket, `${cfg.osc_bind}:${cfg.osc_port}`, () => socket.bind(cfg.osc_port, cfg.osc_bind))
 
-  oscServer.on('message', (msg, rinfo) => {
-    // IP allowlist check
-    const wl = cfg.allowed_ips
-    if (wl && wl.length && rinfo && !wl.includes(rinfo.address)) {
-      console.warn(`[osc] blocked ${rinfo.address}`)
-      return
-    }
-
-    const address = msg[0]
-    const args    = msg.slice(1)
-    const cmd     = address.replace(/^\//, '')
-    const params  = {}
-    if (['start', 'restart', 'goto'].includes(cmd)) params.url = args[0]
-    if (cmd === 'set_reset_time') params.seconds = args[0]
-    if (cmd === 'app') params.name = args[0]
-    if (['hide_cursor', 'disable_touch', 'disable_keyboard', 'test_mode',
-         'always_on_top', 'launch_at_login'].includes(cmd)) params.value = args[0]
-    dispatch(cmd, params)
-  })
+  const handle = ([address, value], rinfo) => receive('osc', rinfo.address, address.replace(/^\//, ''), value)
+  const handleBundle = (bundle, rinfo) => {
+    for (const element of bundle.elements) Array.isArray(element) ? handle(element, rinfo) : handleBundle(element, rinfo)
+  }
+  // node-osc also emits every message under its own address, which can be "bundle" or "error"
+  oscServer.on('message', (msg, rinfo) => { if (isAllowed('osc', rinfo.address)) handle(msg, rinfo) })
+  oscServer.on('bundle', (bundle, rinfo) => { if (bundle.elements && isAllowed('osc', rinfo.address)) handleBundle(bundle, rinfo) })
+  oscServer.on('error', (e, rinfo) => { if (e instanceof Error) warnOnce(`[osc] ${rinfo.address}: ${e.message}`) })
 }
 
 // ── UDP plaintext server ───────────────────────────────────────────────────
 
 function startUdp () {
   udpSock = dgram.createSocket('udp4')
-  udpSock.on('error', (e) => console.error('[udp] error:', e.message))
+  const listen = () => udpSock.bind(cfg.udp_text_port, cfg.udp_text_bind)
+  keepListening('udp', udpSock, `${cfg.udp_text_bind}:${cfg.udp_text_port}`, listen)
+  listen()
 
-  udpSock.bind(cfg.udp_text_port, cfg.udp_text_bind, () => {
-    console.log(`[udp] listening on ${cfg.udp_text_bind}:${cfg.udp_text_port}`)
-  })
-
-  udpSock.on('message', (buf, rinfo) => {
-    const wl = cfg.allowed_ips
-    if (wl && wl.length && !wl.includes(rinfo.address)) {
-      console.warn(`[udp] blocked ${rinfo.address}`)
-      return
-    }
-
-    const tokens = buf.toString('utf8').trim().split(/\s+/)
-    if (!tokens.length) return
-    const [verb, ...rest] = tokens
-    const params = {}
-    if (['start', 'restart', 'goto'].includes(verb)) params.url = rest[0]
-    if (verb === 'set_reset_time') params.seconds = rest[0]
-    if (verb === 'app') params.name = rest[0]
-    if (['hide_cursor', 'disable_touch', 'disable_keyboard', 'test_mode',
-         'always_on_top', 'launch_at_login'].includes(verb)) params.value = rest[0]
-    dispatch(verb, params)
+  udpSock.on('message', (buf, { address }) => {
+    if (!isAllowed('udp', address)) return
+    let tokens = buf.toString('utf8').trim().split(/\s+/)
+    if (cfg.hmac_secret) tokens = checkSignature(tokens, cfg.hmac_secret)
+    if (!tokens) return warnOnce(`[udp] ${address}: the signature is missing or wrong`)
+    const [verb, value] = tokens
+    if (verb) receive('udp', address, verb, value)
   })
 }
 
@@ -707,7 +684,10 @@ function startUdp () {
 
 function startMdns () {
   try {
-    bonjour = new Bonjour()
+    // The default is to throw
+    const onError = (e) => warnOnce(`[mdns] ${e.message}`)
+    bonjour = new Bonjour({}, onError)
+    bonjour.server.mdns.on('error', onError) // such as port 5353 in use
 
     bonjour.publish({
       name:     `AVAkiOSC (${cfg.mdns_name})`,
@@ -787,7 +767,7 @@ function startWebAdmin () {
   const htmlPath = path.join(__dirname, 'webadmin', 'index.html')
   const handleApps = createAppRoutes(apps, appKiosk)
 
-  const server = http.createServer((req, res) => {
+  const handle = (req, res) => {
     let url
     try {
       url = new URL(req.url, `http://${req.headers.host}`)
@@ -796,11 +776,7 @@ function startWebAdmin () {
       return res.end('Bad request')
     }
 
-    // GET /__testmode — no-auth internal route; only reachable via loopback
-    if (req.method === 'GET' && url.pathname === '/__testmode') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
-      return res.end(testModeHtml())
-    }
+    if (req.method !== 'GET' && isForeign(req)) return sendJson(res, 403, { error: 'Not allowed from another website' })
 
     // Basic auth
     const auth  = req.headers['authorization'] || ''
@@ -809,15 +785,14 @@ function startWebAdmin () {
     const user  = creds.slice(0, colon)
     const pass  = creds.slice(colon + 1)
 
-    if (user !== cfg.web_user || pass !== cfg.web_pass) {
+    const isUser = isSame(user, cfg.web_user)
+    if (!isSame(pass, cfg.web_pass) || !isUser) {
       res.writeHead(401, {
         'WWW-Authenticate': 'Basic realm="AVAkiOSC Admin"',
         'Content-Type':     'text/plain'
       })
       return res.end('Unauthorized')
     }
-
-    // URL already parsed above
 
     // /api/apps... → uploaded Node.js apps and Node-RED flows
     if (url.pathname === '/api/apps' || url.pathname.startsWith('/api/apps/')) return handleApps(req, res, url)
@@ -837,8 +812,7 @@ function startWebAdmin () {
 
     // GET /api/status
     if (req.method === 'GET' && url.pathname === '/api/status') {
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      return res.end(JSON.stringify(getStatus()))
+      return sendJson(res, 200, getStatus())
     }
 
     // GET /api/config  (password and hmac_secret omitted)
@@ -846,8 +820,7 @@ function startWebAdmin () {
       const safe = { ...cfg }
       delete safe.web_pass
       delete safe.hmac_secret
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      return res.end(JSON.stringify(safe))
+      return sendJson(res, 200, safe)
     }
 
     // POST /api/command
@@ -867,126 +840,120 @@ function startWebAdmin () {
                           'hide_cursor', 'disable_touch', 'disable_keyboard', 'test_mode',
                           'always_on_top', 'launch_at_login',
                           'ntp_server', 'reload_schedules']
-        const prevHome          = getHomeUrl()
+        const prevHome = getHomeUrl()
         setHome(body) // first, because it can refuse
-        const prevTestMode      = cfg.test_mode
-        const prevLaunchAtLogin = cfg.launch_at_login
-        const prevNtpServer     = cfg.ntp_server
-        const prevSchedules     = JSON.stringify(cfg.reload_schedules)
-        for (const k of editable) {
-          if (k in body) cfg[k] = body[k]
-        }
+        const previous = cfg
+        const changes = Object.fromEntries(editable.filter((k) => k in body).map((k) => [k, body[k]]))
+        cfg = cleanConfig({ ...cfg, ...changes })
         saveConfig()
         applyInputSettings()
         applyWindowBehavior()
-        if (cfg.launch_at_login !== prevLaunchAtLogin) applyLoginItem()
-        if (cfg.ntp_server !== prevNtpServer) startNtpSync()
-        if (JSON.stringify(cfg.reload_schedules) !== prevSchedules) startScheduler()
-        if (cfg.test_mode && !prevTestMode) {
-          if (mainWindow && !mainWindow.isDestroyed()) loadTestMode()
-        } else if (!cfg.test_mode && prevTestMode) {
-          navigate(currentUrl || getHomeUrl())
-        } else if (!cfg.test_mode && getHomeUrl() !== prevHome) {
-          navigate(getHomeUrl())
-        }
+        if (cfg.launch_at_login !== previous.launch_at_login) applyLoginItem()
+        if (cfg.ntp_server !== previous.ntp_server) startNtpSync()
+        if (JSON.stringify(cfg.reload_schedules) !== JSON.stringify(previous.reload_schedules)) startScheduler()
+        if (cfg.test_mode !== previous.test_mode) {
+          showCurrent()
+          scheduleReset()
+        } else if (!cfg.test_mode && getHomeUrl() !== prevHome) navigate(getHomeUrl())
         return { ok: true }
       })
     }
 
     // GET /api/network
     if (req.method === 'GET' && url.pathname === '/api/network') {
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      return res.end(JSON.stringify({ interfaces: getNetworkInterfaces() }))
+      return sendJson(res, 200, { interfaces: getNetworkInterfaces() })
     }
 
     // POST /api/network — apply static IP or DHCP via nmcli
     if (req.method === 'POST' && url.pathname === '/api/network') {
-      if (process.platform !== 'linux') {
-        res.writeHead(400, { 'Content-Type': 'application/json' })
-        return res.end(JSON.stringify({ error: 'Network configuration is only supported on Linux' }))
-      }
-      let raw = ''
-      req.on('data', (c) => { raw += c })
-      req.on('end', () => {
-        try {
-          const body = JSON.parse(raw)
-          const { connection, mode, address, prefix, gateway, dns } = body
-          if (!connection || typeof connection !== 'string') throw new Error('connection required')
-          if (mode !== 'auto' && mode !== 'manual') throw new Error('mode must be "auto" or "manual"')
-          const ipRe = /^(\d{1,3}\.){3}\d{1,3}$/
-          if (mode === 'auto') {
-            execFileSync('sudo', ['nmcli', 'con', 'mod', connection,
-              'ipv4.method', 'auto',
-              'ipv4.addresses', '',
-              'ipv4.gateway', '',
-              'ipv4.dns', ''])
-          } else {
-            const addr  = (address || '').trim()
-            const pref  = (prefix  || '24').toString().trim()
-            const gw    = (gateway || '').trim()
-            const dnsv  = (dns     || '').trim()
-            if (!addr) throw new Error('IP address is required for static mode')
-            if (!ipRe.test(addr)) throw new Error('invalid IP address')
-            if (gw && !ipRe.test(gw)) throw new Error('invalid gateway address')
-            const prefNum = parseInt(pref, 10)
-            if (isNaN(prefNum) || prefNum < 1 || prefNum > 32) throw new Error('prefix must be 1–32')
-            execFileSync('sudo', ['nmcli', 'con', 'mod', connection,
-              'ipv4.method', 'manual',
-              'ipv4.addresses', `${addr}/${prefNum}`,
-              'ipv4.gateway', gw,
-              'ipv4.dns', dnsv])
-          }
-          // Send response before con up (which may cause a brief disconnect)
-          res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ ok: true }))
-          execFile('sudo', ['nmcli', 'con', 'up', connection], (err) => {
+      if (process.platform !== 'linux') return sendJson(res, 400, { error: 'Network configuration is only supported on Linux' })
+      return readBody(req, res, (body) => {
+        const { connection } = body
+        const settings = checkNetwork(body)
+        // -n: without the right to do this, sudo must not wait for a password
+        execFileSync('sudo', ['-n', 'nmcli', 'con', 'mod', connection, ...settings], { timeout: 10000 })
+        // After the response, because it may cause a brief disconnect
+        res.once('finish', () => {
+          execFile('sudo', ['-n', 'nmcli', 'con', 'up', connection], { timeout: 60000 }, (err) => {
             if (err) console.error('[network] nmcli con up failed:', err.message)
             else console.log('[network] applied connection:', connection)
           })
-        } catch (e) {
-          if (!res.headersSent) {
-            res.writeHead(400, { 'Content-Type': 'application/json' })
-            res.end(JSON.stringify({ error: e.message }))
-          }
-        }
+        })
+        return { ok: true }
       })
-      return
     }
 
     res.writeHead(404, { 'Content-Type': 'text/plain' })
     res.end('Not found')
-  })
+  }
 
-  return new Promise((resolve) => {
-    server.listen(cfg.web_port, cfg.web_bind, () => {
-      console.log(`[webadmin] http://${cfg.web_bind}:${cfg.web_port}`)
-      resolve()
-    })
+  const server = http.createServer((req, res) => {
+    try {
+      handle(req, res)
+    } catch (e) {
+      console.error('[webadmin]', e)
+      if (!res.headersSent) sendJson(res, 500, { error: e.message })
+    }
   })
+  const listen = () => server.listen(cfg.web_port, cfg.web_bind)
+  keepListening('webadmin', server, `http://${cfg.web_bind}:${cfg.web_port}`, listen)
+  listen()
+}
+
+/** Another website, open in the browser of the administrator, can send requests with the saved password. */
+function isForeign ({ headers }) {
+  if (!headers.origin) return false // not a browser
+  try { return new URL(headers.origin).host !== headers.host } catch { return true }
+}
+
+/** Returns the arguments for nmcli. */
+function checkNetwork ({ connection, mode, address, prefix, gateway, dns }) {
+  if (!connection || typeof connection !== 'string') throw new Error('connection required')
+  if (connection.startsWith('-')) throw new Error('connection must not start with -') // nmcli would take it for an option
+  if (mode === 'auto') return ['ipv4.method', 'auto', 'ipv4.addresses', '', 'ipv4.gateway', '', 'ipv4.dns', '']
+  if (mode !== 'manual') throw new Error('mode must be "auto" or "manual"')
+  const addr = (address || '').trim()
+  const gw   = (gateway || '').trim()
+  const servers = (dns || '').split(/[\s,]+/).filter(Boolean)
+  if (!addr) throw new Error('IP address is required for static mode')
+  if (!isIPv4(addr)) throw new Error('invalid IP address')
+  if (gw && !isIPv4(gw)) throw new Error('invalid gateway address')
+  if (!servers.every(isIPv4)) throw new Error('invalid DNS address')
+  const bits = parseInt(prefix || '24', 10)
+  if (!(bits >= 1 && bits <= 32)) throw new Error('prefix must be 1–32')
+  return ['ipv4.method', 'manual', 'ipv4.addresses', `${addr}/${bits}`, 'ipv4.gateway', gw, 'ipv4.dns', servers.join(',')]
+}
+
+function sendJson (res, status, body) {
+  res.writeHead(status, { 'Content-Type': 'application/json' })
+  res.end(JSON.stringify(body))
 }
 
 /** Helper: read + parse JSON body, send JSON response, catch errors. */
 function readBody (req, res, handler) {
-  let raw = ''
-  req.on('data', (c) => { raw += c })
+  const chunks = []
+  let length = 0
+  req.on('data', (c) => {
+    length += c.length
+    if (length <= MAX_BODY) chunks.push(c) // the rest is not kept, but the browser only reads the answer after it
+  })
   req.on('end', () => {
+    if (length > MAX_BODY) return sendJson(res, 413, { error: 'The request is too long' })
     try {
-      const body   = JSON.parse(raw)
-      const result = handler(body)
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify(result))
+      sendJson(res, 200, handler(JSON.parse(Buffer.concat(chunks).toString('utf8'))))
     } catch (e) {
-      res.writeHead(400, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ error: e.message }))
+      sendJson(res, 400, { error: e.message })
     }
   })
 }
 
 // ── Electron window ────────────────────────────────────────────────────────
 
+const isKiosk = () => cfg.kiosk && !process.argv.includes('--no-kiosk')
+
 function createWindow () {
-  const devMode = process.argv.includes('--no-kiosk')
-  const useKiosk = cfg.kiosk === true && !devMode
+  const useKiosk = isKiosk()
+  keyboardBlocker = blurRefocusHandler = null // they belonged to the last window
 
   mainWindow = new BrowserWindow({
     width:            1920,
@@ -1013,56 +980,75 @@ function createWindow () {
     })
   }
 
-  mainWindow.on('closed', () => { mainWindow = null })
+  mainWindow.on('closed', () => {
+    mainWindow = null
+    // Such as with Alt+F4
+    if (useKiosk && cfg.autostart && !isQuitting) createWindow()
+  })
   pages.attach(mainWindow)
+  keepAlive(mainWindow.webContents)
 
   // Re-apply input/display settings after every page load (injections reset on navigation)
   mainWindow.webContents.on('did-finish-load', () => applyInputSettings())
 
-  currentUrl = getHomeUrl()
-  if (cfg.test_mode) {
-    // Don't schedule auto-reset in test mode — the timer would call navigate()
-    // and immediately exit test mode after reset_time seconds.
-    loadTestMode()
-  } else {
-    pages.show(currentUrl)
-    scheduleReset()
-  }
+  currentUrl = currentUrl || getHomeUrl()
+  showCurrent()
+  scheduleReset()
   applyWindowBehavior()
   console.log(`[window] kiosk=${useKiosk}, loading ${currentUrl}`)
 }
 
-// ── macOS: enforce running from Applications folder ──────────────────────
-//
-//  Running from a mounted DMG causes SIGBUS when the DMG is ejected while
-//  the app is running (kernel unmounts the vnode that backs the mmap'd binary).
-//  Standard macOS pattern: detect non-Applications path and offer to move.
-// ─────────────────────────────────────────────────────────────────────────────
+/** Nothing that a page does may leave the kiosk with a dead screen or another window. */
+function keepAlive (contents) {
+  let hangTimer = null
+  contents.on('unresponsive', () => {
+    clearTimeout(hangTimer)
+    hangTimer = setTimeout(() => contents.forcefullyCrashRenderer(), HANG_TIMEOUT)
+  })
+  for (const event of ['responsive', 'did-navigate', 'render-process-gone', 'destroyed']) contents.on(event, () => clearTimeout(hangTimer))
 
-async function checkMacOSAppLocation () {
-  // Install.command in the DMG handles moving the app to /Applications
-  // and removing the quarantine xattr (required for macOS Sequoia compatibility).
-  return true
+  contents.on('render-process-gone', (_e, { reason }) => {
+    if (reason === 'clean-exit') return
+    console.error(`[window] the page ended: ${reason}`)
+    setTimeout(() => { if (!isQuitting) showCurrent() }, 1000)
+  })
+  contents.on('will-prevent-unload', (e) => e.preventDefault()) // leaves the page anyway
+  contents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/i.test(url)) pages.load(url)
+    return { action: 'deny' }
+  })
 }
 
 // ── App lifecycle ──────────────────────────────────────────────────────────
 
-app.whenReady().then(async () => {
-  if (!(await checkMacOSAppLocation())) return
-  loadConfig()
-  applyLoginItem()
-  startOsc()
-  startUdp()
-  startMdns()
-  startNtpSync()
-  startScheduler()
-  startApps()
-  await startWebAdmin()
+function start () {
+  // One that fails must not keep the kiosk from starting
+  for (const step of [readConfig, applyLoginItem, startOsc, startUdp, startMdns, startNtpSync, startScheduler, startApps, startWebAdmin]) {
+    try { step() } catch (e) { console.error(`[app] ${step.name}:`, e) }
+  }
+  session.defaultSession.on('will-download', (e, item) => {
+    e.preventDefault()
+    warnOnce(`[window] download refused: ${item.getURL()}`)
+  })
+  if (isKiosk()) {
+    // The standard menu has shortcuts to quit, close and reload. macOS needs one to copy and paste
+    const menu = [{ label: app.name, submenu: [{ role: 'about' }] }, { role: 'editMenu' }]
+    Menu.setApplicationMenu(process.platform === 'darwin' ? Menu.buildFromTemplate(menu) : null)
+    powerSaveBlocker.start('prevent-display-sleep')
+  }
   if (cfg.autostart) createWindow()
-})
+}
+
+// Two would fight over the ports and the screen
+if (app.requestSingleInstanceLock()) {
+  app.whenReady().then(start)
+} else {
+  console.error('[app] AVAkiOSC is already running')
+  app.exit()
+}
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit()
+  if (process.platform !== 'darwin' && !mainWindow) app.quit() // there may be a new one already
 })
 
 app.on('activate', () => {
@@ -1070,13 +1056,15 @@ app.on('activate', () => {
 })
 
 app.on('before-quit', () => {
+  if (isQuitting) return
+  isQuitting = true
   // Does not wait for them, which would hold up a logout
   if (apps) apps.close().catch((e) => console.error('[apps]', e.message))
-  if (resetTimer)    clearTimeout(resetTimer)
-  if (scheduleTimer) clearInterval(scheduleTimer)
-  if (ntpTimer)      clearInterval(ntpTimer)
-  if (oscServer)     oscServer.close()
-  if (udpSock)       udpSock.close()
-  if (bonjour)       bonjour.destroy()
+  clearTimeout(resetTimer)
+  clearTimeout(scheduleTimer)
+  clearInterval(ntpTimer)
+  if (oscServer) oscServer.close()
+  if (udpSock)   udpSock.close()
+  if (bonjour)   bonjour.destroy()
   console.log('[app] exit')
 })

@@ -72,9 +72,10 @@ To fully quit the app from the admin panel, use the OS-level approach below — 
 | OS | Action | Shortcut |
 |---|---|---|
 | **All** | Exit dev mode (`--no-kiosk`) | `Alt+F4` / `Cmd+Q` |
+| **All** | Kiosk mode | The shortcuts to quit, close, reload or open DevTools do nothing. A closed window opens again. Copy and paste work |
 | **Windows** | Task Manager | `Ctrl+Shift+Esc`, then end the `avakiosc` process |
 | **macOS** | Force quit | `Cmd+Option+Esc`, select AVAkiOSC |
-| **Linux (X11)** | Kill window | `Ctrl+Alt+T` on another TTY, then `pkill avakiosc` |
+| **Linux (X11)** | Kill window | `Ctrl+Alt+T` on another TTY, then `pkill avakiosc`. On a Raspberry Pi set up with `install-rpi4.sh`, first end the loop that starts it again: `pkill -f 'pgrep -x avakiosc'` |
 | **Linux (kiosk machine)** | Switch TTY | `Ctrl+Alt+F2`, log in, then `sudo systemctl stop avakiosc` |
 
 ### Via SSH (headless / kiosk machine)
@@ -173,6 +174,10 @@ Default port: **9000 UDP**
 - Target: `<hostname>.local` port `9000`
 - Message: `/goto` with string arg `https://my-show-page.com`
 
+**URLs** can start with `http://`, `https://` or `file://`. Without one of these, `http://` is added, so `example.com` and `localhost:3000` work. Everything else except `about:blank` is refused. This also applies to UDP, the web admin panel and `start_url`.
+
+OSC itself has no signature or password: `allowed_ips` in the [configuration](#configuration-file) is what protects it.
+
 ---
 
 ## UDP plaintext command reference
@@ -199,10 +204,16 @@ echo "goto https://example.com" | nc -u <hostname>.local 9100
 
 ### Optional HMAC authentication
 
-Set `hmac_secret` in config. Append a hex HMAC-SHA256 signature as the last token:
+Set `hmac_secret` in config. Then **every** command needs a hex HMAC-SHA256 signature as its last token, also those without arguments. Commands without a valid one are ignored. Sign the other tokens, joined by one space:
 
 ```
 goto https://example.com <hex_hmac_of_"goto https://example.com">
+reload <hex_hmac_of_"reload">
+```
+
+```bash
+cmd="goto https://example.com"
+echo "$cmd $(printf %s "$cmd" | openssl dgst -sha256 -hmac "$SECRET" | sed 's/.* //')" | nc -u <hostname>.local 9100
 ```
 
 ---
@@ -239,7 +250,7 @@ AVAkiOSC looks for a config file in this order:
 2. `<userData>/config.yaml` (writable app data folder)
 3. `/etc/avakiosc/config.yaml` (Linux system-wide)
 
-If none is found, built-in defaults are used.
+If none is found, built-in defaults are used. A file that is damaged is kept as `config.yaml.bad`, and the next one is used.
 
 ### Full config reference
 
@@ -315,7 +326,7 @@ npm run dev
 # Production kiosk
 npm start
 
-# Tests of the apps
+# Tests
 npm test
 
 # Package for distribution (downloads the Node.js of the apps)
@@ -331,7 +342,7 @@ npm run build:all      # all three
 
 The mobile app uses [Capacitor](https://capacitorjs.com/). The kiosk display is a fullscreen `<iframe>` — your JS OSC/UDP context stays alive while the iframe shows kiosk content.
 
-**Triple-tap anywhere** on screen to open the settings overlay.
+**Triple-tap the top left corner** of the screen to open the settings overlay.
 
 ### Prerequisites
 

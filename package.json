@@ -10,7 +10,7 @@
   "scripts": {
     "start": "electron .",
     "dev": "electron . --no-kiosk",
-    "test": "node --test test/apps.test.js",
+    "test": "node --test test/apps.test.js test/config.test.js test/page-loader.test.js",
     "build:linux": "electron-builder --linux",
     "build:mac": "electron-builder --mac",
     "build:win": "electron-builder --win",

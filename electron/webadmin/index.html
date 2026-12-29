@@ -660,9 +660,9 @@
 
       // Connection card
       $('mdns-hostname').textContent = hn
-      $('addr-osc').innerHTML = `${hn}:${s.osc_port} <button class="copy-btn" onclick="copy('addr-osc')">copy</button>`
-      $('addr-udp').innerHTML = `${hn}:${s.udp_text_port} <button class="copy-btn" onclick="copy('addr-udp')">copy</button>`
-      $('addr-web').innerHTML = `http://${hn}:${s.web_port} <button class="copy-btn" onclick="copy('addr-web')">copy</button>`
+      $('addr-osc').innerHTML = `${esc(hn)}:${s.osc_port} <button class="copy-btn" onclick="copy('addr-osc')">copy</button>`
+      $('addr-udp').innerHTML = `${esc(hn)}:${s.udp_text_port} <button class="copy-btn" onclick="copy('addr-udp')">copy</button>`
+      $('addr-web').innerHTML = `http://${esc(hn)}:${s.web_port} <button class="copy-btn" onclick="copy('addr-web')">copy</button>`
       $('ip-list').textContent = (s.ip_addresses && s.ip_addresses.length)
         ? s.ip_addresses.join(', ')
         : '—'
@@ -776,14 +776,22 @@
   async function sendNav() {
     const url = $('nav-url').value.trim()
     if (!url) return
-    await apiFetch('POST', '/api/command', { cmd: 'goto', params: { url } })
+    try {
+      await apiFetch('POST', '/api/command', { cmd: 'goto', params: { url } })
+    } catch (e) {
+      return toast(e.message)
+    }
     toast('Navigating…')
     $('nav-url').value = ''
     setTimeout(refresh, 600)
   }
 
   async function cmd(name) {
-    await apiFetch('POST', '/api/command', { cmd: name })
+    try {
+      await apiFetch('POST', '/api/command', { cmd: name })
+    } catch (e) {
+      return toast(e.message)
+    }
     toast(name + '…')
     setTimeout(refresh, 600)
   }
@@ -1044,8 +1052,8 @@
     $('app-upload').disabled = !runtime.installed || uploading
     renderApps(apps)
     renderStartApps()
-    if (openPanel && openPanel.kind === 'log') loadLog()
-    if (openPanel && openPanel.kind === 'data') loadOutputs()
+    if (openPanel && openPanel.kind === 'log') await loadLog()
+    if (openPanel && openPanel.kind === 'data') await loadOutputs()
   }
 
   const APP_STATES = { active: ['running', 'ok'], activating: ['starting…', 'warn'], failed: ['crashed', 'bad'], inactive: ['stopped', ''] }
@@ -1301,13 +1309,23 @@
     if (e.key === 'Enter' && document.activeElement.id === 'nav-url') sendNav()
   })
 
+  /** Not while the page is in the background, and not again before the last answer. */
+  function poll (load, interval) {
+    let isLoading = false
+    setInterval(async () => {
+      if (isLoading || document.hidden) return
+      isLoading = true
+      try { await load() } finally { isLoading = false }
+    }, interval)
+  }
+
   // ── Init ───────────────────────────────────────────────────────────────
   refresh()
   loadSettings()
   loadNetwork()
   loadApps()
-  setInterval(refresh, 5000)
-  setInterval(loadApps, 3000)
+  poll(refresh, 5000)
+  poll(loadApps, 3000)
 </script>
 </body>
 </html>
