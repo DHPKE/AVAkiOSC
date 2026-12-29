@@ -88,7 +88,7 @@ Common options:
 --no-autostart         Skip XDG autostart entry
 ```
 
-This downloads the latest arm64 AppImage, installs it to `/opt/AVAkiOSC/`, creates a `.desktop` launcher, sets up XDG autostart, and cleans up the labwc/pcmanfm desktop chrome for a kiosk look.
+This downloads the latest arm64 AppImage, installs it to `/opt/AVAkiOSC/`, creates a `.desktop` launcher, sets up XDG autostart (AVAkiOSC is started again if it ends), and cleans up the labwc/pcmanfm desktop chrome for a kiosk look.
 
 ---
 
@@ -155,6 +155,8 @@ What the script does:
 
 After install, review `/etc/avakiosc/config.yaml` and change the web admin password.
 
+Who may send commands: `allowed_ips` limits OSC and UDP text to those addresses (this device is always allowed for OSC, the WebAdmin sends from it). `hmac_secret` requires a signature on every UDP text command, also on those without arguments such as `stop`; OSC has no signature, so limit it with `allowed_ips`.
+
 ### Hardware check and browser choice
 
 Before installing anything, the script reads the hardware from `/sys` and `/proc`: CPU architecture, RAM, display outputs (DRM/KMS connectors and whether a monitor is connected, or a legacy `/dev/fb0`), and the GPU driver behind the render node. The decision is plain script logic, so the same hardware always gets the same result:
@@ -198,6 +200,8 @@ sudo systemctl restart avakiosc
 sudo journalctl -u avakiosc -f
 ```
 
+The service also logs to `/var/log/avakiosc/avakiosc.log` (rotated at 1 MB, three old files kept).
+
 ### Node.js apps
 
 The kiosk can run your own Node.js apps and Node-RED flows and show them in the kiosk browser. This is off by default: turn it on with **Enable** in the WebAdmin's **Apps** card (or set `node_apps_enabled: true` in `config.yaml`).
@@ -227,7 +231,7 @@ Uploading an app under an existing name replaces its code but keeps its port and
 How it works:
 
 - Apps live in `/opt/avakiosc/apps/<name>/`. Their settings and logs are in `/opt/avakiosc/apps/.state/`.
-- Each app runs as a systemd **user** service of the kiosk user (`avakiosc-app@<name>.service`), restarted if it crashes. An app that crashes 5 times within 2 minutes stays stopped and shows as **crashed** until you start it again. Apps with autostart on start at boot.
+- Each app runs as a systemd **user** service of the kiosk user (`avakiosc-app@<name>.service`), started again 10 seconds after it exits, however often. While it waits, the WebAdmin shows **exited, restarting…**; **Stop** ends that. Apps with autostart on start at boot.
 - An app's log is cut down to its last 256 KB once it grows past 2 MB, so a chatty app cannot fill the disk.
   ```bash
   sudo -u kiosk XDG_RUNTIME_DIR=/run/user/$(id -u kiosk) systemctl --user status 'avakiosc-app@*'
@@ -283,5 +287,5 @@ sudo systemctl daemon-reload
 
 ```bash
 sudo rm -rf /opt/AVAkiOSC /usr/share/applications/avakiosc.desktop
-rm -f ~/.config/autostart/avakiosc.desktop
+rm -f ~/.config/autostart/avakiosc.desktop ~/.config/autostart/avakiosc-kiosk.desktop
 ```

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """AVAkiOSC WebAdmin - HTTP admin panel for the AVAkiOSC service"""
 
+import hmac
 import os
 import re
 import socket
 import subprocess
 import tempfile
+import threading
 from functools import wraps
+from urllib.parse import urlparse
 
 import yaml
 from flask import Flask, Request, Response, jsonify, request
@@ -36,8 +39,26 @@ def read_config():
 
 
 def write_config(cfg):
-    with open(CONFIG_FILE, 'w') as f:
-        yaml.safe_dump(cfg, f, default_flow_style=False)
+    """Replaces the file in one step, so that a power cut cannot leave half of it. It holds
+    the password: readable for the service user only."""
+    path = os.path.realpath(CONFIG_FILE)
+    text = yaml.safe_dump(cfg, default_flow_style=False)
+    try:
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.config-')
+    except PermissionError:
+        # the folder belongs to somebody else: only the file itself can be written
+        with open(path, 'w') as f:
+            f.write(text)
+        return
+    try:
+        with open(fd, 'w') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 def send_osc(command, *args):
@@ -152,11 +173,28 @@ def start_onboard():
     bus_path = f"/run/user/{os.getuid()}/bus"
     if os.path.exists(bus_path):
         env['DBUS_SESSION_BUS_ADDRESS'] = f"unix:path={bus_path}"
-    subprocess.Popen(['onboard'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    onboard = subprocess.Popen(['onboard'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    threading.Thread(target=onboard.wait, daemon=True).start()  # collects it when it ends
 
 
 def stop_onboard():
     subprocess.run(['pkill', '-x', 'onboard'], check=False)
+
+
+def same_secret(given, expected):
+    """Compares a login value in constant time; a missing one never matches."""
+    if given is None or expected is None:
+        return False
+    return hmac.compare_digest(str(given).encode(), str(expected).encode())
+
+
+@app.before_request
+def refuse_other_sites():
+    """A browser sends the saved login along with requests of other pages too: those may not change anything"""
+    origin = request.headers.get('Origin')
+    if request.method not in ('GET', 'HEAD', 'OPTIONS') and origin is not None \
+            and urlparse(origin).netloc != request.host:
+        return jsonify({'error': 'Request from another site refused'}), 403
 
 
 def require_auth(handler):
@@ -164,7 +202,8 @@ def require_auth(handler):
     def wrapped(*args, **kwargs):
         cfg = read_config()
         auth = request.authorization
-        if not auth or auth.username != cfg.get('web_user') or auth.password != cfg.get('web_pass'):
+        if not auth or not same_secret(auth.username, cfg.get('web_user')) \
+                or not same_secret(auth.password, cfg.get('web_pass')):
             return Response(
                 'Unauthorized', 401,
                 {'WWW-Authenticate': 'Basic realm="AVAkiOSC Admin"'}
@@ -696,6 +735,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
     if (a.status === 'installing') return '<span class="pill warn">installing…</span>'
     if (a.status === 'failed') return '<span class="pill bad">install failed</span>'
     if (a.state === 'active') return '<span class="pill ok">running</span>'
+    if (a.state === 'auto-restart') return '<span class="pill bad">exited, restarting…</span>'
     if (a.state === 'activating' || a.state === 'reloading') return '<span class="pill warn">starting…</span>'
     if (a.state === 'failed') return '<span class="pill bad">crashed</span>'
     if (a.state === 'unknown') return '<span class="pill">unknown</span>'
@@ -724,7 +764,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
 
     const rows = d.apps.map(a => {
       const n = esc(a.name)
-      const running = a.state === 'active' || a.state === 'activating'
+      const running = ['active', 'activating', 'auto-restart'].includes(a.state)
       const ready = a.status === 'ready'
       const sub = [a.kind === 'node-red' ? 'Node-RED' : '', a.version ? 'v' + a.version : '', a.description || ''].filter(Boolean).join(' · ')
       return `<tr>
@@ -1070,6 +1110,11 @@ def set_home(cfg, body, force=False):
 @require_auth
 def update_config():
     body = request.get_json(force=True, silent=True) or {}
+    for key, minimum in (('reset_time', 0), ('screensaver_timeout', 10)):
+        if key in body and (type(body[key]) is not int or body[key] < minimum):
+            return jsonify({'error': f'{key} must be a whole number of at least {minimum}'}), 400
+    if not isinstance(body.get('screensaver_enabled', True), bool):
+        return jsonify({'error': 'screensaver_enabled must be a boolean'}), 400
     cfg = read_config()
     set_home(cfg, body)
     for key in ('reset_time', 'screensaver_enabled', 'screensaver_timeout'):

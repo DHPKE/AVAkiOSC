@@ -1,6 +1,7 @@
 [Unit]
 Description=AVAkiOSC WebAdmin
 After=network.target
+StartLimitIntervalSec=0
 
 [Service]
 User=kiosk
@@ -9,7 +10,7 @@ Environment=PATH=/opt/avakiosc/venv/bin:/usr/bin:/bin
 Environment=DISPLAY=:0
 WorkingDirectory=/opt/avakiosc/app
 ExecStart=/bin/sh -c 'export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; exec /opt/avakiosc/venv/bin/python /opt/avakiosc/app/webadmin.py'
-Restart=on-failure
+Restart=always
 RestartSec=2
 
 [Install]

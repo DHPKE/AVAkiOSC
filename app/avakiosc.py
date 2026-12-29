@@ -3,27 +3,37 @@
 
 import os, sys, time, glob, hmac, hashlib, select, shlex, shutil, socket, subprocess, threading, signal, yaml, logging
 from http.client import HTTPConnection, HTTPException
+from logging.handlers import RotatingFileHandler
 from urllib.parse import quote, urlparse
 from pythonosc.dispatcher import Dispatcher
 from pythonosc.osc_server import ThreadingOSCUDPServer
 import pychrome
+import websocket
 import nodeapps
+
+websocket.setdefaulttimeout(5)   # pychrome sets none for connecting: a hung browser would block for good
 
 # Logging
 logger = logging.getLogger('avakiosc')
 logger.setLevel(logging.INFO)
-fh = logging.FileHandler('/var/log/avakiosc.log')
-ch = logging.StreamHandler(sys.stdout)
 fmt = logging.Formatter('%(asctime)s [%(levelname)s] %(name)s: %(message)s')
-fh.setFormatter(fmt)
+ch = logging.StreamHandler(sys.stdout)
 ch.setFormatter(fmt)
-logger.addHandler(fh)
 logger.addHandler(ch)
+# LOGS_DIRECTORY is set by systemd (LogsDirectory= in the unit): rotating needs a folder of our own
+LOG_FILE = os.path.join(os.environ.get('LOGS_DIRECTORY', '/var/log'), 'avakiosc.log')
+try:
+    fh = RotatingFileHandler(LOG_FILE, maxBytes=1024 * 1024, backupCount=3)
+    fh.setFormatter(fmt)
+    logger.addHandler(fh)
+except OSError as e:
+    logger.warning(f"No log file, logging to the journal only: {e}")
 
 # State
 state = {
     'config': {},
     'chrome_process': None,       # browser process (Chromium, or cog for the WPE engine)
+    'browser_wanted': False,      # started and not stopped since: the monitor keeps it running
     'chrome_browser': None,
     'chrome_tab': None,
     'reset_timer': None,
@@ -31,7 +41,17 @@ state = {
     'osc_server': None,
     'udp_socket': None,
     'screensaver_active': False,
+    'on_screensaver': False,      # the screensaver is the page shown (a remote goto can leave it)
     'browser_lock': threading.RLock(),   # launch / terminate / crash restart, one at a time
+}
+
+
+DEFAULT_CONFIG = {
+    'start_url': 'https://example.com', 'debug_port': 9222, 'autostart': True,
+    'osc_bind': '0.0.0.0', 'osc_port': 9000, 'udp_text_bind': '0.0.0.0',
+    'udp_text_port': 9100, 'reset_time': 3600, 'hmac_secret': '', 'allowed_ips': [],
+    'chrome_cmd_template': "chromium --no-first-run --disable-infobars --kiosk --start-maximized --remote-debugging-port={debug} '{url}'",
+    'screensaver_enabled': True, 'screensaver_timeout': 120
 }
 
 
@@ -39,17 +59,14 @@ def read_yaml_config(path):
     """Read configuration from YAML file"""
     try:
         with open(path) as f:
-            state['config'] = yaml.safe_load(f)
+            config = yaml.safe_load(f)
+        if not isinstance(config, dict):
+            raise ValueError('empty or not a list of settings')
+        state['config'] = config
         logger.info(f"Loaded config: {path}")
-    except:
-        state['config'] = {
-            'start_url': 'https://example.com', 'debug_port': 9222, 'autostart': True,
-            'osc_bind': '0.0.0.0', 'osc_port': 9000, 'udp_text_bind': '0.0.0.0',
-            'udp_text_port': 9100, 'reset_time': 3600, 'hmac_secret': '', 'allowed_ips': [],
-            'chrome_cmd_template': "chromium --no-first-run --disable-infobars --kiosk --start-maximized --remote-debugging-port={debug} '{url}'",
-            'screensaver_enabled': True, 'screensaver_timeout': 120
-        }
-        logger.warning("Using defaults")
+    except Exception as e:
+        state['config'] = dict(DEFAULT_CONFIG)
+        logger.warning(f"Using defaults, {path}: {e}")
 
 
 def validate_client_ip(ip):
@@ -64,29 +81,7 @@ def validate_hmac_auth(message, signature):
     if not secret:
         return True
     computed = hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(computed, signature)
-
-
-def init_watchdog_thread():
-    """Initialize systemd watchdog"""
-    watchdog_usec = os.environ.get('WATCHDOG_USEC')
-    if not watchdog_usec:
-        return
-    
-    interval_seconds = int(watchdog_usec) / 2000000.0
-    
-    def watchdog_loop():
-        while state['running']:
-            try:
-                sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-                sock.sendto(b'WATCHDOG=1', os.environ.get('NOTIFY_SOCKET', ''))
-                sock.close()
-            except:
-                pass
-            time.sleep(interval_seconds)
-    
-    threading.Thread(target=watchdog_loop, daemon=True).start()
-    logger.info(f"Watchdog: {interval_seconds}s")
+    return hmac.compare_digest(computed.encode(), signature.encode())
 
 
 def wait_for_local_url(url, timeout=60):
@@ -100,8 +95,8 @@ def wait_for_local_url(url, timeout=60):
         return True
     if parsed.scheme not in ('http', 'https') or host not in ('localhost', '127.0.0.1', '::1'):
         return True
-    deadline = time.time() + timeout
-    while state['running'] and time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while state['running'] and time.monotonic() < deadline:
         try:
             if parsed.scheme == 'https':
                 socket.create_connection((host, port), timeout=1).close()
@@ -130,8 +125,8 @@ def wait_for_x(timeout=60):
     """Chromium needs the kiosk X session (autologin + xinit on tty1) to be up first."""
     display = os.environ.get('DISPLAY', ':0').split(':')[-1].split('.')[0] or '0'
     sock = f'/tmp/.X11-unix/X{display}'
-    deadline = time.time() + timeout
-    while state['running'] and time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while state['running'] and time.monotonic() < deadline:
         if os.path.exists(sock):
             return
         time.sleep(1)
@@ -146,6 +141,7 @@ def home_url():
 def launch_chrome(target_url=None):
     """Launch the browser process (Chromium or WPE, see browser_engine)"""
     with state['browser_lock']:
+        state['browser_wanted'] = True
         _launch_browser(target_url)
 
 
@@ -153,15 +149,16 @@ def _launch_browser(target_url=None):
     if state['chrome_process']:
         logger.warning("Browser already running")
         return
+    state['screensaver_active'] = state['on_screensaver'] = False
     
     url = target_url or home_url()
     if url and url.lstrip().startswith('-'):
         # would be read as a browser option (Chromium has options that run programs)
         logger.error(f"Refusing URL that looks like a command-line option: {url}")
         url = target_url = home_url()
-    deadline = time.time() + state['config'].get('local_url_wait', 60)
-    while not wait_for_local_url(url, min(5, deadline - time.time())):
-        if not state['running'] or time.time() >= deadline:
+    deadline = time.monotonic() + state['config'].get('local_url_wait', 60)
+    while not wait_for_local_url(url, min(5, deadline - time.monotonic())):
+        if not state['running'] or time.monotonic() >= deadline:
             logger.warning(f"{url} has no page yet, opening anyway")
             break
         if not target_url:
@@ -173,7 +170,7 @@ def _launch_browser(target_url=None):
     # The URL can come from the network (OSC/UDP "start <url>"): it is put into the argument
     # list after splitting the template, never through a shell, so quotes in it can't run commands.
     url_token = '\x00AVKURL\x00'
-    template = state['config'].get('chrome_cmd_template').format(
+    template = (state['config'].get('chrome_cmd_template') or DEFAULT_CONFIG['chrome_cmd_template']).format(
         debug=state['config'].get('debug_port', 9222),
         url=url_token
     )
@@ -185,25 +182,57 @@ def _launch_browser(target_url=None):
 
     # Chromium opens its DevTools port only once it is up, which takes well over the old fixed
     # 3 s on slow ARM boards: keep trying, otherwise every OSC/WebAdmin command is ignored.
-    deadline = time.time() + state['config'].get('devtools_wait', 60)
-    error = None
+    deadline = time.monotonic() + state['config'].get('devtools_wait', 60)
     while True:
         try:
-            state['chrome_browser'] = pychrome.Browser(url=f"http://127.0.0.1:{state['config'].get('debug_port', 9222)}")
-            tabs = state['chrome_browser'].list_tab()
-            if tabs:
-                state['chrome_tab'] = tabs[0]
-                state['chrome_tab'].start()
-                logger.info("Chrome connected")
-                schedule_auto_reset()
-                return
-            error = 'no tab open yet'
-        except Exception as e:
-            error = e
-        if time.time() > deadline or state['chrome_process'].poll() is not None:
-            logger.error(f"Connection error: {error}")
+            _connect_devtools()
+            logger.info("Chrome connected")
+            schedule_auto_reset()
             return
+        except Exception as e:
+            if time.monotonic() > deadline or state['chrome_process'].poll() is not None:
+                logger.error(f"Connection error: {e}")
+                return
         time.sleep(1)
+
+
+def _close_tab():
+    if state['chrome_tab']:
+        try:
+            state['chrome_tab'].stop()
+        except Exception:
+            pass
+        state['chrome_tab'] = None
+
+
+def _connect_devtools():
+    """Attach to the browser's first tab, replacing an earlier connection; raises if there is none yet"""
+    _close_tab()
+    state['chrome_browser'] = pychrome.Browser(url=f"http://127.0.0.1:{state['config'].get('debug_port', 9222)}")
+    tabs = state['chrome_browser'].list_tab(timeout=5)
+    if not tabs:
+        raise RuntimeError('no tab open yet')
+    tabs[0].start()
+    state['chrome_tab'] = tabs[0]
+
+
+def tab_command(method, **params):
+    """Send a DevTools command; True on success. After a lost connection or a crashed tab,
+    connects again and tries once more."""
+    with state['browser_lock']:
+        if not state['chrome_process']:
+            return False
+        for retry in (False, True):
+            try:
+                if retry or not state['chrome_tab']:
+                    _connect_devtools()
+                state['chrome_tab'].call_method(method, _timeout=5, **params)
+                return True
+            except Exception as e:
+                error = e
+        _close_tab()   # the browser monitor connects again
+        logger.error(f"{method}: {error}")
+        return False
 
 
 # ── WPE WebKit (cog) ──────────────────────────────────────────────────────────
@@ -212,6 +241,7 @@ def _launch_browser(target_url=None):
 WPE_ROTATION = {'normal': 0, 'left': 1, 'inverted': 2, 'right': 3}
 WPE_DATA_DIRS = ('~/.cache/cog', '~/.local/share/cog')
 WPE_LOG = '~/.cache/avakiosc-cog.log'   # cog's own output of its last start
+WPE_LOG_MAX = 1024 * 1024
 
 
 def user_session_env():
@@ -249,8 +279,8 @@ def wait_for_session_bus(timeout=60):
     """At boot the kiosk user's session bus (from the lingering user manager) may not exist yet;
     cog registers on it and cogctl reaches cog through it."""
     bus = user_session_env()['DBUS_SESSION_BUS_ADDRESS'].split('=', 1)[1]
-    deadline = time.time() + timeout
-    while state['running'] and time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while state['running'] and time.monotonic() < deadline:
         if os.path.exists(bus):
             return
         time.sleep(1)
@@ -264,7 +294,9 @@ def launch_wpe(url):
     log_path = os.path.expanduser(WPE_LOG)
     try:
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
-        out = open(log_path, 'wb')
+        # append mode, so that the monitor can empty the file while cog writes to it
+        open(log_path, 'wb').close()
+        out = open(log_path, 'ab')
     except OSError:
         out = subprocess.DEVNULL
     state['chrome_process'] = subprocess.Popen(cmd, env=user_session_env(), stdout=out, stderr=subprocess.STDOUT)
@@ -273,7 +305,7 @@ def launch_wpe(url):
     # cog is ready once it answers on D-Bus
     for _ in range(30):
         if state['chrome_process'].poll() is not None:
-            # left in place: the WPE monitor starts it again
+            # left in place: the browser monitor starts it again
             logger.error(f"cog exited with code {state['chrome_process'].returncode} (output: {log_path})")
             return
         try:
@@ -286,21 +318,45 @@ def launch_wpe(url):
     schedule_auto_reset()
 
 
-def init_wpe_monitor_thread():
-    """WPE: start cog again when it exits on its own (crash, GPU reset), so the screen never
-    falls back to the text console. Chromium is kept alive by its own process model."""
-    if browser_engine() != 'wpe':
-        return
+def check_browser():
+    """Start the browser again when it is gone without having been stopped, and connect to it
+    again when the DevTools connection is lost"""
+    with state['browser_lock']:
+        if not state['running'] or not state['browser_wanted']:
+            return
+        proc = state['chrome_process']
+        if proc is None or proc.poll() is not None:
+            if proc:
+                logger.warning(f"Browser exited with code {proc.returncode}, starting it again")
+                _terminate_browser()
+            _launch_browser()
+        elif browser_engine() != 'wpe' and not state['chrome_tab']:
+            _connect_devtools()
+            logger.info("Chrome connected")
+            schedule_auto_reset()
 
+
+def cap_wpe_log():
+    """cog can run for months: don't let its output fill the disk"""
+    path = os.path.expanduser(WPE_LOG)
+    try:
+        if os.path.getsize(path) > WPE_LOG_MAX:
+            os.truncate(path, 0)
+    except OSError:
+        pass
+
+
+def init_browser_monitor_thread():
+    """Keep the browser running (crash, GPU reset), so the screen never falls back to the text console"""
     def monitor_loop():
         while state['running']:
             time.sleep(5)
-            with state['browser_lock']:
-                proc = state['chrome_process']
-                if state['running'] and proc is not None and proc.poll() is not None:
-                    logger.warning(f"cog exited with code {proc.returncode}, starting it again")
-                    state['chrome_process'] = None
-                    _launch_browser()
+            try:
+                if browser_engine() == 'wpe':
+                    cap_wpe_log()
+                check_browser()
+            except Exception as e:
+                logger.error(f"Browser monitor error: {e}")
 
     threading.Thread(target=monitor_loop, daemon=True).start()
 
@@ -315,6 +371,7 @@ def browser_ready():
 def terminate_chrome():
     """Terminate the browser"""
     with state['browser_lock']:
+        state['browser_wanted'] = False
         _terminate_browser()
 
 
@@ -325,13 +382,7 @@ def _terminate_browser():
     if browser_engine() == 'wpe' and state['chrome_process'] and state['chrome_process'].poll() is None:
         cogctl('quit')
     
-    if state['chrome_tab']:
-        try:
-            state['chrome_tab'].stop()
-        except:
-            pass
-        state['chrome_tab'] = None
-    
+    _close_tab()
     state['chrome_browser'] = None
     
     if state['chrome_process']:
@@ -346,35 +397,27 @@ def _terminate_browser():
 
 
 def goto_url(url):
-    """Navigate to URL"""
+    """Navigate to URL; True on success"""
     if browser_engine() == 'wpe':
-        if browser_ready() and cogctl('open', url):
-            logger.info(f"Navigated: {url}")
-            schedule_auto_reset()
-        return
-    if state['chrome_tab']:
-        try:
-            state['chrome_tab'].call_method("Page.navigate", url=url, _timeout=5)
-            logger.info(f"Navigated: {url}")
-            schedule_auto_reset()
-        except Exception as e:
-            logger.error(f"Nav error: {e}")
+        ok = browser_ready() and cogctl('open', url)
+    else:
+        ok = tab_command("Page.navigate", url=url)
+    if ok:
+        state['on_screensaver'] = url == SCREENSAVER_URL
+        logger.info(f"Navigated: {url}")
+        schedule_auto_reset()
+    return ok
 
 
 def refresh_page():
     """Reload current page"""
     if browser_engine() == 'wpe':
-        if browser_ready() and cogctl('reload'):
-            logger.info("Reloaded")
-            schedule_auto_reset()
-        return
-    if state['chrome_tab']:
-        try:
-            state['chrome_tab'].call_method("Page.reload", _timeout=5)
-            logger.info("Reloaded")
-            schedule_auto_reset()
-        except Exception as e:
-            logger.error(f"Reload error: {e}")
+        ok = browser_ready() and cogctl('reload')
+    else:
+        ok = tab_command("Page.reload")
+    if ok:
+        logger.info("Reloaded")
+        schedule_auto_reset()
 
 
 def purge_browser_data():
@@ -387,13 +430,8 @@ def purge_browser_data():
         logger.info("Data cleared")
         launch_chrome()
         return
-    if state['chrome_tab']:
-        try:
-            state['chrome_tab'].call_method("Network.clearBrowserCache", _timeout=5)
-            state['chrome_tab'].call_method("Network.clearBrowserCookies", _timeout=5)
-            logger.info("Data cleared")
-        except Exception as e:
-            logger.error(f"Clear error: {e}")
+    if tab_command("Network.clearBrowserCache") and tab_command("Network.clearBrowserCookies"):
+        logger.info("Data cleared")
 
 
 def query_status():
@@ -413,17 +451,21 @@ def schedule_auto_reset():
         state['reset_timer'].cancel()
     
     interval = state['config'].get('reset_time', 0)
-    if interval > 0:
+    if isinstance(interval, (int, float)) and interval > 0:
         def execute_reset():
+            if state['on_screensaver']:
+                return  # the screensaver stays until somebody is there
             logger.info("Auto-reset")
-            goto_url(home_url())
+            state['screensaver_active'] = False   # a remote goto may have replaced it
+            if not goto_url(home_url()) and state['browser_wanted']:
+                schedule_auto_reset()
         
         state['reset_timer'] = threading.Timer(interval, execute_reset)
         state['reset_timer'].start()
         logger.info(f"Reset timer: {interval}s")
 
 
-SCREENSAVER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screensaver.html')
+SCREENSAVER_URL = f"file://{os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screensaver.html')}"
 
 
 class InputActivity:
@@ -433,14 +475,14 @@ class InputActivity:
     def __init__(self, pattern='/dev/input/event*', rescan=30):
         self.pattern = pattern
         self.rescan = rescan
-        self.last = time.time()
+        self.last = time.monotonic()
         self.fds = {}
 
     def start(self):
         threading.Thread(target=self._loop, daemon=True).start()
 
     def idle_seconds(self):
-        return time.time() - self.last if self.fds else None
+        return time.monotonic() - self.last if self.fds else None
 
     def _scan(self):
         for path in glob.glob(self.pattern):
@@ -457,11 +499,11 @@ class InputActivity:
             pass
 
     def _loop(self):
-        last_scan = 0
+        last_scan = float('-inf')
         while state['running']:
-            if time.time() - last_scan > self.rescan:
+            if time.monotonic() - last_scan > self.rescan:
                 self._scan()
-                last_scan = time.time()
+                last_scan = time.monotonic()
             if not self.fds:
                 time.sleep(5)
                 continue
@@ -473,7 +515,7 @@ class InputActivity:
             for fd in readable:
                 try:
                     if os.read(fd, 4096):
-                        self.last = time.time()
+                        self.last = time.monotonic()
                 except BlockingIOError:
                     pass
                 except OSError:  # device unplugged
@@ -496,20 +538,17 @@ def get_idle_seconds():
 
 def activate_screensaver():
     """Show the burn-in protection screensaver"""
-    if state['screensaver_active']:
-        return
-    state['screensaver_active'] = True
-    goto_url(f'file://{SCREENSAVER_PATH}')
-    logger.info("Screensaver activated")
+    if not state['screensaver_active'] and goto_url(SCREENSAVER_URL):
+        state['screensaver_active'] = True
+        logger.info("Screensaver activated")
 
 
 def deactivate_screensaver():
     """Return to the configured start URL after input resumes"""
-    if not state['screensaver_active']:
-        return
-    state['screensaver_active'] = False
-    goto_url(home_url())
-    logger.info("Screensaver deactivated")
+    # stays active when this fails, so that it is tried again
+    if state['screensaver_active'] and goto_url(home_url()):
+        state['screensaver_active'] = False
+        logger.info("Screensaver deactivated")
 
 
 def init_screensaver_thread():
@@ -563,6 +602,18 @@ def dispatch_command(cmd_name, cmd_params):
         schedule_auto_reset()
 
 
+class KioskOSCServer(ThreadingOSCUDPServer):
+    """OSC server that only takes commands from allowed_ips and from this device (the WebAdmin)"""
+    daemon_threads = True
+
+    def verify_request(self, request, client_address):
+        ip = client_address[0]
+        if ip not in ('127.0.0.1', state['config'].get('osc_bind')) and not validate_client_ip(ip):
+            logger.warning(f"Blocked: {ip}")
+            return False
+        return super().verify_request(request, client_address)
+
+
 def init_osc_protocol():
     """Initialize OSC protocol server"""
     disp = Dispatcher()
@@ -575,7 +626,7 @@ def init_osc_protocol():
     disp.map("/clear", lambda a, *args: dispatch_command('clear', {}))
     disp.map("/status", lambda a, *args: dispatch_command('status', {}))
     
-    state['osc_server'] = ThreadingOSCUDPServer(
+    state['osc_server'] = KioskOSCServer(
         (state['config'].get('osc_bind', '0.0.0.0'), state['config'].get('osc_port', 9000)),
         disp
     )
@@ -610,17 +661,17 @@ def init_udp_protocol():
                 verb = tokens[0]
                 arguments = tokens[1:]
                 
-                if state['config'].get('hmac_secret') and arguments:
-                    signature = arguments[-1]
-                    plaintext = ' '.join([verb] + arguments[:-1])
-                    if not validate_hmac_auth(plaintext, signature):
+                if state['config'].get('hmac_secret'):
+                    signature = arguments.pop() if arguments else ''
+                    if not validate_hmac_auth(' '.join([verb, *arguments]), signature):
                         logger.warning(f"HMAC fail: {sender_ip}")
                         continue
-                    arguments = arguments[:-1]
                 
                 params = {}
                 if verb in ['start', 'restart', 'goto']:
                     params['url'] = arguments[0] if arguments else None
+                elif verb == 'set_reset_time':
+                    params['seconds'] = arguments[0] if arguments else 0
                 
                 dispatch_command(verb, params)
             except Exception as e:
@@ -642,11 +693,10 @@ def main():
     config_file = os.environ.get('AVAKIOSC_CONFIG', '/etc/avakiosc/config.yaml')
     read_yaml_config(config_file)
     
-    init_watchdog_thread()
     init_osc_protocol()
     init_udp_protocol()
     init_screensaver_thread()
-    init_wpe_monitor_thread()
+    init_browser_monitor_thread()
     
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)

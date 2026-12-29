@@ -136,7 +136,8 @@ cd - >/dev/null
 # ── Install to /opt/AVAkiOSC ──────────────────────────────────────────────
 echo "Installing to ${INSTALL_DIR}..."
 sudo mkdir -p "$INSTALL_DIR"
-sudo cp -r "$TMPDIR_WORK/squashfs-root/." "$INSTALL_DIR/"
+# --remove-destination: replaces the program of a running AVAkiOSC too ("Text file busy" otherwise)
+sudo cp -r --remove-destination "$TMPDIR_WORK/squashfs-root/." "$INSTALL_DIR/"
 sudo chmod +x "${INSTALL_DIR}/${BINARY}"
 
 # Fix permissions — resources/ is copied as root but must be world-readable
@@ -163,8 +164,17 @@ echo "Desktop file written."
 if [[ "$AUTOSTART" == "true" ]]; then
   AUTOSTART_DIR="$HOME/.config/autostart"
   mkdir -p "$AUTOSTART_DIR"
-  echo "$DESKTOP_CONTENT" > "$AUTOSTART_DIR/avakiosc.desktop"
-  echo "Autostart entry created: ${AUTOSTART_DIR}/avakiosc.desktop"
+  # Starts AVAkiOSC again when it ends. pgrep: AVAkiOSC also restarts itself.
+  # A file name of its own: the app removes avakiosc.desktop unless launch_at_login is set.
+  cat > "$AUTOSTART_DIR/avakiosc-kiosk.desktop" <<DESKTOP
+[Desktop Entry]
+Name=AVAkiOSC
+Exec=sh -c "while true; do pgrep -x ${BINARY} >/dev/null || env LD_LIBRARY_PATH=${INSTALL_DIR} ${INSTALL_DIR}/${BINARY} --no-sandbox; sleep 2; done"
+Terminal=false
+Type=Application
+DESKTOP
+  rm -f "$AUTOSTART_DIR/avakiosc.desktop"   # entry of earlier versions of this script
+  echo "Autostart entry created: ${AUTOSTART_DIR}/avakiosc-kiosk.desktop"
 fi
 
 # ── labwc kiosk shell cleanup (remove panel/taskbar) ─────────────────────────
@@ -291,6 +301,7 @@ autostart: true
 hide_cursor: false
 test_mode: false
 YAML
+  chmod 600 "$CONFIG_FILE"
   echo "Config written: ${CONFIG_FILE}"
   echo "  --> Edit web_pass before exposing port 8080 to the network!"
 else

@@ -8,7 +8,7 @@ udp_text_port: 9100
 web_bind: "0.0.0.0"
 web_port: 8080
 web_user: "admin"
-web_pass: "1100pke1100"
+web_pass: "changeme"
 browser_engine: "chromium"  # chromium (X11) | wpe (WPE WebKit/cog on DRM/KMS); chosen by the installer's hardware check
 browser_profile: "gpu"      # informational: gpu | software (+lowmem) | drm
 # wpe_platform_params: "renderer=gles"   # WPE only, passed to cog --platform-params (rotation is added from screen_rotation)

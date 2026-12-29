@@ -52,14 +52,14 @@ NPM_TIMEOUT = 30 * 60
 TAR_SUFFIXES = ('.tar.gz', '.tar.xz', '.tar.bz2', '.tgz', '.txz', '.tbz2', '.tar')
 PREV_PREFIX = '.prev-'               # previous version of an app while its update installs
 
-# A crashing app is restarted 5 times, then left "failed" (shown as crashed) instead of looping.
+# An app that exits is always started again, however often: the kiosk runs unattended and must not
+# give up (e.g. while a server that the app needs is down).
 # AVK_LAUNCH (set in the app's .env) is the launch file. Apps from before App data have none, and start as
 # they did then: with node <AVK_MAIN> or npm start.
 UNIT_TEMPLATE = f"""# Managed by AVAkiOSC WebAdmin (nodeapps.py) - changes are overwritten.
 [Unit]
 Description=AVAkiOSC Node.js app %i
-StartLimitIntervalSec=120
-StartLimitBurst=5
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -71,8 +71,8 @@ ExecStartPre=-/bin/mv -f {STATE_DIR}/%i.log {STATE_DIR}/%i.log.1
 ExecStart=/bin/sh -c 'if [ -n "$$AVK_LAUNCH" ]; then exec node {TOOLS}/app-launcher.js "$$AVK_LAUNCH"; elif [ -n "$$AVK_MAIN" ]; then exec node -- "$$AVK_MAIN"; else exec npm start; fi'
 StandardOutput=append:{STATE_DIR}/%i.log
 StandardError=inherit
-Restart=on-failure
-RestartSec=3
+Restart=always
+RestartSec=10
 
 [Install]
 WantedBy=default.target
@@ -99,8 +99,8 @@ def configure(is_enabled, reserved_ports):
 
 
 def init():
-    """Clean up after an interrupted upload or install (e.g. WebAdmin restarted mid-way)
-    and start the log size watcher."""
+    """Clean up after an interrupted upload or install (e.g. WebAdmin restarted mid-way),
+    bring the unit of an earlier version up to date and start the log size watcher."""
     if os.path.isdir(APPS_DIR):
         for entry in os.listdir(APPS_DIR):
             if entry.startswith('.upload-'):
@@ -119,6 +119,11 @@ def init():
                 meta.update(status='failed', error='Install was interrupted, use Reinstall')
                 _write_meta(name, meta)
             _drop_previous(name)
+        if _app_names():
+            try:
+                _ensure_unit()
+            except (AppError, OSError):
+                pass  # a user manager that starts later reads the file anyway
     threading.Thread(target=_log_watcher, daemon=True).start()
 
 
@@ -171,13 +176,19 @@ def _ensure_unit():
 
 
 def _active_states(names):
+    """systemd's state of each app; 'auto-restart' while it waits to be started again after an exit"""
     if not names:
         return {}
-    r = _systemctl('is-active', *[_unit(n) for n in names], check=False)
-    lines = r.stdout.split()
-    if len(lines) != len(names):
+    r = _systemctl('show', '--property=ActiveState', '--property=SubState', *[_unit(n) for n in names], check=False)
+    blocks = r.stdout.strip().split('\n\n')
+    if len(blocks) != len(names):
         return {n: 'unknown' for n in names}
-    return dict(zip(names, lines))
+    states = {}
+    for name, block in zip(names, blocks):
+        props = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
+        waiting = props.get('SubState', '').startswith('auto-restart')
+        states[name] = 'auto-restart' if waiting else props.get('ActiveState', 'unknown')
+    return states
 
 
 # ── Node.js runtime ────────────────────────────────────────────────────────────
@@ -682,7 +693,7 @@ def _describe_old_app(name, meta):
 
 
 def _restart_unit(name, action='restart'):
-    # a unit that hit its start limit (crash loop) refuses to start until reset
+    # a unit left "failed" (e.g. by the start limit of an earlier version) starts afresh
     _systemctl('reset-failed', _unit(name), check=False)
     _systemctl(action, _unit(name))
 
@@ -828,8 +839,6 @@ def app_data(name):
 def set_inputs(name, changes):
     """Changes App data. The launcher in the running app notices it by itself."""
     _app_data('set', name, json.dumps(changes))
-    # Apps that do not listen for changes start again, which must not count as a crash (StartLimitBurst)
-    _systemctl('reset-failed', _unit(name), check=False)
 
 
 def log(name):
