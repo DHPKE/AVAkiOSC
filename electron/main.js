@@ -445,9 +445,13 @@ function loadTestMode () {
   mainWindow.loadURL(`http://127.0.0.1:${cfg.web_port}/__testmode`)
 }
 
+let isRestarting = false
+
 async function restartApp () {
+  if (isRestarting) return // every relaunch() would start one more AVAkiOSC
+  isRestarting = true
   console.log('[app] restarting…')
-  // The new AVAkiOSC needs the ports of the apps. When it only quits, they end by themselves (app-launcher.js)
+  // The new AVAkiOSC needs the ports of the apps
   await apps.close().catch((e) => console.error('[apps]', e.message))
   app.relaunch()
   app.quit()
@@ -724,6 +728,7 @@ function startApps () {
       cfg.start_url = move(cfg.start_url)
       saveConfig()
     }
+    currentUrl = move(currentUrl) // where test mode goes back to
     if (pages.url && move(pages.url) !== pages.url) navigate(move(pages.url))
   })
   try {
@@ -1032,6 +1037,8 @@ app.on('activate', () => {
 })
 
 app.on('before-quit', () => {
+  // Does not wait for them, which would hold up a logout
+  if (apps) apps.close().catch((e) => console.error('[apps]', e.message))
   if (resetTimer)    clearTimeout(resetTimer)
   if (scheduleTimer) clearInterval(scheduleTimer)
   if (ntpTimer)      clearInterval(ntpTimer)

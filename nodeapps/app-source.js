@@ -94,12 +94,15 @@ function findRoot (folder) {
 
 // ── Projects ───────────────────────────────────────────────────────────────
 
+/** Whether the folder is an app of its own, whatever else is in it. */
+const hasEntry = (dir) => ['package.json', 'index.js', 'server.js', 'app.js'].some((file) => exists(dir, file))
+
 /** Node-RED names the file flows.json, flows_<hostname>.json (old versions) or flow.json (projects). */
 function findFlowFile (dir) {
   const names = fs.readdirSync(dir).filter((n) => n.endsWith('.json') && !n.endsWith('_cred.json'))
   const known = ['flows.json', 'flow.json'].filter((n) => names.includes(n))
   const perHost = names.filter((n) => /^flows_.+\.json$/.test(n))
-  const others = names.includes('package.json') ? [] : names // an export that was zipped
+  const others = hasEntry(dir) ? [] : names // an export that was zipped
   for (const group of [known, perHost, others]) {
     const found = group.map((file) => {
       try { return { file, flows: parseFlows(JSON.parse(readText(dir, file))) } } catch { return {} }
@@ -115,8 +118,7 @@ function openProject (root, app, name) {
     throw new Error('This is a BrightScript project for BrightSign players. AVAkiOSC runs Node.js apps and Node-RED flows')
   }
   const flow = findFlowFile(root)
-  const looksLikeApp = ['package.json', 'index.js', 'server.js', 'app.js'].some((file) => exists(root, file))
-  if (!flow && !looksLikeApp) throw new Error('Found no package.json, no flow file and no index.js at the top of the archive')
+  if (!flow && !hasEntry(root)) throw new Error('Found no package.json, no flow file and no index.js at the top of the archive')
   fs.renameSync(root, app)
   return flow ? openFlows(app, flow.file, flow.flows, { name, isExport: false }) : openNode(app, { name })
 }
@@ -178,7 +180,8 @@ function openFlows (app, flowFile, flows, { name, isExport }) {
 const hasCredentialNodes = (flows) => flows.some((n) => n.type === 'mqtt-broker' && !/^(localhost|127\.)/.test(n.broker || ''))
 
 function describePackage (manifest, name) {
-  const isNamed = typeof manifest.name === 'string' && manifest.name && manifest.name !== 'app'
+  // Every Node-RED folder has the second name, so apps would replace each other
+  const isNamed = typeof manifest.name === 'string' && manifest.name && !['app', 'node-red-project'].includes(manifest.name)
   return {
     name: isNamed ? manifest.name : name,
     version: manifest.version,
@@ -226,7 +229,8 @@ function openPackage (root, app, work, name) {
   const packedAs = readString(script, /_app: /).replace(/\.(json|[cm]?js)$/i, '')
   return {
     kind: isNodeRed ? 'node-red' : 'node',
-    ...describePackage(manifest, packedAs || name),
+    ...describePackage(manifest, name),
+    ...(packedAs && { name: packedAs }),
     flowFile,
     prebuilt: 'complete',
     entry: launch.entry,
@@ -252,4 +256,16 @@ function readString (script, start) {
   return text.replace(/"((?:[^"]|"")*)"|Chr\(34\)| \+ /g, (part, content) => (part === 'Chr(34)' ? '"' : (content || '').replaceAll('""', '"')))
 }
 
-module.exports = { openSource }
+/**
+ * Describes an app that the Debian kiosk installed before there was a spec. Only reads, and accepts everything,
+ * because the app has worked so far. It keeps its old rule for the start (see findStart).
+ */
+function describeInstalled (app, prebuilt) {
+  let manifest = {}
+  try { manifest = readJsonFile(app, 'package.json') || {} } catch { /* npm will say so */ }
+  let appData = { inputs: [], outputs: [], defaults: {} }
+  try { appData = readAppData({ dir: app, manifest }) } catch { /* it did without so far */ }
+  return { kind: 'node', ...describePackage(manifest, path.basename(app)), prebuilt, isOld: true, env: {}, page: '/', ...appData }
+}
+
+module.exports = { openSource, describeInstalled }

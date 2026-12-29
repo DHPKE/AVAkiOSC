@@ -44,7 +44,7 @@ function killTree (child, signal = 'SIGTERM') {
 
 class AppManager extends EventEmitter {
   /**
-   * Emits 'started' (name) whenever the process of an app starts, and 'port' (old, new) when an update moves an app.
+   * Emits 'started' (name) whenever the process of an app starts, and 'port' (old, new) when its page moves.
    * @param {{ dir: string, bundledNode?: string, isEnabled: () => boolean, getReservedPorts: () => number[] }} options
    */
   constructor ({ dir, bundledNode, isEnabled, getReservedPorts }) {
@@ -57,6 +57,7 @@ class AppManager extends EventEmitter {
     this.installs = new Map() // name → child process
     this.runtime = null
     this.runtimeInstall = null
+    this.queue = Promise.resolve() // uploads choose names and ports one after the other
   }
 
   init () {
@@ -179,21 +180,28 @@ class AppManager extends EventEmitter {
     fs.mkdirSync(work)
     try {
       await this.runTool(['open', file, fileName, work], work)
-      const spec = this.readSpec(id)
-      name = name || toName(spec.name)
-      const isKnown = fs.existsSync(this.file(name, '.json'))
-      const meta = isKnown ? this.readMeta(name) : { autostart: true }
-      if (meta.installing) throw new Error(`${name} is still being installed`)
-      const newPort = await this.pickPort(name, port, meta.port, spec.port)
-      const old = meta.candidate
-      this.writeMeta(name, { ...meta, port: meta.current ? meta.port : newPort, newPort, candidate: id, error: null, uploaded: new Date().toISOString() })
-      if (old) remove(path.join(this.versions, old))
-      this.install(name)
-      return { name, port: newPort, replaced: !!meta.current }
+      const result = this.queue.then(() => this.accept(id, name, port))
+      this.queue = result.catch(() => {})
+      return await result
     } catch (e) {
       remove(work)
       throw e
     }
+  }
+
+  /** Makes an unpacked upload the candidate of its app. */
+  async accept (id, name, port) {
+    const spec = this.readSpec(id)
+    name = name || toName(spec.name)
+    const isKnown = fs.existsSync(this.file(name, '.json'))
+    const meta = isKnown ? this.readMeta(name) : { autostart: true }
+    if (meta.installing) throw new Error(`${name} is still being installed`)
+    const newPort = await this.pickPort(name, port, meta.port, spec.port)
+    const old = meta.candidate
+    this.writeMeta(name, { ...meta, port: meta.current ? meta.port : newPort, newPort, candidate: id, error: null, uploaded: new Date().toISOString() })
+    if (old) remove(path.join(this.versions, old))
+    this.install(name)
+    return { name, port: newPort, replaced: !!meta.current }
   }
 
   async pickPort (name, wanted, current, packaged) {
@@ -221,7 +229,8 @@ class AppManager extends EventEmitter {
         const { current, port, newPort, autostart } = this.readMeta(name)
         const wasWanted = this.isWanted(name)
         await this.stop(name)
-        this.changeMeta(name, { installing: false, current: candidate, candidate: null, port: newPort, newPort: undefined, pagePort: undefined, error: null })
+        if (!fs.existsSync(this.file(name, '.json'))) return // deleted while it stopped
+        this.changeMeta(name, { installing: false, current: candidate, candidate: null, port: newPort, newPort: undefined, error: null })
         if (current) remove(path.join(this.versions, current))
         if (current && port !== newPort) this.emit('port', port, newPort)
         if (this.isEnabled() && (current ? wasWanted : autostart)) this.start(name)
@@ -254,9 +263,11 @@ class AppManager extends EventEmitter {
     for (const file of ['.json', '.inputs.json']) fs.rmSync(this.file(name, file), { force: true })
     if (this.installs.has(name)) {
       const child = this.installs.get(name)
-      const isGone = new Promise((resolve) => child.once('exit', resolve))
-      killTree(child)
-      await isGone
+      if (child.exitCode === null && child.signalCode === null) {
+        const isGone = new Promise((resolve) => child.once('exit', resolve))
+        killTree(child)
+        await isGone
+      }
     }
     await this.stop(name)
     this.processes.delete(name)
@@ -275,12 +286,18 @@ class AppManager extends EventEmitter {
     return env
   }
 
-  isWanted (name) { return !!(this.processes.get(name) || {}).isWanted }
+  isWanted (name) {
+    const { isWanted, startsAgain } = this.processes.get(name) || {}
+    return !!(isWanted || startsAgain)
+  }
 
   start (name) {
     this.checkReady(name)
     const process_ = this.processes.get(name)
-    if (process_ && process_.child) return
+    if (process_ && process_.child) {
+      if (!process_.isWanted) process_.startsAgain = true // as soon as it has stopped
+      return
+    }
     if (process_) clearTimeout(process_.timer)
     this.processes.set(name, { crashes: 0, isWanted: true })
     this.spawn(name)
@@ -299,35 +316,56 @@ class AppManager extends EventEmitter {
       env: { ...this.createEnv(), NODE_ENV: 'production' },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'], // the launcher ends when the last one closes
       windowsHide: true,
-      detached: process.platform !== 'win32' // a group of its own, for killTree()
+      // On Linux and macOS, a group of its own for killTree(). On Windows, processes that are not detached end with
+      // AVAkiOSC at once, and the launcher could not stop what npm has started
+      detached: process.platform !== 'win32' || !!launch.spec.useNpm
     })
     entry.child = child
     entry.startedAt = Date.now()
-    entry.gone = new Promise((resolve) => child.once('close', resolve))
     this.log(name, `── ${new Date().toLocaleString()} started ──\n`)
     child.stdout.on('data', (chunk) => this.log(name, chunk))
     child.stderr.on('data', (chunk) => this.log(name, chunk))
-    child.on('error', (e) => this.log(name, `${e.message}\n`))
-    child.on('close', (code, signal) => {
-      entry.child = null
-      if (!entry.isWanted) return
-      if (code !== RESTART) {
-        if (Date.now() - entry.startedAt > STABLE_AFTER) entry.crashes = 0
-        entry.crashes++
+    entry.gone = new Promise((resolve) => {
+      const finish = (code, signal) => {
+        if (entry.child !== child) return
+        child.stdout.destroy()
+        child.stderr.destroy()
+        entry.child = null
+        resolve()
+        this.onEnded(name, entry, code, signal)
       }
-      const delay = code === RESTART ? 0 : Math.min(1000 * 2 ** entry.crashes, MAX_DELAY)
-      this.log(name, `── ended (${signal || `exit ${code}`}), starts again in ${delay / 1000} s ──\n`)
-      entry.timer = setTimeout(() => {
-        try { this.spawn(name) } catch (e) { this.log(name, `${e.message}\n`) }
-      }, delay)
+      child.on('error', (e) => { this.log(name, `${e.message}\n`); if (!child.pid) finish(-1) })
+      child.on('exit', (code, signal) => {
+        if (process.platform !== 'win32') killTree(child, 'SIGKILL') // what the app has left behind
+        child.once('close', () => finish(code, signal))
+        setTimeout(() => finish(code, signal), 500) // another process may still have its output open
+      })
     })
     this.emit('started', name)
+  }
+
+  onEnded (name, entry, code, signal) {
+    if (!entry.isWanted) {
+      if (!entry.startsAgain) return
+      try { this.start(name) } catch (e) { this.log(name, `${e.message}\n`) }
+      return
+    }
+    if (code !== RESTART) {
+      if (Date.now() - entry.startedAt > STABLE_AFTER) entry.crashes = 0
+      entry.crashes++
+    }
+    const delay = code === RESTART ? 0 : Math.min(1000 * 2 ** entry.crashes, MAX_DELAY)
+    this.log(name, `── ended (${signal || `exit ${code}`}), starts again in ${delay / 1000} s ──\n`)
+    entry.timer = setTimeout(() => {
+      try { this.spawn(name) } catch (e) { this.log(name, `${e.message}\n`) }
+    }, delay)
   }
 
   async stop (name) {
     const entry = this.processes.get(name)
     if (!entry) return
     entry.isWanted = false
+    entry.startsAgain = false
     clearTimeout(entry.timer)
     if (!entry.child) return
     const { child } = entry
@@ -387,7 +425,10 @@ class AppManager extends EventEmitter {
     if (!ports.length) return meta.pagePort || meta.port
     const port = ports.includes(meta.port) ? meta.port : ports[0]
     const pagePort = port === meta.port ? undefined : port
-    if (pagePort !== meta.pagePort) this.changeMeta(name, { pagePort })
+    if (pagePort !== meta.pagePort) {
+      this.changeMeta(name, { pagePort })
+      this.emit('port', meta.pagePort || meta.port, port)
+    }
     return port
   }
 
@@ -406,8 +447,8 @@ class AppManager extends EventEmitter {
   // ── What the WebAdmin shows ──────────────────────────────────────────────
 
   getState (name) {
-    const { child, crashes = 0, isWanted } = this.processes.get(name) || {}
-    if (!isWanted) return 'inactive'
+    const { child, crashes = 0, isWanted, startsAgain } = this.processes.get(name) || {}
+    if (!isWanted) return startsAgain ? 'activating' : 'inactive'
     const isStable = child && Date.now() - this.processes.get(name).startedAt > 10000
     if (crashes >= CRASHES && !isStable) return 'failed'
     return child ? 'active' : 'activating'

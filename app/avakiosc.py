@@ -3,7 +3,7 @@
 
 import os, sys, time, glob, hmac, hashlib, select, shlex, shutil, socket, subprocess, threading, signal, yaml, logging
 from http.client import HTTPConnection, HTTPException
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from pythonosc.dispatcher import Dispatcher
 from pythonosc.osc_server import ThreadingOSCUDPServer
 import pychrome
@@ -107,13 +107,14 @@ def wait_for_local_url(url, timeout=60):
                 return
             connection = HTTPConnection(host, port, timeout=5)
             try:
-                connection.request('GET', (parsed.path or '/') + (f'?{parsed.query}' if parsed.query else ''))
+                page = (parsed.path or '/') + (f'?{parsed.query}' if parsed.query else '')
+                connection.request('GET', quote(page, safe="/?&=%:#+,;@!$'()*-._~"), headers={'Accept': 'text/html,*/*;q=0.8'})
                 status = connection.getresponse().status
             finally:
                 connection.close()
             if status != 404 and status < 500:
                 return
-        except (OSError, HTTPException):
+        except (OSError, HTTPException, ValueError):
             pass
         time.sleep(1)
     logger.warning(f"{host}:{port} has no page after {timeout}s, opening anyway")

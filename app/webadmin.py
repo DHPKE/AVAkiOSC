@@ -645,7 +645,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
           <button class="btn btn-secondary btn-sm" ${ready ? '' : 'disabled'} onclick="appAction('${n}', 'restart')">Restart</button>
           <button class="btn btn-secondary btn-sm" onclick="openLog('${n}')">Log</button>
           <button class="btn btn-secondary btn-sm" onclick="openData('${n}')">Data</button>
-          <button class="btn btn-secondary btn-sm" ${ready && a.url ? '' : 'disabled'} onclick="setAppHome('${n}', '${esc(a.url)}')">Set as home</button>
+          <button class="btn btn-secondary btn-sm" ${ready && a.url ? '' : 'disabled'} onclick="setAppHome('${n}')">Set as home</button>
           <button class="btn btn-secondary btn-sm" ${a.status === 'installing' ? 'disabled' : ''} onclick="appAction('${n}', 'reinstall')">Reinstall</button>
           <button class="btn btn-danger btn-sm" ${a.status === 'installing' ? 'disabled' : ''} onclick="deleteApp('${n}')">Delete</button>
         </div></td>
@@ -687,7 +687,8 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
     loadApps()
   }
 
-  async function setAppHome(name, url) {
+  async function setAppHome(name) {
+    const { url } = appsState.apps.find(a => a.name === name)
     if (!confirm(`Set ${url} as the kiosk home URL and restart the kiosk?`)) return
     await appAction(name, 'home')
     loadSettings()
@@ -742,7 +743,9 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
     const common = `data-input="${esc(i.name)}" data-type="${esc(i.type)}" data-old="${esc(i.value || '')}"`
     let field
     if (i.type === 'select') {
-      field = `<select ${common}>${Object.entries(i.options || {}).map(([k, v]) => `<option value="${esc(k)}" ${k === i.value ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>`
+      // Without a valid value nothing is chosen, so that saving does not choose the first one
+      const isKnown = Object.hasOwn(i.options || {}, i.value)
+      field = `<select ${isKnown ? common : common.replace(/data-old="[^"]*"/, 'data-old=""')}>${isKnown ? '' : '<option value="" selected></option>'}${Object.entries(i.options || {}).map(([k, v]) => `<option value="${esc(k)}" ${k === i.value ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>`
     } else if (i.type === 'secret') {
       field = `<input type="password" autocomplete="new-password" ${common} ${attributes.replace('required', '')} placeholder="${i.is_set ? '•••••• (set, leave empty to keep)' : 'not set'}">`
     } else {

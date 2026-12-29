@@ -291,9 +291,21 @@ def _prev_work_dir(name):
     return os.path.join(STATE_DIR, f'{PREV_PREFIX}{name}.d')
 
 
+def _prev_env_file(name):
+    return os.path.join(STATE_DIR, f'{PREV_PREFIX}{name}.env')
+
+
 def _drop_previous(name):
     shutil.rmtree(_prev_dir(name), ignore_errors=True)
     shutil.rmtree(_prev_work_dir(name), ignore_errors=True)
+    _remove_file(_prev_env_file(name))
+
+
+def _remove_file(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def _read_json(path):
@@ -572,6 +584,8 @@ def install_upload(fileobj, filename, name=None, port=None):
                     os.rename(dest, _prev_dir(name))
                     if os.path.isdir(_work_dir(name)):
                         os.rename(_work_dir(name), _prev_work_dir(name))
+                    if os.path.isfile(_state_file(name, '.env')):
+                        shutil.copyfile(_state_file(name, '.env'), _prev_env_file(name))
                     meta['prev_meta'] = dict(meta)
                 else:
                     os.rename(dest, os.path.join(staging, 'old'))
@@ -644,9 +658,13 @@ def _restore_previous(name, why):
         _write_meta(name, meta)
         if os.path.isdir(_prev_work_dir(name)):
             os.rename(_prev_work_dir(name), _work_dir(name))
+            _write_env(name, meta.get('port'))
         else:
-            _describe_old_app(name)
-        _write_env(name, meta.get('port'))
+            # From before there was a spec: it starts with its old .env again
+            _remove_file(_state_file(name, '.launch.json'))
+            if os.path.isfile(_prev_env_file(name)):
+                os.replace(_prev_env_file(name), _state_file(name, '.env'))
+        _drop_previous(name)
     if _is_enabled() and meta.get('autostart', True):
         try:
             _ensure_unit()
@@ -656,21 +674,11 @@ def _restore_previous(name, why):
     return True
 
 
-def _describe_old_app(name):
-    """Writes spec.json for an app that was installed before there was one."""
-    dest = os.path.join(APPS_DIR, name)
-    staging = tempfile.mkdtemp(prefix='.upload-', dir=APPS_DIR)
-    source = os.path.join(staging, 'x')
-    os.rename(dest, source)
-    try:
-        _open_upload(source, name, staging)
-        os.rename(os.path.join(staging, 'app'), dest)
-        _store_spec(name, staging)
-        _run_tool(['start', _work_dir(name), dest], _work_dir(name))
-    finally:
-        if not os.path.isdir(dest):
-            os.rename(source, dest)
-        shutil.rmtree(staging, ignore_errors=True)
+def _describe_old_app(name, meta):
+    """Writes spec.json for an app that was installed before there was one. Does not change the app."""
+    os.makedirs(_work_dir(name), exist_ok=True)
+    prebuilt = '' if meta.get('npm_install', True) else 'modules'
+    _run_tool(['describe', _work_dir(name), os.path.join(APPS_DIR, name), prebuilt], _work_dir(name))
 
 
 def _restart_unit(name, action='restart'):
@@ -727,12 +735,12 @@ def reinstall(name):
     with _lock:
         if _busy(name):
             raise AppError(f'{name} is still installing')
-        _systemctl('stop', _unit(name), check=False)
         meta = _read_meta(name)
+        if not _read_spec(name):
+            _describe_old_app(name, meta)  # first, because it can fail
+        _systemctl('stop', _unit(name), check=False)
         if meta.get('npm_install', True):
             shutil.rmtree(os.path.join(APPS_DIR, name, 'node_modules'), ignore_errors=True)
-        if not _read_spec(name):
-            _describe_old_app(name)
         meta.update(status='installing', error=None)
         _write_meta(name, meta)
         _start_install(name)

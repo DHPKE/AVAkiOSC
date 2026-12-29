@@ -25,12 +25,24 @@ function writeRun () {
   try { fs.writeFileSync(launch.runFile, JSON.stringify(run)) } catch (e) { console.error(`[avakiosc] ${e.message}`) }
 }
 
+/** Ends the app with everything it started. Its launcher leads the process group (Electron app) or service (systemd). */
 function stop (code) {
-  if (child) {
-    if (process.platform === 'win32') spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true })
-    else try { process.kill(-child.pid, 'SIGTERM') } catch { /* already gone */ }
+  if (stop.isRunning) return
+  stop.isRunning = true
+  if (process.platform === 'win32') {
+    if (child) spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true })
+    return process.exit(code)
   }
-  process.exit(code)
+  const signalGroup = (signal) => { try { process.kill(-process.pid, signal) } catch { if (child) child.kill(signal) } }
+  if (!child) {
+    signalGroup('SIGTERM')
+    return process.exit(code)
+  }
+  // Without this, an app that takes its time to end would stay behind with its port
+  child.removeAllListeners('exit')
+  child.on('exit', () => process.exit(code))
+  signalGroup('SIGTERM')
+  setTimeout(() => { signalGroup('SIGKILL'); process.exit(code) }, 3000)
 }
 
 /** When AVAkiOSC is gone, nobody would stop the app, and it would keep its port. */
@@ -113,7 +125,13 @@ function followPorts () {
 /** For start scripts that are more than "node file.js". Their ports and outputs are not known. */
 function startNpm () {
   const { NPM } = require('./app-install.js')
-  child = spawn(process.execPath, [NPM, 'start'], { stdio: 'inherit', windowsHide: true, detached: process.platform !== 'win32' })
+  const env = { ...process.env }
+  if (process.platform === 'win32') {
+    const file = path.join(__dirname, 'end-with-launcher.js').replaceAll('\\', '/')
+    env.NODE_OPTIONS = `${env.NODE_OPTIONS || ''} --require "${file}"`.trim()
+    env.AVAKIOSC_LAUNCHER = String(process.pid)
+  }
+  child = spawn(process.execPath, [NPM, 'start'], { stdio: 'inherit', windowsHide: true, env })
   child.on('error', (e) => { console.error(e.message); process.exit(1) })
   child.on('exit', (code) => process.exit(code ?? 1))
   for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => stop(0))

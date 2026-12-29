@@ -10,12 +10,12 @@ const path = require('path')
 const { after, describe, test } = require('node:test')
 const { crc32 } = require('zlib')
 const { AppManager } = require('../electron/apps/manager.js')
-const { probe } = require('../electron/apps/page-loader.js')
+const { PageLoader, probe } = require('../electron/apps/page-loader.js')
 const { createAppRoutes } = require('../electron/apps/routes.js')
 const { changeInputs, describeData } = require('../nodeapps/app-data.js')
 const { findDashboardPage } = require('../nodeapps/app-flows.js')
 const { findStart } = require('../nodeapps/app-install.js')
-const { openSource } = require('../nodeapps/app-source.js')
+const { describeInstalled, openSource } = require('../nodeapps/app-source.js')
 const { unzip } = require('../nodeapps/unzip.js')
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'avakiosc-test-'))
@@ -278,18 +278,117 @@ describe('apps', { concurrency: 6 }, () => {
     await until(async () => await get(manager.getUrl(name)) === 'hello Hall', 'page')
   })
 
-  test('apps end when AVAkiOSC is killed', async () => {
+  for (const scripts of ['{}', '{"prestart":"node -e 0","start":"node index.js"}']) {
+    test(`apps end when AVAkiOSC is killed, scripts ${scripts}`, async () => {
+      const manager = createManager()
+      const { name } = await install(manager, { 'package.json': `{"name":"demo","scripts":${scripts}}`, 'index.js': SERVER })
+      const url = manager.getUrl(name)
+      await manager.close()
+      const parent = spawn(process.execPath, ['-e', `
+        const { AppManager } = require(${JSON.stringify(require.resolve('../electron/apps/manager.js'))})
+        const m = new AppManager({ dir: ${JSON.stringify(manager.dir)}, bundledNode: ${JSON.stringify(nodeDir)}, isEnabled: () => true, getReservedPorts: () => [] })
+        m.init()`], { stdio: 'inherit' })
+      await until(async () => (await get(url)).startsWith('hello'), 'page')
+      parent.kill('SIGKILL')
+      await until(async () => await get(url) === '', 'end of the app')
+    })
+  }
+
+  test('an app that ignores the request to end is ended, also with npm', async () => {
     const manager = createManager()
-    const { name } = await install(manager, { 'package.json': '{"name":"demo"}', 'index.js': SERVER })
+    const { name } = await install(manager, {
+      'package.json': '{"name":"stubborn","scripts":{"start":"node index.js && node -e 0"}}', 'index.js': `process.on('SIGTERM', () => {})\n${SERVER}`
+    })
     const url = manager.getUrl(name)
-    await manager.close()
-    const parent = spawn(process.execPath, ['-e', `
-      const { AppManager } = require(${JSON.stringify(require.resolve('../electron/apps/manager.js'))})
-      const m = new AppManager({ dir: ${JSON.stringify(manager.dir)}, bundledNode: ${JSON.stringify(nodeDir)}, isEnabled: () => true, getReservedPorts: () => [] })
-      m.init()`], { stdio: 'inherit' })
     await until(async () => (await get(url)).startsWith('hello'), 'page')
-    parent.kill('SIGKILL')
-    await until(async () => await get(url) === '', 'end of the app')
+    await manager.stop(name)
+    assert.equal(await get(url), '')
+  })
+
+  test('starts again after a crash while a helper keeps the output open', async () => {
+    const manager = createManager()
+    const helper = "require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 9000)'], { stdio: 'inherit', detached: true, windowsHide: true, cwd: require('os').tmpdir() })\n"
+    const { name } = await install(manager, { 'package.json': '{"name":"helped"}', 'index.js': helper + SERVER })
+    const url = manager.getUrl(name)
+    await until(async () => (await get(url)).startsWith('hello'), 'page')
+    await get(`${url}crash`)
+    await until(async () => (await get(url)).startsWith('hello'), 'second start', 7000)
+  })
+
+  test('start during a stop, and delete during an update', async () => {
+    const manager = createManager()
+    const files = { 'package.json': '{"name":"demo"}', 'index.js': SERVER }
+    const { name } = await install(manager, files)
+    const url = manager.getUrl(name)
+    await until(async () => (await get(url)).startsWith('hello'), 'page')
+    const stopping = manager.stop(name)
+    manager.start(name)
+    await stopping
+    await until(async () => (await get(url)).startsWith('hello'), 'start after the stop')
+
+    const { stop } = manager
+    let isSwapping = false
+    manager.stop = async (n) => { isSwapping = true; await new Promise((resolve) => setTimeout(resolve, 800)); return stop.call(manager, n) }
+    await manager.upload(save(zip(files), 'demo.zip'), { fileName: 'demo.zip' })
+    await until(() => isSwapping, 'swap')
+    await manager.delete(name)
+    await new Promise((resolve) => setTimeout(resolve, 1200))
+    assert.deepEqual(manager.names(), [])
+    assert.equal(await get(url), '')
+  })
+
+  test('uploads at the same time get different ports', async () => {
+    const manager = createManager()
+    const results = await Promise.all(['a', 'b', 'c'].map((name) =>
+      manager.upload(save("setInterval(() => {}, 1000)", `${name}.js`), { fileName: `${name}.js` })))
+    assert.equal(new Set(results.map((r) => r.port)).size, 3)
+    await until(() => manager.names().every((n) => !manager.readMeta(n).installing), 'installation')
+  })
+
+  test('data files are not flows, and Node-RED folders keep their own names', () => {
+    const { spec, app } = open(zip({ 'index.js': '', 'devices.json': '[{"id":1,"type":"light"}]', 'zones.json': '[{"id":1,"type":"z"}]' }), 'house.zip')
+    assert.deepEqual([spec.kind, spec.name], ['node', 'house'])
+    assert.equal(fs.readFileSync(path.join(app, 'devices.json'), 'utf8'), '[{"id":1,"type":"light"}]')
+    assert.equal(open(zip({ 'export.json': '[{"id":"1","type":"tab"}]' }), 'a.zip').spec.kind, 'node-red')
+    assert.equal(open(zip({ 'flows.json': '[{"id":"1","type":"tab"}]', 'package.json': '{"name":"node-red-project"}' }), 'lobby.zip').spec.name, 'lobby')
+  })
+
+  test('describes installed apps without changing them', () => {
+    const dir = createDir()
+    const files = { 'package.json': '{"main":"lib.js","brightsign":{"inputs":[{"name":"HOME"}]}}', 'lib.js': '', 'server.js': '', 'flows.json': '[{"id":"1","type":"tab"}]', 'autorun.brs': '' }
+    for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), text)
+    const spec = describeInstalled(dir, '')
+    assert.deepEqual([spec.kind, spec.prebuilt, spec.inputs], ['node', '', []])
+    assert.equal(findStart(dir, JSON.parse(files['package.json']), spec.isOld).entry, 'server.js')
+    assert.deepEqual(fs.readdirSync(dir).sort(), Object.keys(files).sort())
+  })
+
+  test('asks like a browser, and does not reload an error in circles', async () => {
+    const server = http.createServer((q, r) => {
+      if (q.url === '/bad') r.writeHead(302, { location: 'http://[bad' })
+      else r.writeHead(/html/.test(q.headers.accept) ? 200 : 404)
+      r.end()
+    }).listen(0)
+    await once(server, 'listening')
+    const url = `http://localhost:${server.address().port}/`
+    assert.equal(await probe(url), '')
+    assert.match(await probe(`${url}bad`), /not valid/)
+
+    const loaded = []
+    const listeners = {}
+    const window = {
+      isDestroyed: () => false,
+      webContents: { on: (name, f) => { listeners[name] = f }, executeJavaScript: async () => {} },
+      loadURL: async (u) => { loaded.push(u); if (u === url) setTimeout(() => listeners['did-navigate'](null, u, 500)) }
+    }
+    const pages = new PageLoader(() => window, () => ({ find: () => 'demo', isEnabled: () => true, getState: () => 'active', getUrl: () => url }))
+    pages.attach(window)
+    pages.show(url)
+    await new Promise((resolve) => setTimeout(resolve, 3000))
+    pages.cancel()
+    assert.ok(loaded.filter((u) => u === url).length <= 2, `${loaded.length} pages in 3 s`)
+    server.closeAllConnections()
+    server.close()
   })
 
   test('waits for errors and follows redirects', async () => {

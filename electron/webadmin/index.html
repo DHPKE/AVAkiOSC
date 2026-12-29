@@ -955,13 +955,13 @@
   /** Only the head of each app is drawn again, so that a form stays as it is while somebody types. */
   function renderApps (apps) {
     const list = $('apps-list')
-    for (const el of [...list.children]) if (!apps.some(a => 'app-' + a.name === el.id)) el.remove()
+    for (const el of [...list.children]) if (!apps.some(a => 'approw-' + a.name === el.id)) el.remove()
     for (const a of apps) {
-      let el = $('app-' + a.name)
+      let el = $('approw-' + a.name)
       if (!el) {
         el = document.createElement('div')
         el.className = 'app'
-        el.id = 'app-' + a.name
+        el.id = 'approw-' + a.name
         el.innerHTML = '<div class="app-top"></div><div class="app-panel" hidden></div>'
         list.append(el)
       }
@@ -1041,10 +1041,10 @@
 
   function togglePanel (name, kind) {
     const isSame = openPanel && openPanel.name === name && openPanel.kind === kind
-    if (openPanel && $('app-' + openPanel.name)) $('app-' + openPanel.name).lastElementChild.hidden = true
+    if (openPanel && $('approw-' + openPanel.name)) $('approw-' + openPanel.name).lastElementChild.hidden = true
     openPanel = isSame ? null : { name, kind }
     if (isSame) return
-    const panel = $('app-' + name).lastElementChild
+    const panel = $('approw-' + name).lastElementChild
     panel.hidden = false
     panel.innerHTML = kind === 'log' ? '<pre class="log-box"></pre>' : ''
     if (kind === 'log') loadLog(); else loadData()
@@ -1054,7 +1054,7 @@
     const { name } = openPanel
     try {
       const { log } = await appsApi('GET', `/${name}/log`)
-      const box = $('app-' + name).querySelector('.log-box')
+      const box = $('approw-' + name).querySelector('.log-box')
       if (!box || box.textContent === log) return
       const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 20
       box.textContent = log
@@ -1067,7 +1067,9 @@
     const common = `data-input="${esc(i.name)}" data-type="${esc(i.type)}" data-old="${esc(i.value || '')}"`
     let field
     if (i.type === 'select') {
-      field = `<select ${common}>${Object.entries(i.options || {}).map(([k, v]) => `<option value="${esc(k)}" ${k === i.value ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>`
+      // Without a valid value nothing is chosen, so that saving does not choose the first one
+      const isKnown = Object.hasOwn(i.options || {}, i.value)
+      field = `<select ${isKnown ? common : common.replace(/data-old="[^"]*"/, 'data-old=""')}>${isKnown ? '' : '<option value="" selected></option>'}${Object.entries(i.options || {}).map(([k, v]) => `<option value="${esc(k)}" ${k === i.value ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>`
     } else if (i.type === 'secret') {
       field = `<input type="password" autocomplete="new-password" ${common} ${attributes.replace('required', '')} placeholder="${i.is_set ? '•••••• (set, leave empty to keep)' : 'not set'}">`
     } else {
@@ -1081,7 +1083,7 @@
     const { name } = openPanel
     let d
     try { d = await appsApi('GET', `/${name}/data`) } catch (e) { return toast(e.message) }
-    const panel = $('app-' + name).lastElementChild
+    const panel = $('approw-' + name).lastElementChild
     panel.innerHTML = `<form onsubmit="saveData();return false">
       <h3>Inputs</h3>
       <div class="data-grid">${d.inputs.map(inputField).join('') || '<span class="muted">This app does not ask for any.</span>'}</div>
@@ -1108,7 +1110,7 @@
 
   async function saveData () {
     const { name } = openPanel
-    const fields = [...$('app-' + name).querySelectorAll('[data-input]')].filter(f => f.value !== f.dataset.old)
+    const fields = [...$('approw-' + name).querySelectorAll('[data-input]')].filter(f => f.value !== f.dataset.old)
     const inputs = fields.map(f => ({ name: f.dataset.input, value: f.value, type: f.dataset.type }))
     if ($('new-name').value.trim()) inputs.push({ name: $('new-name').value.trim(), value: $('new-value').value })
     const page = $('app-page')

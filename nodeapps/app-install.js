@@ -95,7 +95,7 @@ function findFile (dir, name) {
 }
 
 /** { entry, args } for a file that Node.js can run directly, which App data needs. { useNpm } for other start scripts. */
-function findStart (dir, manifest) {
+function findStart (dir, manifest, isOld = false) {
   const scripts = manifest.scripts || {}
   const main = typeof manifest.main === 'string' ? manifest.main.trim() : ''
   if (scripts.start) {
@@ -103,7 +103,8 @@ function findStart (dir, manifest) {
     const entry = file && !scripts.prestart && !scripts.poststart && findFile(dir, file === '.' ? main || 'index' : file)
     return entry ? { entry, args: args.split(/\s+/).filter(Boolean) } : { useNpm: true }
   }
-  const entry = [main, 'index', 'server', 'app'].filter(Boolean).map((name) => findFile(dir, name)).find(Boolean)
+  // Apps from before the spec were started by npm, which prefers server.js
+  const entry = [isOld && 'server', main, 'index', 'server', 'app'].filter(Boolean).map((name) => findFile(dir, name)).find(Boolean)
   if (entry) return { entry, args: [] }
   const site = ['dist', 'build', 'out', 'public'].find((out) => fs.existsSync(path.join(dir, out, 'index.html')))
   throw new Error('No way to start the app: package.json has no "start" script and there is no "main" file, index.js, server.js or app.js.' +
@@ -128,7 +129,7 @@ async function installApp (dir, spec) {
     await addMissingModules(dir, spec)
     return spec
   }
-  const start = findStart(dir, manifest)
+  const start = findStart(dir, manifest, spec.isOld)
   console.log(`Start command: ${start.useNpm ? 'npm start' : ['node', start.entry, ...start.args].join(' ')}`)
   return { ...spec, ...start }
 }
