@@ -2,6 +2,7 @@
 """AVAkiOSC Service - Browser remote control for kiosk systems"""
 
 import os, sys, time, glob, hmac, hashlib, select, shlex, shutil, socket, subprocess, threading, signal, yaml, logging
+from http.client import HTTPConnection, HTTPException
 from urllib.parse import urlparse
 from pythonosc.dispatcher import Dispatcher
 from pythonosc.osc_server import ThreadingOSCUDPServer
@@ -89,7 +90,8 @@ def init_watchdog_thread():
 
 def wait_for_local_url(url, timeout=60):
     """If url points at a local app (e.g. an uploaded Node.js app on http://localhost:3001/),
-    wait until it accepts connections, so Chromium does not show an error page at boot."""
+    wait until it answers with its page, so the browser does not show an error at boot. Node-RED accepts
+    connections before its dashboard is there, and answers "Cannot GET /..." until then."""
     try:
         parsed = urlparse(url or '')
         host, port = parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80)
@@ -100,11 +102,21 @@ def wait_for_local_url(url, timeout=60):
     deadline = time.time() + timeout
     while state['running'] and time.time() < deadline:
         try:
-            socket.create_connection((host, port), timeout=1).close()
-            return
-        except OSError:
-            time.sleep(1)
-    logger.warning(f"{host}:{port} not reachable after {timeout}s, opening anyway")
+            if parsed.scheme == 'https':
+                socket.create_connection((host, port), timeout=1).close()
+                return
+            connection = HTTPConnection(host, port, timeout=5)
+            try:
+                connection.request('GET', (parsed.path or '/') + (f'?{parsed.query}' if parsed.query else ''))
+                status = connection.getresponse().status
+            finally:
+                connection.close()
+            if status != 404 and status < 500:
+                return
+        except (OSError, HTTPException):
+            pass
+        time.sleep(1)
+    logger.warning(f"{host}:{port} has no page after {timeout}s, opening anyway")
 
 
 def browser_engine():

@@ -7,7 +7,15 @@ directories:
 
 files:
   - "electron/**"
+  - "nodeapps/**"
   - "package.json"
+
+# The Node.js of the apps runs these files, and cannot read inside app.asar
+asarUnpack:
+  - "nodeapps/**"
+
+# Adds that Node.js to the package
+afterPack: build/after-pack.js
 
 extraResources:
   - from: "config/config.yaml.example"

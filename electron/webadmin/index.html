@@ -302,6 +302,38 @@
     .ntp-row label { font-size:0.78rem; color:var(--muted); white-space:nowrap; }
     .ntp-row input { flex:1; }
     .ntp-row .btn { flex-shrink:0; }
+
+    /* Apps card */
+    .muted { color:var(--muted); font-size:0.82rem; }
+    .btn:disabled { opacity:0.35; cursor:default; }
+    .btn-sm { padding:5px 11px; font-size:0.78rem; }
+    .btn-row { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+    .app-form { display:grid; grid-template-columns:2fr 1fr 110px auto; gap:10px; align-items:end; margin:14px 0 10px; }
+    .app-form .field { margin:0; }
+    @media (max-width: 760px) { .app-form { grid-template-columns:1fr; } }
+    .card select, .card textarea, input[type="password"], input[type="file"] {
+      background:var(--bg); border:1px solid var(--border); border-radius:6px;
+      color:var(--text); padding:8px 12px; font-size:0.88rem; width:100%; outline:none;
+    }
+    .card textarea { font-family:monospace; min-height:90px; resize:vertical; margin-top:8px; }
+    .app { border:1px solid var(--border); border-radius:8px; background:var(--bg); padding:14px 16px; margin-top:10px; }
+    .app-head { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-bottom:10px; }
+    .app-head strong { font-size:1rem; }
+    .pill { border:1px solid var(--border); border-radius:12px; padding:1px 10px; font-size:0.74rem; color:var(--muted); }
+    .pill.ok { color:#34d399; border-color:#34d39966; }
+    .pill.warn { color:#fbbf24; border-color:#fbbf2466; }
+    .pill.bad { color:var(--danger); border-color:#f8717166; }
+    .app-err { color:var(--danger); font-size:0.82rem; margin-bottom:8px; }
+    .app-note { color:#fbbf24; font-size:0.82rem; margin-bottom:8px; }
+    .app-panel { border-top:1px solid var(--border); margin-top:14px; padding-top:14px; }
+    .app-panel h3 { font-size:0.8rem; color:var(--muted); margin:14px 0 8px; font-weight:600; }
+    .app-panel h3:first-child { margin-top:0; }
+    .data-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; }
+    .data-grid .field { margin:0; }
+    .data-grid small { color:var(--muted); font-size:0.74rem; }
+    .log-box { background:#05080c; border-radius:6px; padding:12px; max-height:340px; overflow:auto;
+      font:0.76rem/1.5 ui-monospace,Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
+    .app-panel a, .app-head a { color:var(--accent2); font-size:0.82rem; }
   </style>
 </head>
 <body>
@@ -486,6 +518,36 @@
 
     <div style="margin-top:16px">
       <button class="btn btn-danger" style="width:100%" onclick="confirmRestart()">Restart App</button>
+    </div>
+  </div>
+
+  <!-- ── Apps card ────────────────────────────────────────── -->
+  <div class="card wide">
+    <h2>Apps: Node.js and Node-RED</h2>
+    <div class="btn-row">
+      <div class="status-badge" id="apps-badge" style="margin:0"><span class="led"></span><span id="apps-label">…</span></div>
+      <span class="muted" id="apps-runtime"></span>
+      <span style="flex:1"></span>
+      <button class="btn btn-secondary btn-sm" id="apps-runtime-btn" hidden onclick="appsCall('POST', '/-/runtime')">Install Node.js</button>
+      <button class="btn btn-primary btn-sm" id="apps-toggle" onclick="toggleApps()">Switch on</button>
+    </div>
+    <pre class="log-box" id="apps-runtime-log" hidden style="margin-top:10px"></pre>
+    <div id="apps-body" hidden>
+      <div class="app-form">
+        <div class="field">
+          <label>File: flows (.json), project or Node-RED folder (.zip, .tgz), BrightSign Pack package or backup (.zip), script (.js)</label>
+          <input type="file" id="app-file" accept=".json,.zip,.tgz,.gz,.tar,.txz,.xz,.tbz2,.bz2,.js,.cjs,.mjs">
+        </div>
+        <div class="field"><label>Name (optional)</label><input type="text" id="app-name" placeholder="from the file" autocomplete="off"></div>
+        <div class="field"><label>Port (optional)</label><input type="number" id="app-port" min="1024" max="65535" placeholder="auto"></div>
+        <button class="btn btn-primary" id="app-upload" onclick="uploadApp()">Upload</button>
+      </div>
+      <details class="muted">
+        <summary style="cursor:pointer">Paste flows from Node-RED instead</summary>
+        <textarea id="app-paste" placeholder="Node-RED: Menu → Export → Copy to clipboard" spellcheck="false"></textarea>
+      </details>
+      <p class="muted" style="margin-top:8px">An app with the same name is replaced and keeps its port and data. Apps can do everything that AVAkiOSC may do on this computer, so only upload what you trust.</p>
+      <div id="apps-list"></div>
     </div>
   </div>
 
@@ -836,6 +898,230 @@
       toast('Error: ' + e.message)
     }
   }
+
+  // ── Apps ───────────────────────────────────────────────────────────────
+  let appsState = null
+  let openPanel = null   // { name, kind: 'log' | 'data' }
+
+  async function appsApi (method, pathname, body) {
+    const r = await fetch('/api/apps' + pathname, {
+      method,
+      headers: { 'X-AVAkiOSC': '1', 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    })
+    const data = await r.json()
+    if (!r.ok || data.error) throw new Error(data.error || `HTTP ${r.status}`)
+    return data
+  }
+
+  async function appsCall (method, pathname, body, done) {
+    try {
+      await appsApi(method, pathname, body)
+      if (done) toast(done)
+      return true
+    } catch (e) {
+      toast(e.message)
+      return false
+    } finally {
+      loadApps()
+    }
+  }
+
+  function toggleApps () {
+    const enabled = !appsState.enabled
+    appsCall('POST', '/-/enabled', { enabled }, enabled ? 'Apps switched on' : 'All apps stopped')
+  }
+
+  async function loadApps () {
+    try { appsState = await appsApi('GET', '') } catch { return }
+    const { enabled, runtime, apps } = appsState
+    $('apps-badge').className = 'status-badge' + (enabled ? ' active' : '')
+    $('apps-label').textContent = enabled ? 'On' : 'Off'
+    $('apps-runtime').textContent = runtime.installing ? 'Installing Node.js…'
+      : runtime.installed ? `Node.js ${runtime.node_version} · npm ${runtime.npm_version || '?'}` : 'Node.js is not installed'
+    $('apps-runtime-btn').hidden = runtime.installed || runtime.installing
+    $('apps-runtime-log').hidden = !runtime.log
+    $('apps-runtime-log').textContent = runtime.log || ''
+    $('apps-toggle').textContent = enabled ? 'Switch off' : 'Switch on'
+    $('apps-body').hidden = !enabled
+    $('app-upload').disabled = !runtime.installed || uploading
+    renderApps(apps)
+    if (openPanel && openPanel.kind === 'log') loadLog()
+    if (openPanel && openPanel.kind === 'data') loadOutputs()
+  }
+
+  const APP_STATES = { active: ['running', 'ok'], activating: ['starting…', 'warn'], failed: ['crashed', 'bad'], inactive: ['stopped', ''] }
+
+  /** Only the head of each app is drawn again, so that a form stays as it is while somebody types. */
+  function renderApps (apps) {
+    const list = $('apps-list')
+    for (const el of [...list.children]) if (!apps.some(a => 'app-' + a.name === el.id)) el.remove()
+    for (const a of apps) {
+      let el = $('app-' + a.name)
+      if (!el) {
+        el = document.createElement('div')
+        el.className = 'app'
+        el.id = 'app-' + a.name
+        el.innerHTML = '<div class="app-top"></div><div class="app-panel" hidden></div>'
+        list.append(el)
+      }
+      const html = appHead(a)
+      const top = el.firstElementChild
+      if (top.dataset.html !== html) top.innerHTML = top.dataset.html = html
+    }
+  }
+
+  function appHead (a) {
+    const [text, look] = a.status === 'installing' ? ['installing…', 'warn'] : a.status === 'failed' ? ['not installed', 'bad'] : APP_STATES[a.state]
+    const isOn = a.state !== 'inactive'
+    const ready = a.status !== 'failed' && a.url !== undefined
+    const link = a.url && a.url.replace('//localhost:', `//${location.hostname}:`)
+    const act = (action, label, on = true, look = 'secondary') =>
+      `<button class="btn btn-${look} btn-sm" ${on ? '' : 'disabled'} onclick="appAction('${a.name}', '${action}')">${label}</button>`
+    return `<div class="app-head">
+        <strong>${esc(a.name)}</strong><span class="pill ${look}">${text}</span>
+        <span class="muted">${esc([a.kind === 'node-red' ? 'Node-RED' : 'Node.js', a.version && 'v' + a.version, 'port ' + a.port, a.description].filter(Boolean).join(' · '))}</span>
+        ${link && a.state === 'active' ? `<a href="${esc(link)}" target="_blank" rel="noopener">Open here</a>` : ''}
+      </div>
+      ${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}
+      <div class="btn-row">
+        ${act('show', 'Show on kiosk', ready && !!a.url, 'primary')}${act('home', 'Set as home', ready && !!a.url)}
+        ${a.status === 'failed' ? act('retry', 'Try again') : isOn ? act('stop', 'Stop') : act('start', 'Start')}
+        ${act('restart', 'Restart', ready && isOn)}
+        <button class="btn btn-secondary btn-sm" onclick="togglePanel('${a.name}', 'data')">Data</button>
+        <button class="btn btn-secondary btn-sm" onclick="togglePanel('${a.name}', 'log')">Log</button>
+        <button class="btn btn-danger btn-sm" onclick="deleteApp('${a.name}')">Delete</button>
+        <label class="muted" style="margin-left:auto"><input type="checkbox" ${a.autostart ? 'checked' : ''} onchange="appsCall('POST', '/${a.name}/autostart', { enabled: this.checked })"> start with AVAkiOSC</label>
+      </div>`
+  }
+
+  async function appAction (name, action) {
+    const done = { show: 'shown on the kiosk', home: 'is the home page now', stop: 'stopped', start: 'started', restart: 'restarted', retry: 'is being installed' }
+    if (await appsCall('POST', `/${name}/${action}`, {}, `${name} ${done[action]}`) && action === 'home') loadSettings()
+  }
+
+  async function deleteApp (name) {
+    if (!confirm(`Delete ${name} with its data?`)) return
+    if (openPanel && openPanel.name === name) openPanel = null
+    appsCall('DELETE', `/${name}`, undefined, `${name} deleted`)
+  }
+
+  let uploading = false
+  function uploadApp () {
+    const pasted = $('app-paste').value.trim()
+    const file = $('app-file').files[0] || (pasted && new File([pasted], 'flows.json'))
+    if (!file) return toast('Choose a file or paste flows')
+    const query = new URLSearchParams({ filename: file.name, name: $('app-name').value.trim(), port: $('app-port').value.trim() })
+    const xhr = new XMLHttpRequest()
+    const button = $('app-upload')
+    const finish = (message) => {
+      uploading = false
+      button.disabled = false
+      button.textContent = 'Upload'
+      toast(message)
+      loadApps()
+    }
+    uploading = true
+    button.disabled = true
+    xhr.open('POST', '/api/apps?' + query)
+    xhr.setRequestHeader('X-AVAkiOSC', '1')
+    xhr.upload.onprogress = e => { button.textContent = e.loaded < e.total ? Math.floor(100 * e.loaded / e.total) + ' %' : 'Unpacking…' }
+    xhr.onerror = () => finish('Upload failed: no connection')
+    xhr.onload = async () => {
+      let r = {}
+      try { r = JSON.parse(xhr.responseText) } catch { /* shown as status */ }
+      if (!r.ok) return finish('Upload failed: ' + (r.error || `HTTP ${xhr.status}`))
+      for (const id of ['app-file', 'app-name', 'app-port', 'app-paste']) $(id).value = ''
+      finish(`${r.name} is being installed`)
+      await loadApps()
+      if (!openPanel || openPanel.name !== r.name || openPanel.kind !== 'log') togglePanel(r.name, 'log')
+    }
+    xhr.send(file)
+  }
+
+  function togglePanel (name, kind) {
+    const isSame = openPanel && openPanel.name === name && openPanel.kind === kind
+    if (openPanel && $('app-' + openPanel.name)) $('app-' + openPanel.name).lastElementChild.hidden = true
+    openPanel = isSame ? null : { name, kind }
+    if (isSame) return
+    const panel = $('app-' + name).lastElementChild
+    panel.hidden = false
+    panel.innerHTML = kind === 'log' ? '<pre class="log-box"></pre>' : ''
+    if (kind === 'log') loadLog(); else loadData()
+  }
+
+  async function loadLog () {
+    const { name } = openPanel
+    try {
+      const { log } = await appsApi('GET', `/${name}/log`)
+      const box = $('app-' + name).querySelector('.log-box')
+      if (!box || box.textContent === log) return
+      const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 20
+      box.textContent = log
+      if (atEnd) box.scrollTop = box.scrollHeight
+    } catch { /* deleted meanwhile */ }
+  }
+
+  function inputField (i) {
+    const attributes = Object.entries(i.attributes || {}).map(([k, v]) => v === true ? k : v === false ? '' : `${k}="${esc(v)}"`).join(' ')
+    const common = `data-input="${esc(i.name)}" data-type="${esc(i.type)}" data-old="${esc(i.value || '')}"`
+    let field
+    if (i.type === 'select') {
+      field = `<select ${common}>${Object.entries(i.options || {}).map(([k, v]) => `<option value="${esc(k)}" ${k === i.value ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>`
+    } else if (i.type === 'secret') {
+      field = `<input type="password" autocomplete="new-password" ${common} ${attributes.replace('required', '')} placeholder="${i.is_set ? '•••••• (set, leave empty to keep)' : 'not set'}">`
+    } else {
+      field = `<input type="${i.type === 'number' ? 'number' : 'text'}" ${i.type === 'number' && !/step=/.test(attributes) ? 'step="any"' : ''} ${common} value="${esc(i.value || '')}" ${attributes}>`
+    }
+    const reset = i.is_entered ? ` <a href="#" onclick="removeInput('${esc(i.name)}');return false">${i.is_extra ? 'remove' : 'reset'}</a>` : ''
+    return `<div class="field"><label>${esc(i.label)}${reset}</label>${field}${i.hint ? `<small>${esc(i.hint)}</small>` : ''}</div>`
+  }
+
+  async function loadData () {
+    const { name } = openPanel
+    let d
+    try { d = await appsApi('GET', `/${name}/data`) } catch (e) { return toast(e.message) }
+    const panel = $('app-' + name).lastElementChild
+    panel.innerHTML = `<form onsubmit="saveData();return false">
+      <h3>Inputs</h3>
+      <div class="data-grid">${d.inputs.map(inputField).join('') || '<span class="muted">This app does not ask for any.</span>'}</div>
+      <h3>Add a variable (process.env)</h3>
+      <div class="data-grid"><input type="text" id="new-name" placeholder="NAME" autocomplete="off"><input type="text" id="new-value" placeholder="Value" autocomplete="off"></div>
+      <h3>Page on the kiosk</h3>
+      <input type="text" id="app-page" data-old="${esc(d.page)}" value="${esc(d.page)}" placeholder="${esc(d.found_page || 'none found, such as /dashboard')}" autocomplete="off">
+      <div class="btn-row" style="margin-top:12px"><button class="btn btn-primary btn-sm">Save</button></div>
+    </form><h3>Outputs</h3><table class="addr-table"><tbody id="app-outputs"></tbody></table>`
+    renderOutputs(d.outputs)
+  }
+
+  function renderOutputs (outputs) {
+    const text = (v) => v === undefined ? '—' : typeof v === 'string' ? v : JSON.stringify(v)
+    $('app-outputs').innerHTML = outputs.map(o => `<tr><td>${esc(o.label)}</td><td>${esc(text(o.value))}</td></tr>`).join('') || '<tr><td class="muted">None yet.</td></tr>'
+  }
+
+  async function loadOutputs () {
+    try {
+      const { outputs } = await appsApi('GET', `/${openPanel.name}/data`)
+      if ($('app-outputs')) renderOutputs(outputs)
+    } catch { /* deleted meanwhile */ }
+  }
+
+  async function saveData () {
+    const { name } = openPanel
+    const fields = [...$('app-' + name).querySelectorAll('[data-input]')].filter(f => f.value !== f.dataset.old)
+    const inputs = fields.map(f => ({ name: f.dataset.input, value: f.value, type: f.dataset.type }))
+    if ($('new-name').value.trim()) inputs.push({ name: $('new-name').value.trim(), value: $('new-value').value })
+    const page = $('app-page')
+    if (page.value !== page.dataset.old && !await appsCall('POST', `/${name}/page`, { page: page.value })) return
+    if (inputs.length && !await appsCall('POST', `/${name}/inputs`, { inputs })) return
+    toast('Saved')
+    loadData()
+  }
+
+  async function removeInput (input) {
+    if (await appsCall('POST', `/${openPanel.name}/inputs`, { inputs: [{ name: input, remove: true }] })) loadData()
+  }
+
   // ── Copy to clipboard ──────────────────────────────────────────────────
   async function copy(id) {
     const el = $(id)
@@ -868,7 +1154,9 @@
   refresh()
   loadSettings()
   loadNetwork()
+  loadApps()
   setInterval(refresh, 5000)
+  setInterval(loadApps, 3000)
 </script>
 </body>
 </html>

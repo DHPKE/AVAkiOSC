@@ -1,0 +1,323 @@
+'use strict'
+
+const assert = require('assert/strict')
+const { spawn } = require('child_process')
+const { once } = require('events')
+const fs = require('fs')
+const http = require('http')
+const os = require('os')
+const path = require('path')
+const { after, describe, test } = require('node:test')
+const { crc32 } = require('zlib')
+const { AppManager } = require('../electron/apps/manager.js')
+const { probe } = require('../electron/apps/page-loader.js')
+const { createAppRoutes } = require('../electron/apps/routes.js')
+const { changeInputs, describeData } = require('../nodeapps/app-data.js')
+const { findDashboardPage } = require('../nodeapps/app-flows.js')
+const { findStart } = require('../nodeapps/app-install.js')
+const { openSource } = require('../nodeapps/app-source.js')
+const { unzip } = require('../nodeapps/unzip.js')
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'avakiosc-test-'))
+const nodeDir = process.platform === 'win32' ? path.dirname(process.execPath) : path.join(path.dirname(process.execPath), '..')
+const managers = []
+after(async () => {
+  for (const manager of managers) await manager.close()
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+})
+
+let count = 0
+function createDir () {
+  const dir = path.join(root, String(++count))
+  fs.mkdirSync(dir)
+  return dir
+}
+
+function createManager (dir = createDir()) {
+  const manager = new AppManager({ dir, bundledNode: nodeDir, isEnabled: () => true, getReservedPorts: () => [8080] })
+  manager.init()
+  managers.push(manager)
+  return manager
+}
+
+/** A zip without compression. */
+function zip (files) {
+  const locals = []
+  const directory = []
+  let offset = 0
+  for (const [name, text] of Object.entries(files)) {
+    const data = Buffer.from(text)
+    const fields = Buffer.alloc(26)
+    fields.writeUInt16LE(20, 0)
+    fields.writeUInt32LE(crc32(data), 10)
+    fields.writeUInt32LE(data.length, 14)
+    fields.writeUInt32LE(data.length, 18)
+    fields.writeUInt16LE(Buffer.byteLength(name), 22)
+    const local = Buffer.concat([Buffer.from('PK\x03\x04'), fields, Buffer.from(name), data])
+    const tail = Buffer.alloc(14)
+    tail.writeUInt32LE(offset, 10)
+    directory.push(Buffer.concat([Buffer.from('PK\x01\x02\x14\x00'), fields, tail, Buffer.from(name)]))
+    locals.push(local)
+    offset += local.length
+  }
+  const end = Buffer.alloc(18)
+  end.writeUInt16LE(directory.length, 4)
+  end.writeUInt16LE(directory.length, 6)
+  end.writeUInt32LE(Buffer.concat(directory).length, 8)
+  end.writeUInt32LE(offset, 12)
+  return Buffer.concat([...locals, ...directory, Buffer.from('PK\x05\x06'), end])
+}
+
+function save (content, name) {
+  const file = path.join(createDir(), name)
+  fs.writeFileSync(file, content)
+  return file
+}
+
+function open (content, name) {
+  const work = createDir()
+  return { spec: openSource(save(content, name), name, work), app: path.join(work, 'app') }
+}
+
+async function until (check, what, timeout = 20000) {
+  const end = Date.now() + timeout
+  for (;;) {
+    const result = await check()
+    if (result) return result
+    if (Date.now() > end) throw new Error(`Waited too long: ${what}`)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+}
+
+const get = (url) => fetch(url).then((r) => r.text()).catch(() => '')
+
+async function install (manager, files, options = {}) {
+  const fileName = options.fileName || 'demo.zip'
+  // The tests run at the same time, so each has a port of its own
+  const port = manager.names().length ? undefined : 38200 + ++count
+  const result = await manager.upload(save(Buffer.isBuffer(files) ? files : zip(files), fileName), { fileName, port, ...options })
+  await until(() => !manager.readMeta(result.name).installing, 'installation')
+  return result
+}
+
+const SERVER = `
+const http = require('http')
+process.on('brightsign-inputs', (names) => process.emit('brightsign-output', 'changed', names))
+process.emit('brightsign-output', 'pid', process.pid)
+http.createServer((q, r) => { if (q.url === '/crash') process.exit(1); r.end('hello ' + process.env.PLACE) }).listen(process.env.PORT)`
+
+describe('apps', { concurrency: 6 }, () => {
+  test('refuses files outside of the folder', () => {
+    for (const name of ['../evil.txt', '..\\evil.txt', 'a/../../evil.txt']) {
+      assert.throws(() => unzip(save(zip({ [name]: 'x' }), 'a.zip'), createDir()), /Unsafe path/)
+    }
+  })
+
+  test('unpacks the backslashes of Windows PowerShell', () => {
+    const dir = createDir()
+    unzip(save(zip({ 'my-app\\lib\\a.js': 'x' }), 'a.zip'), dir)
+    assert.equal(fs.readFileSync(path.join(dir, 'my-app/lib/a.js'), 'utf8'), 'x')
+  })
+
+  test('opens exported flows', () => {
+    const flows = [
+      { id: '1', type: 'tab', env: [{ name: 'API_KEY', type: 'str', value: '' }, { name: 'FIXED', type: 'str', value: 'x' }] },
+      { id: '2', type: 'ui-base', path: '/dashboard' },
+      { id: '3', type: 'ui-page', ui: '2', path: '/live', order: 2 },
+      { id: '4', type: 'ui-page', ui: '2', path: '/first', order: 1 },
+      { id: '5', type: 'function', libs: [{ var: 'dayjs', module: 'dayjs@1.11.0' }, { var: 'fs', module: 'fs' }] }
+    ]
+    const { spec, app } = open(JSON.stringify(flows), 'Lobby Screen.json')
+    assert.equal(spec.kind, 'node-red')
+    assert.equal(spec.name, 'Lobby Screen')
+    assert.equal(spec.page, '/dashboard/first')
+    assert.deepEqual(spec.inputs.map(({ name, type }) => [name, type]), [['API_KEY', 'secret']])
+    const { dependencies } = JSON.parse(fs.readFileSync(path.join(app, 'package.json')))
+    assert.deepEqual(dependencies, { dayjs: '1.11.0', 'node-red': '4.1.20' })
+    const [tab] = JSON.parse(fs.readFileSync(path.join(app, 'flows.json')))
+    assert.deepEqual(tab.env[0], { name: 'API_KEY', type: 'env', value: 'API_KEY' })
+  })
+
+  test('keeps settings and credentials of a Node-RED folder', () => {
+    const { spec, app } = open(zip({
+      '.node-red/flows.json': '[{"id":"1","type":"ui_tab"}]',
+      '.node-red/flows_cred.json': '{"$":"x"}',
+      '.node-red/.config.runtime.json': '{"_credentialSecret":"s"}',
+      '.node-red/settings.js': 'module.exports = { adminAuth: 1, functionGlobalContext: { a: 1 } }',
+      '.node-red/package.json': '{"name":"node-red-project","dependencies":{"node-red-dashboard":"3.6.5"}}',
+      '.node-red/node_modules/x/index.js': ''
+    }), 'backup.zip')
+    assert.equal(spec.page, '/ui')
+    const settings = require(path.join(app, 'settings.js'))
+    assert.equal(settings.functionGlobalContext.a, 1)
+    assert.equal(settings.httpAdminRoot, false)
+    assert.ok(fs.existsSync(path.join(app, '.config.runtime.json')))
+    assert.ok(!fs.existsSync(path.join(app, 'node_modules')))
+  })
+
+  test('refuses other files with a reason', () => {
+    assert.throws(() => open('{"a":1}', 'a.json'), /does not contain Node-RED flows/)
+    assert.throws(() => open('x', 'a.zip'), /not a zip/)
+    assert.throws(() => open('x', 'a.exe'), /Upload a flow file/)
+    assert.throws(() => open(zip({ 'readme.txt': '' }), 'a.zip'), /Found no package.json/)
+    assert.throws(() => open(zip({ 'autorun.brs': '' }), 'a.zip'), /BrightScript/)
+    assert.throws(() => open(zip({ 'brightsign-app.brs': 'isWebsite = true\ndisplayUrl = "https://a.at/"' }), 'a.zip'), /https:\/\/a\.at\//)
+  })
+
+  test('finds the way to start', () => {
+    const dir = createDir()
+    for (const file of ['server.js', 'index.js', 'src.js']) fs.writeFileSync(path.join(dir, file), '')
+    assert.deepEqual(findStart(dir, { scripts: { start: 'node src --a b' } }), { entry: 'src.js', args: ['--a', 'b'] })
+    assert.deepEqual(findStart(dir, { scripts: { start: 'node .' }, main: 'server.js' }), { entry: 'server.js', args: [] })
+    assert.deepEqual(findStart(dir, { scripts: { start: 'node a.js && b' } }), { useNpm: true })
+    assert.deepEqual(findStart(dir, { scripts: { start: 'node src.js', prestart: 'x' } }), { useNpm: true })
+    assert.deepEqual(findStart(dir, { main: 'server' }), { entry: 'server.js', args: [] })
+    assert.throws(() => findStart(createDir(), {}), /No way to start/)
+  })
+
+  test('dashboard pages', () => {
+    assert.equal(findDashboardPage([{ type: 'inject' }]), '')
+    assert.equal(findDashboardPage([{ type: 'ui-page', path: '/a', visible: 'false' }]), '')
+  })
+
+  test('app data keeps secrets and refuses reserved names', () => {
+    const spec = { inputs: [{ name: 'KEY', label: 'Key', type: 'secret', value: '', is_set: false }], outputs: [{ name: 'a', label: 'A' }] }
+    const saved = changeInputs([], [{ name: 'KEY', value: 'hidden' }, { name: 'MORE', value: '1' }])
+    const data = describeData(spec, saved, { outputs: { a: 1, b: 2 } })
+    assert.ok(!JSON.stringify(data).includes('hidden'))
+    assert.deepEqual(data.inputs.map((i) => [i.name, i.is_set, !!i.is_extra]), [['KEY', true, false], ['MORE', true, true]])
+    assert.deepEqual(data.outputs.map((o) => [o.label, o.value]), [['A', 1], ['b', 2]])
+    assert.throws(() => changeInputs([], [{ name: 'PORT', value: '1' }]), /cannot be used/)
+    assert.throws(() => changeInputs([], [{ name: 'Path', value: '1' }]), /cannot be used/)
+    assert.deepEqual(changeInputs(saved, [{ name: 'KEY', remove: true }]).map((i) => i.name), ['MORE'])
+  })
+
+  test('runs a project, passes changed data on and recovers from a crash', async () => {
+    const manager = createManager()
+    const { name, port } = await install(manager, {
+      'x/package.json': '{"name":"@me/My App","brightsign":{"inputs":[{"name":"PLACE","default":"Foyer"}]}}',
+      'x/index.js': SERVER
+    })
+    assert.equal(name, 'my-app')
+    const url = manager.getUrl(name)
+    assert.equal(url, `http://localhost:${port}/`)
+    assert.equal(manager.find(url), name)
+    await until(async () => await get(url) === 'hello Foyer', 'first page')
+
+    const output = async (label) => (await until(() => manager.getData(name).outputs.find((o) => o.name === label), label)).value
+    const pid = await output('pid')
+    manager.setInputs(name, [{ name: 'PLACE', value: 'Bar' }])
+    await until(async () => await get(url) === 'hello Bar', 'changed data')
+    assert.deepEqual(await output('changed'), ['PLACE'])
+    assert.equal(await output('pid'), pid) // listens for changes, so there was no restart
+
+    await get(`${url}crash`)
+    await until(async () => await get(url) === 'hello Bar', 'start after the crash')
+    assert.match(manager.getLog(name), /exit 1/)
+    await manager.stop(name)
+    assert.equal(manager.getState(name), 'inactive')
+    assert.equal(await get(url), '')
+  })
+
+  test('starts an app again that does not listen for changed data', async () => {
+    const manager = createManager()
+    const code = "require('http').createServer((q, r) => r.end(String(process.env.PLACE))).listen(process.env.PORT)"
+    const { name } = await install(manager, Buffer.from(code), { fileName: 'tiny.js' })
+    const url = manager.getUrl(name)
+    await until(async () => await get(url) === 'undefined', 'first page')
+    manager.setInputs(name, [{ name: 'PLACE', value: 'Bar' }])
+    await until(async () => await get(url) === 'Bar', 'restart')
+  })
+
+  test('finds the page of an app that ignores PORT', async () => {
+    const manager = createManager()
+    const { name, port } = await install(manager, Buffer.from("require('http').createServer((q, r) => r.end('own')).listen(39417)"), { fileName: 'own.js' })
+    const url = await until(() => { const u = manager.getUrl(name); return u.includes('39417') && u }, 'port')
+    assert.equal(await get(url), 'own')
+    assert.equal(manager.find(url), name)
+    assert.match(manager.list()[0].note, new RegExp(`ignores PORT=${port}`))
+  })
+
+  test('runs start scripts of npm, and stops them completely', async () => {
+    const manager = createManager()
+    const { name } = await install(manager, {
+      'package.json': '{"name":"scripted","scripts":{"prestart":"node -e 0","start":"node index.js"}}', 'index.js': SERVER
+    })
+    const url = manager.getUrl(name)
+    await until(async () => (await get(url)).startsWith('hello'), 'page')
+    await manager.stop(name)
+    assert.equal(await get(url), '')
+  })
+
+  test('keeps the version that works when an update fails, and its port', async () => {
+    const manager = createManager()
+    const first = await install(manager, { 'package.json': '{"name":"demo"}', 'index.js': SERVER }, { port: 38123 })
+    assert.equal(first.port, 38123)
+    await install(manager, { 'package.json': '{"name":"demo"}', 'readme.md': '' })
+    assert.match(manager.list()[0].error, /Update failed: No way to start.*previous version stays/)
+    await until(async () => (await get('http://localhost:38123/')).startsWith('hello'), 'old version')
+    const again = await install(manager, { 'package.json': '{"name":"demo"}', 'index.js': SERVER.replace('hello', 'new') })
+    assert.deepEqual([again.port, again.replaced], [38123, true])
+    await until(async () => (await get('http://localhost:38123/')).startsWith('new'), 'new version')
+    assert.equal(fs.readdirSync(manager.versions).length, 1)
+    await manager.delete('demo')
+    assert.deepEqual([manager.names(), fs.readdirSync(manager.versions), fs.readdirSync(manager.state)], [[], [], []])
+  })
+
+  test('opens a backup of BrightSign Pack without running or installing anything', async () => {
+    const manager = createManager()
+    const backup = zip({
+      'brightsign-app.brs': `_app: "Lobby.json"\n  displayUrl = "http://localhost:8080/show?a=1"\n`,
+      'brightsign-start.js': `'use strict';\nconst config = {\n  "entry": "index.js",\n  "args": [],\n  "env": {\n    "PORT": "8080",\n    "PLACE": "Hall"\n  },\n  "defaults": {}\n};\nthrow new Error('never run')`,
+      'app.zip': zip({ 'index.js': SERVER, 'node_modules/a/package.json': '{}' })
+    })
+    const { name, port } = await install(manager, backup, { fileName: 'backup.zip', port: undefined })
+    assert.equal(name, 'lobby')
+    assert.notEqual(port, 8080) // belongs to the WebAdmin
+    assert.equal(manager.getUrl(name), `http://localhost:${port}/show?a=1`)
+    await until(async () => await get(manager.getUrl(name)) === 'hello Hall', 'page')
+  })
+
+  test('apps end when AVAkiOSC is killed', async () => {
+    const manager = createManager()
+    const { name } = await install(manager, { 'package.json': '{"name":"demo"}', 'index.js': SERVER })
+    const url = manager.getUrl(name)
+    await manager.close()
+    const parent = spawn(process.execPath, ['-e', `
+      const { AppManager } = require(${JSON.stringify(require.resolve('../electron/apps/manager.js'))})
+      const m = new AppManager({ dir: ${JSON.stringify(manager.dir)}, bundledNode: ${JSON.stringify(nodeDir)}, isEnabled: () => true, getReservedPorts: () => [] })
+      m.init()`], { stdio: 'inherit' })
+    await until(async () => (await get(url)).startsWith('hello'), 'page')
+    parent.kill('SIGKILL')
+    await until(async () => await get(url) === '', 'end of the app')
+  })
+
+  test('waits for errors and follows redirects', async () => {
+    let status = 404
+    const server = http.createServer((q, r) => { r.writeHead(q.url === '/' ? 302 : status, { location: '/page' }); r.end() }).listen(0)
+    await once(server, 'listening')
+    const url = `http://localhost:${server.address().port}/`
+    assert.match(await probe(url), /404 for \/page/)
+    status = 200
+    assert.equal(await probe(url), '')
+    server.closeAllConnections()
+    server.close()
+    assert.match(await probe(url), /does not answer/)
+  })
+
+  test('the WebAdmin needs its header for changes', async () => {
+    const manager = createManager()
+    const handle = createAppRoutes(manager, {})
+    const server = http.createServer((q, r) => handle(q, r, new URL(q.url, 'http://x'))).listen(0)
+    await once(server, 'listening')
+    const url = `http://localhost:${server.address().port}/api/apps`
+    const post = (headers) => fetch(`${url}?filename=tiny.js&port=38199`, { method: 'POST', headers, body: "require('http').createServer().listen(process.env.PORT)" }).then((r) => r.json())
+    assert.match((await post({})).error, /X-AVAkiOSC/)
+    assert.equal((await post({ 'X-AVAkiOSC': '1' })).name, 'tiny')
+    assert.equal((await (await fetch(url)).json()).apps[0].name, 'tiny')
+    assert.match((await (await fetch(`${url}/..%2f..%2fx/log`)).json()).error, /no such app/)
+    await until(() => !manager.readMeta('tiny').installing, 'installation')
+    server.closeAllConnections()
+    server.close()
+  })
+})

@@ -10,6 +10,9 @@ const yaml  = require('js-yaml')
 const { execFileSync, execFile } = require('child_process')
 const { Server: OscServer } = require('node-osc')
 const { Bonjour } = require('bonjour-service')
+const { AppManager } = require('./apps/manager')
+const { PageLoader } = require('./apps/page-loader')
+const { createAppRoutes } = require('./apps/routes')
 
 // ── Config ─────────────────────────────────────────────────────────────────
 
@@ -36,7 +39,8 @@ const DEFAULTS = {
   always_on_top:    false,
   launch_at_login:  false,
   ntp_server:       '',
-  reload_schedules: []
+  reload_schedules: [],
+  node_apps_enabled: false
   // reload_schedules entries: { enabled, time: 'HH:MM', days: [0-6], type: 'daily'|'weekly' }
   // days: 0=Sun,1=Mon,...,6=Sat
 }
@@ -95,6 +99,9 @@ let keyboardBlocker      = null
 let blurRefocusHandler   = null
 let scheduleTimer        = null  // fires every minute to check reload_schedules
 let ntpTimer             = null  // periodic NTP sync
+let apps                 = null  // uploaded Node.js apps and Node-RED flows
+
+const pages = new PageLoader(() => mainWindow, () => apps)
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -199,7 +206,7 @@ function getStatus () {
 function navigate (url) {
   if (!url) return
   currentUrl = url
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(url)
+  pages.show(url)
   scheduleReset()
   console.log(`[nav] → ${url}`)
 }
@@ -216,6 +223,13 @@ function clearData () {
   ses.clearCache()
   ses.clearStorageData()
   console.log('[nav] cache + storage cleared')
+}
+
+/** Shows an app on the kiosk, for the commands "/app name" (OSC) and "app name" (UDP). */
+function showApp (name) {
+  const url = apps.names().includes(name) && apps.getUrl(name)
+  if (url) navigate(url)
+  else console.warn(`[apps] no app with a page is called "${name}"`)
 }
 
 function scheduleReset () {
@@ -427,11 +441,14 @@ function loadTestMode () {
   // Cancel any pending auto-reset so it can't call navigate() and exit test mode.
   if (resetTimer) clearTimeout(resetTimer)
   resetTimer = null
+  pages.cancel()
   mainWindow.loadURL(`http://127.0.0.1:${cfg.web_port}/__testmode`)
 }
 
-function restartApp () {
+async function restartApp () {
   console.log('[app] restarting…')
+  // The new AVAkiOSC needs the ports of the apps. When it only quits, they end by themselves (app-launcher.js)
+  await apps.close().catch((e) => console.error('[apps]', e.message))
   app.relaunch()
   app.quit()
 }
@@ -511,7 +528,11 @@ function dispatch (cmd, params = {}) {
     case 'home':
       navigate(cfg.start_url)
       break
+    case 'app':
+      showApp(String(params.name || ''))
+      break
     case 'stop':
+      pages.cancel()
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL('about:blank')
       break
     case 'restart':
@@ -602,6 +623,7 @@ function startOsc () {
     const params  = {}
     if (['start', 'restart', 'goto'].includes(cmd)) params.url = args[0]
     if (cmd === 'set_reset_time') params.seconds = args[0]
+    if (cmd === 'app') params.name = args[0]
     if (['hide_cursor', 'disable_touch', 'disable_keyboard', 'test_mode',
          'always_on_top', 'launch_at_login'].includes(cmd)) params.value = args[0]
     dispatch(cmd, params)
@@ -631,6 +653,7 @@ function startUdp () {
     const params = {}
     if (['start', 'restart', 'goto'].includes(verb)) params.url = rest[0]
     if (verb === 'set_reset_time') params.seconds = rest[0]
+    if (verb === 'app') params.name = rest[0]
     if (['hide_cursor', 'disable_touch', 'disable_keyboard', 'test_mode',
          'always_on_top', 'launch_at_login'].includes(verb)) params.value = rest[0]
     dispatch(verb, params)
@@ -684,10 +707,51 @@ function startMdns () {
   }
 }
 
+// ── Node.js apps and Node-RED flows ────────────────────────────────────────
+
+function startApps () {
+  apps = new AppManager({
+    dir:              path.join(app.getPath('userData'), 'apps'),
+    bundledNode:      app.isPackaged ? path.join(process.resourcesPath, 'node') : undefined,
+    isEnabled:        () => cfg.node_apps_enabled === true,
+    getReservedPorts: () => [cfg.web_port, cfg.osc_port, cfg.udp_text_port]
+  })
+  apps.on('started', (name) => pages.onStarted(name))
+  apps.on('port', (oldPort, newPort) => {
+    // The home page may be the page of the app
+    const move = (url) => (url || '').replace(`http://localhost:${oldPort}/`, `http://localhost:${newPort}/`)
+    if (move(cfg.start_url) !== cfg.start_url) {
+      cfg.start_url = move(cfg.start_url)
+      saveConfig()
+    }
+    if (pages.url && move(pages.url) !== pages.url) navigate(move(pages.url))
+  })
+  try {
+    apps.init()
+  } catch (e) {
+    console.error('[apps]', e.message)
+  }
+}
+
+const appKiosk = {
+  show: navigate,
+  setHome (url) {
+    cfg.start_url = url
+    saveConfig()
+    navigate(url)
+  },
+  setEnabled (isOn) {
+    cfg.node_apps_enabled = isOn
+    saveConfig()
+    return apps.setEnabled(isOn)
+  }
+}
+
 // ── Web admin HTTP server ──────────────────────────────────────────────────
 
 function startWebAdmin () {
   const htmlPath = path.join(__dirname, 'webadmin', 'index.html')
+  const handleApps = createAppRoutes(apps, appKiosk)
 
   const server = http.createServer((req, res) => {
     let url
@@ -720,6 +784,9 @@ function startWebAdmin () {
     }
 
     // URL already parsed above
+
+    // /api/apps... → uploaded Node.js apps and Node-RED flows
+    if (url.pathname === '/api/apps' || url.pathname.startsWith('/api/apps/')) return handleApps(req, res, url)
 
     // GET /  → serve admin UI
     if (req.method === 'GET' && url.pathname === '/') {
@@ -909,6 +976,7 @@ function createWindow () {
   }
 
   mainWindow.on('closed', () => { mainWindow = null })
+  pages.attach(mainWindow)
 
   // Re-apply input/display settings after every page load (injections reset on navigation)
   mainWindow.webContents.on('did-finish-load', () => applyInputSettings())
@@ -919,7 +987,7 @@ function createWindow () {
     // and immediately exit test mode after reset_time seconds.
     loadTestMode()
   } else {
-    mainWindow.loadURL(cfg.start_url)
+    pages.show(cfg.start_url)
     scheduleReset()
   }
   applyWindowBehavior()
@@ -950,6 +1018,7 @@ app.whenReady().then(async () => {
   startMdns()
   startNtpSync()
   startScheduler()
+  startApps()
   await startWebAdmin()
   if (cfg.autostart) createWindow()
 })

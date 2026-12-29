@@ -273,6 +273,9 @@ input:focus { border-color: var(--accent2); }
 .apps-table .app-note { color: #facc15; font-size: 0.75rem; margin-top: 2px; }
 .mono { font-family: 'SF Mono', 'Fira Code', monospace; font-size: 0.92em; }
 .btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.data-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.data-grid select, .data-grid input[type=password] { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 9px 12px; }
+.data-grid small, .data-grid a { color: var(--muted); font-size: 0.74rem; }
 .apps-table .btns { display: flex; flex-wrap: wrap; gap: 6px; }
 .btn-sm { padding: 5px 10px; font-size: 0.76rem; }
 .pill { display: inline-block; padding: 2px 9px; border-radius: 10px; font-size: 0.75rem; font-weight: 600; background: rgba(107,114,128,0.15); color: var(--muted); }
@@ -406,7 +409,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
   </div>
 
   <div class="card wide" id="apps-card">
-    <h2>Node.js Apps</h2>
+    <h2>Apps: Node.js and Node-RED</h2>
     <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:6px">
       <div class="status-badge" id="apps-badge" style="margin-bottom:0">
         <span class="led"></span>
@@ -418,17 +421,17 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       <button class="btn btn-primary btn-sm" id="apps-enable-btn" onclick="setAppsEnabled(true)">Enable</button>
       <button class="btn btn-secondary btn-sm" id="apps-disable-btn" onclick="setAppsEnabled(false)">Disable</button>
     </div>
-    <p class="current-url" style="margin:10px 0 14px">Upload a Node.js app as a tarball (.tar.gz / .tgz / .tar.xz / .tar) with <span class="mono">package.json</span> at the top or in a single top-level folder, e.g. from <span class="mono">npm pack</span>. AVAkiOSC runs <span class="mono">npm ci</span> / <span class="mono">npm install</span> (and <span class="mono">npm run build</span> if present), then <span class="mono">npm start</span> with <span class="mono">PORT</span> set. Uploading an existing name replaces that app.</p>
+    <p class="current-url" style="margin:10px 0 14px">Upload Node-RED flows (.json), a Node.js project or Node-RED user folder (.zip, .tgz, .tar.xz ...), a package or backup of BrightSign Pack (.zip), or a script (.js). AVAkiOSC installs the modules, runs the app with <span class="mono">PORT</span> set and finds its page. Uploading an existing name replaces that app.</p>
     <pre class="log-box" id="apps-runtime-log" style="display:none"></pre>
 
     <div id="apps-body" style="display:none">
       <div class="upload-row">
         <div class="field">
-          <label>App tarball</label>
-          <input type="file" id="app-file" accept=".tar,.tgz,.gz,.txz,.xz,.tbz2,.bz2">
+          <label>App or flows</label>
+          <input type="file" id="app-file" accept=".json,.zip,.js,.cjs,.mjs,.tar,.tgz,.gz,.txz,.xz,.tbz2,.bz2">
         </div>
         <div class="field">
-          <label>Name (optional, from package.json)</label>
+          <label>Name (optional)</label>
           <input type="text" id="app-name" placeholder="my-app" autocomplete="off">
         </div>
         <div class="field">
@@ -443,6 +446,22 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
         <thead><tr><th>App</th><th>Port</th><th>State</th><th>Autostart</th><th>Actions</th></tr></thead>
         <tbody id="apps-rows"><tr><td colspan="5" class="muted">No apps uploaded yet.</td></tr></tbody>
       </table>
+
+      <form id="app-data-wrap" style="display:none;margin-top:16px" onsubmit="saveData();return false">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
+          <span class="muted">Data: <strong id="app-data-name" style="color:var(--text)"></strong></span>
+          <div style="flex:1"></div>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="closeData()">Close</button>
+        </div>
+        <div class="data-grid" id="app-inputs"></div>
+        <div class="data-grid">
+          <div class="field"><label>Add a variable (process.env)</label><input type="text" id="new-name" placeholder="NAME" autocomplete="off"></div>
+          <div class="field"><label>Its value</label><input type="text" id="new-value" autocomplete="off"></div>
+          <div class="field"><label>Page on the kiosk</label><input type="text" id="app-page" autocomplete="off"></div>
+        </div>
+        <button class="btn btn-primary btn-sm">Save</button>
+        <table class="apps-table"><thead><tr><th>Output</th><th>Value</th></tr></thead><tbody id="app-outputs"></tbody></table>
+      </form>
 
       <div id="app-log-wrap" style="display:none">
         <div style="display:flex;align-items:center;gap:8px;margin-top:16px">
@@ -612,20 +631,21 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       const n = esc(a.name)
       const running = a.state === 'active' || a.state === 'activating'
       const ready = a.status === 'ready'
-      const sub = [a.version ? 'v' + a.version : '', a.description || ''].filter(Boolean).join(' · ')
+      const sub = [a.kind === 'node-red' ? 'Node-RED' : '', a.version ? 'v' + a.version : '', a.description || ''].filter(Boolean).join(' · ')
       return `<tr>
         <td><div class="app-name">${n}</div>${sub ? `<div class="app-sub">${esc(sub)}</div>` : ''}${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}</td>
         <td class="mono">${esc(a.port)}</td>
         <td>${appStatePill(a)}</td>
         <td><input type="checkbox" ${a.autostart ? 'checked' : ''} onchange="appAction('${n}', 'autostart', {enabled: this.checked})"></td>
         <td><div class="btns">
-          <button class="btn btn-primary btn-sm" ${running ? '' : 'disabled'} onclick="appAction('${n}', 'show')">Show in kiosk</button>
+          <button class="btn btn-primary btn-sm" ${running && a.url ? '' : 'disabled'} onclick="appAction('${n}', 'show')">Show in kiosk</button>
           ${running
             ? `<button class="btn btn-secondary btn-sm" onclick="appAction('${n}', 'stop')">Stop</button>`
             : `<button class="btn btn-secondary btn-sm" ${ready ? '' : 'disabled'} onclick="appAction('${n}', 'start')">Start</button>`}
           <button class="btn btn-secondary btn-sm" ${ready ? '' : 'disabled'} onclick="appAction('${n}', 'restart')">Restart</button>
           <button class="btn btn-secondary btn-sm" onclick="openLog('${n}')">Log</button>
-          <button class="btn btn-secondary btn-sm" ${ready ? '' : 'disabled'} onclick="setAppHome('${n}', '${esc(a.url)}')">Set as home</button>
+          <button class="btn btn-secondary btn-sm" onclick="openData('${n}')">Data</button>
+          <button class="btn btn-secondary btn-sm" ${ready && a.url ? '' : 'disabled'} onclick="setAppHome('${n}', '${esc(a.url)}')">Set as home</button>
           <button class="btn btn-secondary btn-sm" ${a.status === 'installing' ? 'disabled' : ''} onclick="appAction('${n}', 'reinstall')">Reinstall</button>
           <button class="btn btn-danger btn-sm" ${a.status === 'installing' ? 'disabled' : ''} onclick="deleteApp('${n}')">Delete</button>
         </div></td>
@@ -639,6 +659,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       appsState = await apiFetch('GET', '/api/apps')
       renderApps()
       if (logApp) loadLog()
+      if (dataApp) loadOutputs()
     } catch (e) { /* ignore */ }
   }
 
@@ -678,13 +699,14 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       await apiFetch('DELETE', `/api/apps/${encodeURIComponent(name)}`)
       toast(`${name} deleted`)
       if (logApp === name) closeLog()
+      if (dataApp === name) closeData()
     } catch (e) { toast(`${name}: ${e.message}`) }
     loadApps()
   }
 
   function uploadApp() {
     const file = $('app-file').files[0]
-    if (!file) { toast('Choose a tarball first'); return }
+    if (!file) { toast('Choose a file first'); return }
     const form = new FormData()
     form.append('file', file)
     form.append('name', $('app-name').value.trim())
@@ -713,6 +735,75 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       loadApps()
     }
     xhr.send(form)
+  }
+
+  function inputField (i) {
+    const attributes = Object.entries(i.attributes || {}).map(([k, v]) => v === true ? k : v === false ? '' : `${k}="${esc(v)}"`).join(' ')
+    const common = `data-input="${esc(i.name)}" data-type="${esc(i.type)}" data-old="${esc(i.value || '')}"`
+    let field
+    if (i.type === 'select') {
+      field = `<select ${common}>${Object.entries(i.options || {}).map(([k, v]) => `<option value="${esc(k)}" ${k === i.value ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>`
+    } else if (i.type === 'secret') {
+      field = `<input type="password" autocomplete="new-password" ${common} ${attributes.replace('required', '')} placeholder="${i.is_set ? '•••••• (set, leave empty to keep)' : 'not set'}">`
+    } else {
+      field = `<input type="${i.type === 'number' ? 'number' : 'text'}" ${i.type === 'number' && !/step=/.test(attributes) ? 'step="any"' : ''} ${common} value="${esc(i.value || '')}" ${attributes}>`
+    }
+    const reset = i.is_entered ? ` <a href="#" onclick="removeInput('${esc(i.name)}');return false">${i.is_extra ? 'remove' : 'reset'}</a>` : ''
+    return `<div class="field"><label>${esc(i.label)}${reset}</label>${field}${i.hint ? `<small>${esc(i.hint)}</small>` : ''}</div>`
+  }
+
+  let dataApp = null
+
+  function openData(name) {
+    dataApp = name
+    $('app-data-name').textContent = name
+    $('app-data-wrap').style.display = ''
+    loadData()
+  }
+
+  function closeData() {
+    dataApp = null
+    $('app-data-wrap').style.display = 'none'
+  }
+
+  async function loadData() {
+    try {
+      const d = await apiFetch('GET', `/api/apps/${encodeURIComponent(dataApp)}/data`)
+      $('app-inputs').innerHTML = d.inputs.map(inputField).join('') || '<span class="muted">This app does not ask for any inputs.</span>'
+      $('new-name').value = $('new-value').value = ''
+      $('app-page').value = $('app-page').dataset.old = d.page
+      $('app-page').placeholder = d.found_page || 'none found, such as /dashboard'
+      renderOutputs(d.outputs)
+    } catch (e) { toast(e.message); closeData() }
+  }
+
+  function renderOutputs(outputs) {
+    const text = v => v === undefined ? '—' : typeof v === 'string' ? v : JSON.stringify(v)
+    $('app-outputs').innerHTML = outputs.map(o => `<tr><td>${esc(o.label)}</td><td class="mono">${esc(text(o.value))}</td></tr>`).join('') || '<tr><td colspan="2" class="muted">None yet.</td></tr>'
+  }
+
+  async function loadOutputs() {
+    try { renderOutputs((await apiFetch('GET', `/api/apps/${encodeURIComponent(dataApp)}/data`)).outputs) } catch (e) { /* ignore */ }
+  }
+
+  async function saveData() {
+    const fields = [...document.querySelectorAll('#app-inputs [data-input]')].filter(f => f.value !== f.dataset.old)
+    const inputs = fields.map(f => ({ name: f.dataset.input, value: f.value, type: f.dataset.type }))
+    if ($('new-name').value.trim()) inputs.push({ name: $('new-name').value.trim(), value: $('new-value').value })
+    const base = `/api/apps/${encodeURIComponent(dataApp)}/`
+    try {
+      if ($('app-page').value !== $('app-page').dataset.old) await apiFetch('POST', base + 'page', { page: $('app-page').value })
+      if (inputs.length) await apiFetch('POST', base + 'inputs', { inputs })
+      toast('Saved')
+      loadData()
+    } catch (e) { toast(e.message) }
+  }
+
+  async function removeInput(input) {
+    try {
+      await apiFetch('POST', `/api/apps/${encodeURIComponent(dataApp)}/inputs`, { inputs: [{ name: input, remove: true }] })
+      loadData()
+    } catch (e) { toast(e.message) }
   }
 
   function openLog(name) {
@@ -962,6 +1053,10 @@ def apps_action(name, action):
         nodeapps.reinstall(name)
     elif action == 'autostart':
         nodeapps.set_autostart(name, bool(body.get('enabled')))
+    elif action == 'inputs':
+        nodeapps.set_inputs(name, body.get('inputs'))
+    elif action == 'page':
+        nodeapps.set_page(name, body.get('page'))
     elif action == 'show':
         send_osc('goto', nodeapps.url(name))
     elif action == 'home':
@@ -979,6 +1074,12 @@ def apps_action(name, action):
 def apps_delete(name):
     nodeapps.delete(name)
     return jsonify({'ok': True})
+
+
+@app.route('/api/apps/<name>/data', methods=['GET'])
+@require_auth
+def apps_data(name):
+    return jsonify(nodeapps.app_data(name))
 
 
 @app.route('/api/apps/<name>/log', methods=['GET'])

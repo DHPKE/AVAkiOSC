@@ -1,0 +1,498 @@
+'use strict'
+
+// Installs uploaded Node.js apps and Node-RED flows, and keeps them running. Has no dependency on Electron.
+//
+//   <dir>/node/                 Node.js, unless the installer included it
+//   <dir>/versions/<id>/        spec.json and app/ of one upload. An update gets a new id, so the old one keeps
+//                               running until the new one is installed, and stays when that fails
+//   <dir>/state/<name>.json     { current, candidate, port, autostart, page, error, ... }
+//   <dir>/state/<name>.*        .inputs.json .run.json .launch.json .log .install.log
+const crypto = require('crypto')
+const { EventEmitter } = require('events')
+const fs = require('fs')
+const net = require('net')
+const path = require('path')
+const { spawn, spawnSync } = require('child_process')
+const { findRuntime, installRuntime } = require('./runtime.js')
+
+const FIRST_PORT = 3001
+const NAME = /^[a-z0-9][a-z0-9_-]{0,39}$/
+const LOG_TAIL = 64 * 1024
+const LOG_MAX = 2 * 1024 * 1024
+const STABLE_AFTER = 60 * 1000 // a run this long ends a series of crashes
+const MAX_DELAY = 60 * 1000
+const CRASHES = 3 // so many in a row are shown as crashed
+const RESTART = 75 // exit code of app-launcher.js after a change of the App data
+
+// Node.js outside of Electron cannot read inside app.asar
+const TOOLS = path.join(__dirname, '..', '..', 'nodeapps').replace(/app\.asar(?=[\\/])/, 'app.asar.unpacked')
+const { describeData, changeInputs, readInputs, writeInputs, readJson } = require('../../nodeapps/app-data.js')
+
+const remove = (target) => {
+  try {
+    fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  } catch (e) {
+    console.warn(`[apps] cannot delete ${target} yet: ${e.message}`) // init() tries again
+  }
+}
+
+/** Ends a process with everything it started. */
+function killTree (child, signal = 'SIGTERM') {
+  if (process.platform === 'win32') spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true })
+  else try { process.kill(-child.pid, signal) } catch { /* already gone */ }
+}
+
+class AppManager extends EventEmitter {
+  /**
+   * Emits 'started' (name) whenever the process of an app starts, and 'port' (old, new) when an update moves an app.
+   * @param {{ dir: string, bundledNode?: string, isEnabled: () => boolean, getReservedPorts: () => number[] }} options
+   */
+  constructor ({ dir, bundledNode, isEnabled, getReservedPorts }) {
+    super()
+    Object.assign(this, { dir, isEnabled, getReservedPorts })
+    this.versions = path.join(dir, 'versions')
+    this.state = path.join(dir, 'state')
+    this.nodeDirs = [bundledNode, path.join(dir, 'node')].filter(Boolean)
+    this.processes = new Map() // name → { child, startedAt, crashes, timer, isWanted, exit }
+    this.installs = new Map() // name → child process
+    this.runtime = null
+    this.runtimeInstall = null
+  }
+
+  init () {
+    fs.mkdirSync(this.versions, { recursive: true })
+    fs.mkdirSync(this.state, { recursive: true })
+    for (const file of fs.readdirSync(this.dir)) if (file.startsWith('upload-')) remove(path.join(this.dir, file))
+    const used = new Set()
+    for (const name of this.names()) {
+      const meta = this.readMeta(name)
+      if (meta.installing) {
+        Object.assign(meta, { installing: false, error: 'The installation was interrupted' })
+        if (meta.current) meta.candidate = null
+        this.writeMeta(name, meta)
+      }
+      used.add(meta.current).add(meta.candidate)
+    }
+    for (const id of fs.readdirSync(this.versions)) if (!used.has(id)) remove(path.join(this.versions, id))
+    this.runtime = findRuntime(this.nodeDirs)
+    if (this.isEnabled()) this.setEnabled(true)
+  }
+
+  // ── State ────────────────────────────────────────────────────────────────
+
+  file (name, ending) { return path.join(this.state, `${name}${ending}`) }
+
+  names () {
+    return fs.readdirSync(this.state).filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5)).filter((n) => NAME.test(n)).sort()
+  }
+
+  readMeta (name) { return readJson(this.file(name, '.json'), {}) }
+
+  writeMeta (name, meta) {
+    const file = this.file(name, '.json')
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(meta, null, 2))
+    fs.renameSync(`${file}.tmp`, file)
+  }
+
+  changeMeta (name, change) {
+    const meta = { ...this.readMeta(name), ...change }
+    this.writeMeta(name, meta)
+    return meta
+  }
+
+  readSpec (id) { return id ? readJson(path.join(this.versions, id, 'spec.json'), {}) : {} }
+
+  check (name) {
+    if (typeof name !== 'string' || !NAME.test(name) || !fs.existsSync(this.file(name, '.json'))) throw new Error('There is no such app')
+    return this.readMeta(name)
+  }
+
+  checkReady (name) {
+    const meta = this.check(name)
+    if (!this.isEnabled()) throw new Error('Apps are switched off')
+    if (!meta.current) throw new Error(`${name} is not installed`)
+    if (!this.runtime) throw new Error('Node.js is not installed')
+    return meta
+  }
+
+  // ── Node.js ──────────────────────────────────────────────────────────────
+
+  downloadRuntime () {
+    if (this.runtimeInstall && this.runtimeInstall.isRunning) throw new Error('Node.js is already being installed')
+    const install = { isRunning: true, isFailed: false, log: '' }
+    this.runtimeInstall = install
+    installRuntime(path.join(this.dir, 'node'), { log: (line) => { install.log += `${line}\n` } })
+      .then(() => {
+        this.runtime = findRuntime(this.nodeDirs)
+        if (!this.runtime) throw new Error('The downloaded Node.js does not run on this computer')
+        if (this.isEnabled()) this.setEnabled(true)
+      })
+      .catch((e) => {
+        install.isFailed = true
+        install.log += `${e.message}${e.cause ? ` (${e.cause.message})` : ''}\n`
+      })
+      .finally(() => { install.isRunning = false })
+  }
+
+  runtimeInfo () {
+    const { runtime, runtimeInstall: install } = this
+    return {
+      installed: !!runtime,
+      node_version: runtime && runtime.version,
+      npm_version: runtime && runtime.npm,
+      installing: !!install && install.isRunning,
+      install_failed: !!install && install.isFailed,
+      log: install && (install.isRunning || install.isFailed) ? install.log : null
+    }
+  }
+
+  // ── Upload and install ───────────────────────────────────────────────────
+
+  /** Runs nodeapps/app-tool.js. Rejects with its message for the user. */
+  runTool (args, work, { logFile, onStart } = {}) {
+    return new Promise((resolve, reject) => {
+      const errorFile = path.join(work, 'error.txt')
+      fs.rmSync(errorFile, { force: true })
+      const output = logFile ? fs.openSync(logFile, 'w') : 'ignore'
+      const child = spawn(this.runtime.node, [path.join(TOOLS, 'app-tool.js'), ...args], {
+        env: this.createEnv(), stdio: ['ignore', output, output], windowsHide: true, detached: process.platform !== 'win32'
+      })
+      if (logFile) fs.closeSync(output)
+      if (onStart) onStart(child)
+      child.on('error', reject)
+      child.on('exit', (code) => {
+        if (code === 0) return resolve()
+        let message = 'Stopped'
+        try { message = fs.readFileSync(errorFile, 'utf8') } catch { /* was killed */ }
+        reject(new Error(message))
+      })
+    })
+  }
+
+  /** Unpacks an uploaded file and starts the installation, which goes on in the background. */
+  async upload (file, { fileName, name, port }) {
+    if (!this.isEnabled()) throw new Error('Apps are switched off')
+    if (!this.runtime) throw new Error('Node.js is not installed')
+    if (name && !NAME.test(name)) throw new Error('Name: only lowercase letters, digits, - and _ (up to 40 characters)')
+    const id = crypto.randomBytes(6).toString('hex')
+    const work = path.join(this.versions, id)
+    fs.mkdirSync(work)
+    try {
+      await this.runTool(['open', file, fileName, work], work)
+      const spec = this.readSpec(id)
+      name = name || toName(spec.name)
+      const isKnown = fs.existsSync(this.file(name, '.json'))
+      const meta = isKnown ? this.readMeta(name) : { autostart: true }
+      if (meta.installing) throw new Error(`${name} is still being installed`)
+      const newPort = await this.pickPort(name, port, meta.port, spec.port)
+      const old = meta.candidate
+      this.writeMeta(name, { ...meta, port: meta.current ? meta.port : newPort, newPort, candidate: id, error: null, uploaded: new Date().toISOString() })
+      if (old) remove(path.join(this.versions, old))
+      this.install(name)
+      return { name, port: newPort, replaced: !!meta.current }
+    } catch (e) {
+      remove(work)
+      throw e
+    }
+  }
+
+  async pickPort (name, wanted, current, packaged) {
+    const used = this.names().filter((n) => n !== name).flatMap((n) => { const m = this.readMeta(n); return [m.port, m.newPort] })
+    const isTaken = (port) => used.includes(port) || this.getReservedPorts().includes(port)
+    if (wanted) {
+      if (!Number.isInteger(wanted) || wanted < 1024 || wanted > 65535) throw new Error('The port must be between 1024 and 65535')
+      if (isTaken(wanted)) throw new Error(`Port ${wanted} is used by another app or by AVAkiOSC`)
+      return wanted
+    }
+    if (current && !isTaken(current)) return current
+    if (packaged >= 1024 && !isTaken(packaged) && await isFree(packaged)) return packaged
+    let port = FIRST_PORT
+    while (isTaken(port) || !await isFree(port)) port++
+    return port
+  }
+
+  /** Installs the candidate. The version in use only makes room when that has worked. */
+  install (name) {
+    const { candidate } = this.changeMeta(name, { installing: true, error: null })
+    const work = path.join(this.versions, candidate)
+    this.runTool(['install', work], work, { logFile: this.file(name, '.install.log'), onStart: (child) => this.installs.set(name, child) })
+      .then(async () => {
+        if (!fs.existsSync(this.file(name, '.json'))) return // deleted meanwhile
+        const { current, port, newPort, autostart } = this.readMeta(name)
+        const wasWanted = this.isWanted(name)
+        await this.stop(name)
+        this.changeMeta(name, { installing: false, current: candidate, candidate: null, port: newPort, newPort: undefined, pagePort: undefined, error: null })
+        if (current) remove(path.join(this.versions, current))
+        if (current && port !== newPort) this.emit('port', port, newPort)
+        if (this.isEnabled() && (current ? wasWanted : autostart)) this.start(name)
+      })
+      .catch((e) => {
+        if (!fs.existsSync(this.file(name, '.json'))) return // deleted meanwhile
+        const { current } = this.readMeta(name)
+        if (current) {
+          this.changeMeta(name, { installing: false, candidate: null, newPort: undefined, error: `Update failed: ${e.message}. The previous version stays` })
+          remove(work)
+        } else {
+          this.changeMeta(name, { installing: false, error: e.message })
+        }
+      })
+      .finally(() => this.installs.delete(name))
+  }
+
+  /** Tries a failed first installation again, for example when the internet is back. */
+  retry (name) {
+    const meta = this.check(name)
+    if (!this.isEnabled()) throw new Error('Apps are switched off')
+    if (!this.runtime) throw new Error('Node.js is not installed')
+    if (meta.installing) throw new Error(`${name} is still being installed`)
+    if (!meta.candidate) throw new Error('There is nothing to install. Upload the app again')
+    this.install(name)
+  }
+
+  async delete (name) {
+    const { current, candidate } = this.check(name)
+    for (const file of ['.json', '.inputs.json']) fs.rmSync(this.file(name, file), { force: true })
+    if (this.installs.has(name)) {
+      const child = this.installs.get(name)
+      const isGone = new Promise((resolve) => child.once('exit', resolve))
+      killTree(child)
+      await isGone
+    }
+    await this.stop(name)
+    this.processes.delete(name)
+    for (const id of [current, candidate]) if (id) remove(path.join(this.versions, id))
+    for (const file of ['.run.json', '.launch.json', '.log', '.log.1', '.install.log']) remove(this.file(name, file))
+  }
+
+  // ── Processes ────────────────────────────────────────────────────────────
+
+  /** The environment of this process without what only concerns Electron. */
+  createEnv () {
+    const env = { ...process.env }
+    for (const key of Object.keys(env)) if (/^(ELECTRON_|NODE_OPTIONS$|NODE_ENV$|APPIMAGE$|APPDIR$)/.test(key)) delete env[key]
+    const key = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') || 'PATH'
+    env[key] = [path.dirname(this.runtime.node), env[key]].filter(Boolean).join(path.delimiter)
+    return env
+  }
+
+  isWanted (name) { return !!(this.processes.get(name) || {}).isWanted }
+
+  start (name) {
+    this.checkReady(name)
+    const process_ = this.processes.get(name)
+    if (process_ && process_.child) return
+    if (process_) clearTimeout(process_.timer)
+    this.processes.set(name, { crashes: 0, isWanted: true })
+    this.spawn(name)
+  }
+
+  spawn (name) {
+    const entry = this.processes.get(name)
+    const { current, port } = this.readMeta(name)
+    const work = path.join(this.versions, current)
+    const launch = { dir: path.join(work, 'app'), spec: this.readSpec(current), port, inputsFile: this.file(name, '.inputs.json'), runFile: this.file(name, '.run.json') }
+    fs.writeFileSync(this.file(name, '.launch.json'), JSON.stringify(launch), { mode: 0o600 })
+    fs.rmSync(launch.runFile, { force: true })
+
+    const child = spawn(this.runtime.node, [path.join(TOOLS, 'app-launcher.js'), this.file(name, '.launch.json')], {
+      cwd: launch.dir,
+      env: { ...this.createEnv(), NODE_ENV: 'production' },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'], // the launcher ends when the last one closes
+      windowsHide: true,
+      detached: process.platform !== 'win32' // a group of its own, for killTree()
+    })
+    entry.child = child
+    entry.startedAt = Date.now()
+    entry.gone = new Promise((resolve) => child.once('close', resolve))
+    this.log(name, `── ${new Date().toLocaleString()} started ──\n`)
+    child.stdout.on('data', (chunk) => this.log(name, chunk))
+    child.stderr.on('data', (chunk) => this.log(name, chunk))
+    child.on('error', (e) => this.log(name, `${e.message}\n`))
+    child.on('close', (code, signal) => {
+      entry.child = null
+      if (!entry.isWanted) return
+      if (code !== RESTART) {
+        if (Date.now() - entry.startedAt > STABLE_AFTER) entry.crashes = 0
+        entry.crashes++
+      }
+      const delay = code === RESTART ? 0 : Math.min(1000 * 2 ** entry.crashes, MAX_DELAY)
+      this.log(name, `── ended (${signal || `exit ${code}`}), starts again in ${delay / 1000} s ──\n`)
+      entry.timer = setTimeout(() => {
+        try { this.spawn(name) } catch (e) { this.log(name, `${e.message}\n`) }
+      }, delay)
+    })
+    this.emit('started', name)
+  }
+
+  async stop (name) {
+    const entry = this.processes.get(name)
+    if (!entry) return
+    entry.isWanted = false
+    clearTimeout(entry.timer)
+    if (!entry.child) return
+    const { child } = entry
+    killTree(child)
+    const timer = setTimeout(() => killTree(child, 'SIGKILL'), 4000)
+    await Promise.race([entry.gone, new Promise((resolve) => setTimeout(resolve, 8000))])
+    clearTimeout(timer)
+  }
+
+  async restart (name) {
+    this.checkReady(name)
+    await this.stop(name)
+    this.start(name)
+  }
+
+  /** Ends everything, so that the ports are free for the next start of AVAkiOSC. */
+  async close () {
+    for (const child of this.installs.values()) killTree(child)
+    await Promise.all([...this.processes.keys()].map((name) => this.stop(name)))
+  }
+
+  setEnabled (isEnabled) {
+    if (!isEnabled) return Promise.all([...this.processes.keys()].map((name) => this.stop(name)))
+    if (!this.runtime) return
+    for (const name of this.names()) {
+      const { current, autostart } = this.readMeta(name)
+      if (current && autostart) this.start(name)
+    }
+  }
+
+  setAutostart (name, isOn) {
+    this.check(name)
+    this.changeMeta(name, { autostart: !!isOn })
+  }
+
+  // ── Pages ────────────────────────────────────────────────────────────────
+
+  /** The page to show: a path on the app or an address. Empty for the one that was found. */
+  setPage (name, page) {
+    this.check(name)
+    const text = String(page || '').trim()
+    if (text && !text.startsWith('/') && !/^https?:\/\/[^/]/.test(text)) throw new Error('The page has to start with / or http://')
+    this.changeMeta(name, { page: text || undefined })
+  }
+
+  /** The address of the page, null when the app has none. */
+  getUrl (name) {
+    const meta = this.readMeta(name)
+    const page = meta.page || this.readSpec(meta.current).page
+    if (!page) return null
+    return page.startsWith('/') ? `http://localhost:${this.getPagePort(name, meta)}${page}` : page
+  }
+
+  /** Usually the port that the app was given. Some ignore it, and are then remembered with their own. */
+  getPagePort (name, meta) {
+    const ports = (readJson(this.file(name, '.run.json'), {}).listening || []).filter((l) => l.http).map((l) => l.port)
+    if (!ports.length) return meta.pagePort || meta.port
+    const port = ports.includes(meta.port) ? meta.port : ports[0]
+    const pagePort = port === meta.port ? undefined : port
+    if (pagePort !== meta.pagePort) this.changeMeta(name, { pagePort })
+    return port
+  }
+
+  /** The app that an address belongs to, or null. */
+  find (url) {
+    let parsed
+    try { parsed = new URL(url) } catch { return null }
+    if (parsed.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)) return null
+    const port = Number(parsed.port)
+    return this.names().find((name) => {
+      const meta = this.readMeta(name)
+      return meta.port === port || meta.pagePort === port
+    }) || null
+  }
+
+  // ── What the WebAdmin shows ──────────────────────────────────────────────
+
+  getState (name) {
+    const { child, crashes = 0, isWanted } = this.processes.get(name) || {}
+    if (!isWanted) return 'inactive'
+    const isStable = child && Date.now() - this.processes.get(name).startedAt > 10000
+    if (crashes >= CRASHES && !isStable) return 'failed'
+    return child ? 'active' : 'activating'
+  }
+
+  list () {
+    return this.names().map((name) => {
+      const meta = this.readMeta(name)
+      const spec = this.readSpec(meta.current || meta.candidate)
+      const url = this.getUrl(name) // may find out the port
+      const { pagePort } = this.readMeta(name)
+      return {
+        name,
+        kind: spec.kind,
+        version: spec.version,
+        description: spec.description,
+        port: meta.port,
+        autostart: meta.autostart !== false,
+        status: meta.installing ? 'installing' : meta.current ? 'ready' : 'failed',
+        error: meta.error,
+        state: this.getState(name),
+        note: [spec.warning, pagePort && `The app ignores PORT=${meta.port} and listens on ${pagePort}.`].filter(Boolean).join(' ') || null,
+        url: meta.current ? url : null
+      }
+    })
+  }
+
+  getData (name) {
+    const meta = this.check(name)
+    const spec = this.readSpec(meta.current || meta.candidate)
+    const isRunning = !!(this.processes.get(name) || {}).child
+    const run = isRunning ? readJson(this.file(name, '.run.json'), {}) : {}
+    return { ...describeData(spec, readInputs(this.file(name, '.inputs.json')), run), page: meta.page || '', found_page: spec.page || '' }
+  }
+
+  /** The app notices the change itself. */
+  setInputs (name, changes) {
+    this.check(name)
+    const file = this.file(name, '.inputs.json')
+    writeInputs(file, changeInputs(readInputs(file), changes))
+  }
+
+  getLog (name) {
+    this.check(name)
+    const parts = [['install', readTail(this.file(name, '.install.log'), LOG_TAIL / 4)], ['app', readTail(this.file(name, '.log'))]]
+    return parts.filter(([, text]) => text).map(([title, text]) => `──── ${title} ────\n${text}`).join('\n') || '(no output yet)'
+  }
+
+  log (name, content) {
+    if (!fs.existsSync(this.file(name, '.json'))) return // deleted
+    const file = this.file(name, '.log')
+    try {
+      fs.appendFileSync(file, content)
+      if (fs.statSync(file).size > LOG_MAX) fs.renameSync(file, `${file}.1`)
+    } catch (e) {
+      console.error(`[apps] ${name}: ${e.message}`)
+    }
+  }
+}
+
+function toName (text) {
+  return String(text || '').split('/').pop().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+/, '').slice(0, 40).replace(/[-_]+$/, '') || 'app'
+}
+
+function isFree (port) {
+  return new Promise((resolve) => {
+    const server = net.createServer()
+    server.once('error', () => resolve(false))
+    server.listen(port, () => server.close(() => resolve(true)))
+  })
+}
+
+function readTail (file, length = LOG_TAIL) {
+  let handle
+  try {
+    handle = fs.openSync(file, 'r')
+    const { size } = fs.fstatSync(handle)
+    const buffer = Buffer.alloc(Math.min(size, length))
+    fs.readSync(handle, buffer, 0, buffer.length, size - buffer.length)
+    return buffer.toString('utf8')
+  } catch {
+    return ''
+  } finally {
+    if (handle !== undefined) fs.closeSync(handle)
+  }
+}
+
+module.exports = { AppManager }
