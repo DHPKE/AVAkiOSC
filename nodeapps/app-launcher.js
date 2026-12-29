@@ -35,6 +35,7 @@ function stop (code) {
   }
   const signalGroup = (signal) => { try { process.kill(-process.pid, signal) } catch { if (child) child.kill(signal) } }
   if (!child) {
+    process.on('SIGTERM', () => {}) // the group includes this process, and the signal would replace the exit code
     signalGroup('SIGTERM')
     return process.exit(code)
   }

@@ -7,6 +7,7 @@ from urllib.parse import quote, urlparse
 from pythonosc.dispatcher import Dispatcher
 from pythonosc.osc_server import ThreadingOSCUDPServer
 import pychrome
+import nodeapps
 
 # Logging
 logger = logging.getLogger('avakiosc')
@@ -90,21 +91,21 @@ def init_watchdog_thread():
 
 def wait_for_local_url(url, timeout=60):
     """If url points at a local app (e.g. an uploaded Node.js app on http://localhost:3001/),
-    wait until it answers with its page, so the browser does not show an error at boot. Node-RED accepts
+    wait until it answers with its page (then returns True), so the browser does not show an error at boot. Node-RED accepts
     connections before its dashboard is there, and answers "Cannot GET /..." until then."""
     try:
         parsed = urlparse(url or '')
         host, port = parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80)
     except ValueError:
-        return
+        return True
     if parsed.scheme not in ('http', 'https') or host not in ('localhost', '127.0.0.1', '::1'):
-        return
+        return True
     deadline = time.time() + timeout
     while state['running'] and time.time() < deadline:
         try:
             if parsed.scheme == 'https':
                 socket.create_connection((host, port), timeout=1).close()
-                return
+                return True
             connection = HTTPConnection(host, port, timeout=5)
             try:
                 page = (parsed.path or '/') + (f'?{parsed.query}' if parsed.query else '')
@@ -113,11 +114,11 @@ def wait_for_local_url(url, timeout=60):
             finally:
                 connection.close()
             if status != 404 and status < 500:
-                return
+                return True
         except (OSError, HTTPException, ValueError):
             pass
         time.sleep(1)
-    logger.warning(f"{host}:{port} has no page after {timeout}s, opening anyway")
+    return False
 
 
 def browser_engine():
@@ -137,6 +138,11 @@ def wait_for_x(timeout=60):
     logger.warning(f"X display :{display} not up after {timeout}s, starting the browser anyway")
 
 
+def home_url():
+    """The page to load at the start and after a reset"""
+    return nodeapps.home_url(state['config'])
+
+
 def launch_chrome(target_url=None):
     """Launch the browser process (Chromium or WPE, see browser_engine)"""
     with state['browser_lock']:
@@ -148,12 +154,18 @@ def _launch_browser(target_url=None):
         logger.warning("Browser already running")
         return
     
-    url = target_url or state['config'].get('start_url')
+    url = target_url or home_url()
     if url and url.lstrip().startswith('-'):
         # would be read as a browser option (Chromium has options that run programs)
         logger.error(f"Refusing URL that looks like a command-line option: {url}")
-        url = state['config'].get('start_url')
-    wait_for_local_url(url, state['config'].get('local_url_wait', 60))
+        url = target_url = home_url()
+    deadline = time.time() + state['config'].get('local_url_wait', 60)
+    while not wait_for_local_url(url, min(5, deadline - time.time())):
+        if not state['running'] or time.time() >= deadline:
+            logger.warning(f"{url} has no page yet, opening anyway")
+            break
+        if not target_url:
+            url = home_url()  # an app that ignores its PORT is only found once it listens
     if browser_engine() == 'wpe':
         launch_wpe(url)
         return
@@ -389,7 +401,7 @@ def query_status():
     return {
         'active': state['chrome_process'] is not None,
         'pid': state['chrome_process'].pid if state['chrome_process'] else None,
-        'home': state['config'].get('start_url'),
+        'home': home_url(),
         'reset_interval': state['config'].get('reset_time'),
         'screensaver_active': state['screensaver_active']
     }
@@ -404,7 +416,7 @@ def schedule_auto_reset():
     if interval > 0:
         def execute_reset():
             logger.info("Auto-reset")
-            goto_url(state['config'].get('start_url'))
+            goto_url(home_url())
         
         state['reset_timer'] = threading.Timer(interval, execute_reset)
         state['reset_timer'].start()
@@ -496,7 +508,7 @@ def deactivate_screensaver():
     if not state['screensaver_active']:
         return
     state['screensaver_active'] = False
-    goto_url(state['config'].get('start_url'))
+    goto_url(home_url())
     logger.info("Screensaver deactivated")
 
 

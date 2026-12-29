@@ -40,7 +40,7 @@ async function saveUpload (req, file) {
 
 /**
  * @param {import('./manager.js').AppManager} manager
- * @param {{ setEnabled: (on: boolean) => void, show: (url: string) => void, setHome: (url: string) => void }} kiosk
+ * @param {{ setEnabled: (on: boolean) => void, show: (url: string) => void, setHome: (name: string) => void }} kiosk
  * @returns {(req, res, url: URL) => Promise<void>}
  */
 function createAppRoutes (manager, kiosk) {
@@ -59,7 +59,7 @@ function createAppRoutes (manager, kiosk) {
     inputs: (name, body) => manager.setInputs(name, body.inputs),
     page: (name, body) => manager.setPage(name, body.page),
     show: (name) => kiosk.show(getUrl(name)),
-    home: (name) => kiosk.setHome(getUrl(name))
+    home: (name) => getUrl(name) && kiosk.setHome(name)
   }
 
   async function handle (req, url) {

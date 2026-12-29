@@ -776,6 +776,16 @@ def url(name):
     return result
 
 
+def home_url(config):
+    """The page that the kiosk loads at the start: the website, or the page of the chosen app."""
+    if config.get('start_mode') == 'app':
+        try:
+            return url(config.get('start_app'))
+        except (AppError, OSError):
+            pass  # the app was deleted
+    return config.get('start_url')
+
+
 def set_page(name, page):
     """The page to show: a path on the app or an address. Empty for the one that was found."""
     _check_name(name)

@@ -282,6 +282,13 @@ input:focus { border-color: var(--accent2); }
 .pill.ok   { background: rgba(18,143,207,0.15); color: var(--accent2); }
 .pill.warn { background: rgba(250,204,21,0.12); color: #facc15; }
 .pill.bad  { background: rgba(248,113,113,0.15); color: var(--danger); }
+.start-switch { display:grid; grid-template-columns:1fr 1fr; border:1px solid var(--border); border-radius:6px; overflow:hidden; }
+.start-switch label { margin:0; cursor:pointer; }
+.start-switch input { position:absolute; opacity:0; width:auto; }
+.start-switch span { display:block; padding:9px; text-align:center; font-size:0.88rem; color:var(--muted); background:var(--bg); }
+.start-switch input:checked + span { background:var(--accent); color:#fff; font-weight:600; }
+.start-switch input:focus-visible + span { outline:2px solid var(--accent2); outline-offset:-2px; }
+#start-app select { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 9px 12px; }
 .upload-row { display: grid; grid-template-columns: 2fr 1fr 110px auto; gap: 8px; align-items: end; }
 .upload-row .field { margin-bottom: 0; }
 input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
@@ -355,8 +362,26 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
   <div class="card">
     <h2>Settings</h2>
     <div class="field">
-      <label>Home URL</label>
+      <label>Load at start</label>
+      <div class="start-switch">
+        <label><input type="radio" name="start-mode" value="website" checked onchange="showStartMode()"><span>Website</span></label>
+        <label><input type="radio" name="start-mode" value="app" onchange="showStartMode()"><span>App</span></label>
+      </div>
+    </div>
+    <div class="field" id="start-website">
+      <label>Website URL</label>
       <input type="url" id="cfg-start-url" placeholder="https://example.com">
+    </div>
+    <div id="start-app" hidden>
+      <div class="field">
+        <label>App</label>
+        <select id="cfg-start-app" onchange="showStartPage()"></select>
+      </div>
+      <div class="field">
+        <label>Page of the app</label>
+        <input type="text" id="cfg-start-page" placeholder="/dashboard" autocomplete="off">
+      </div>
+      <p class="muted" id="start-app-hint" style="margin-bottom:12px"></p>
     </div>
     <div class="field">
       <label>Auto-reset timer (seconds, 0 = disabled)</label>
@@ -428,7 +453,9 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       <div class="upload-row">
         <div class="field">
           <label>App or flows</label>
-          <input type="file" id="app-file" accept=".json,.zip,.js,.cjs,.mjs,.tar,.tgz,.gz,.txz,.xz,.tbz2,.bz2">
+          <input type="file" id="app-file" accept=".json,.zip,.js,.cjs,.mjs,.tar,.tgz,.gz,.txz,.xz,.tbz2,.bz2" onchange="clearOther('app-folder')">
+          <label style="margin-top:8px">or a whole folder: project, Node-RED folder, package</label>
+          <input type="file" id="app-folder" webkitdirectory onchange="clearOther('app-file')">
         </div>
         <div class="field">
           <label>Name (optional)</label>
@@ -509,7 +536,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       const badge = $('status-badge')
       badge.className = 'status-badge' + (s.active ? ' active' : '')
       $('status-label').textContent = s.active ? 'Active' : 'Inactive'
-      $('status-home').textContent = s.start_url || '—'
+      $('status-home').textContent = s.home || '—'
       $('status-reset').textContent = s.reset_time > 0 ? `${s.reset_time}s` : 'disabled'
       const engine = s.browser_engine === 'wpe' ? 'WPE WebKit (DRM/KMS)' : 'Chromium'
       $('status-engine').textContent = s.browser_profile ? `${engine} · ${s.browser_profile}` : engine
@@ -522,12 +549,75 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
   async function loadSettings() {
     try {
       const c = await apiFetch('GET', '/api/status')
-      $('cfg-start-url').value  = c.start_url  || ''
+      loadStart(c)
       $('cfg-reset-time').value = c.reset_time != null ? c.reset_time : 3600
       $('cfg-rotation').value   = c.screen_rotation || 'normal'
       $('cfg-screensaver-enabled').value = (c.screensaver_enabled !== false) ? 'true' : 'false'
       $('cfg-screensaver-timeout').value = c.screensaver_timeout != null ? c.screensaver_timeout : 120
     } catch (e) { /* ignore */ }
+  }
+
+  // ── What loads at the start ────────────────────────────────────────────
+  let startApp = ''      // the saved choice, which may be an app that was deleted
+  let startPageOf = null // the app that the page field belongs to
+
+  const getStartMode = () => document.querySelector('[name=start-mode]:checked').value
+
+  function loadStart (c) {
+    startApp = c.start_app || ''
+    startPageOf = null
+    $('cfg-start-url').value = c.start_url || ''
+    document.querySelector(`[name=start-mode][value=${c.start_mode === 'app' ? 'app' : 'website'}]`).checked = true
+    $('cfg-start-app').innerHTML = ''
+    showStartMode()
+  }
+
+  function showStartMode () {
+    $('start-website').hidden = getStartMode() === 'app'
+    $('start-app').hidden = getStartMode() !== 'app'
+    renderStartApps()
+  }
+
+  /** Runs whenever the list of apps was loaded, and keeps what is chosen. */
+  function renderStartApps () {
+    if (!appsState) return
+    const select = $('cfg-start-app')
+    const chosen = select.value || startApp
+    const names = appsState.apps.map(a => a.name)
+    if (chosen && !names.includes(chosen)) names.unshift(chosen)
+    const html = names.map(n => `<option value="${esc(n)}">${esc(n)}${appsState.apps.some(a => a.name === n) ? '' : ' (deleted)'}</option>`).join('')
+    if (select.dataset.html !== html || !select.options.length) {
+      select.innerHTML = select.dataset.html = html
+      if (chosen) select.value = chosen
+    }
+    $('start-app-hint').textContent = !appsState.enabled ? 'Apps are switched off. Switch them on in the Apps card.'
+      : !names.length ? 'Upload an app in the Apps card first.'
+        : 'The page is found automatically if the app has a dashboard. Otherwise enter it, such as /hello.'
+    showStartPage()
+  }
+
+  function showStartPage () {
+    const name = $('cfg-start-app').value
+    const app = appsState.apps.find(a => a.name === name)
+    const field = $('cfg-start-page')
+    const isEdited = name === startPageOf && field.value !== field.dataset.old
+    if (!app || isEdited) return
+    startPageOf = name
+    field.value = field.dataset.old = pageOf(app)
+  }
+
+  /** The page as somebody would enter it: without the address if it is a page of the app itself. */
+  const pageOf = (app) => (app.url || '').replace(/^http:\\/\\/localhost:\\d+/, '')
+
+  /** What the form says about the start */
+  function readStart () {
+    const start = { start_mode: getStartMode(), start_url: $('cfg-start-url').value.trim() }
+    if (start.start_mode === 'website') return start
+    start.start_app = $('cfg-start-app').value
+    if (!start.start_app) throw new Error('Choose an app')
+    const field = $('cfg-start-page')
+    if (field.value.trim() !== field.dataset.old) start.start_page = field.value.trim()
+    return start
   }
 
   async function sendNav() {
@@ -546,14 +636,13 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
   }
 
   async function saveSettings() {
-    const patch = {
-      start_url:  $('cfg-start-url').value.trim(),
-      reset_time: parseInt($('cfg-reset-time').value, 10) || 0,
-      screensaver_enabled: $('cfg-screensaver-enabled').value === 'true',
-      screensaver_timeout: parseInt($('cfg-screensaver-timeout').value, 10) || 120
-    }
     try {
-      await apiFetch('POST', '/api/config', patch)
+      await apiFetch('POST', '/api/config', {
+        ...readStart(),
+        reset_time: parseInt($('cfg-reset-time').value, 10) || 0,
+        screensaver_enabled: $('cfg-screensaver-enabled').value === 'true',
+        screensaver_timeout: parseInt($('cfg-screensaver-timeout').value, 10) || 120
+      })
       toast('Settings saved, restarting service…')
       setTimeout(() => { refresh(); loadSettings() }, 1500)
     } catch (e) {
@@ -633,7 +722,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       const ready = a.status === 'ready'
       const sub = [a.kind === 'node-red' ? 'Node-RED' : '', a.version ? 'v' + a.version : '', a.description || ''].filter(Boolean).join(' · ')
       return `<tr>
-        <td><div class="app-name">${n}</div>${sub ? `<div class="app-sub">${esc(sub)}</div>` : ''}${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}</td>
+        <td><div class="app-name">${n}</div>${sub ? `<div class="app-sub">${esc(sub)}</div>` : ''}${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}${ready && !a.url ? '<div class="app-note">No page found. To show the app on the kiosk, enter its page under Data or in the Settings.</div>' : ''}</td>
         <td class="mono">${esc(a.port)}</td>
         <td>${appStatePill(a)}</td>
         <td><input type="checkbox" ${a.autostart ? 'checked' : ''} onchange="appAction('${n}', 'autostart', {enabled: this.checked})"></td>
@@ -645,7 +734,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
           <button class="btn btn-secondary btn-sm" ${ready ? '' : 'disabled'} onclick="appAction('${n}', 'restart')">Restart</button>
           <button class="btn btn-secondary btn-sm" onclick="openLog('${n}')">Log</button>
           <button class="btn btn-secondary btn-sm" onclick="openData('${n}')">Data</button>
-          <button class="btn btn-secondary btn-sm" ${ready && a.url ? '' : 'disabled'} onclick="setAppHome('${n}')">Set as home</button>
+          <button class="btn btn-secondary btn-sm" ${ready && a.url ? '' : 'disabled'} onclick="setAppHome('${n}')">Load at start</button>
           <button class="btn btn-secondary btn-sm" ${a.status === 'installing' ? 'disabled' : ''} onclick="appAction('${n}', 'reinstall')">Reinstall</button>
           <button class="btn btn-danger btn-sm" ${a.status === 'installing' ? 'disabled' : ''} onclick="deleteApp('${n}')">Delete</button>
         </div></td>
@@ -658,6 +747,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
     try {
       appsState = await apiFetch('GET', '/api/apps')
       renderApps()
+      renderStartApps()
       if (logApp) loadLog()
       if (dataApp) loadOutputs()
     } catch (e) { /* ignore */ }
@@ -689,7 +779,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
 
   async function setAppHome(name) {
     const { url } = appsState.apps.find(a => a.name === name)
-    if (!confirm(`Set ${url} as the kiosk home URL and restart the kiosk?`)) return
+    if (!confirm(`Load ${url} at every start, and restart the kiosk now?`)) return
     await appAction(name, 'home')
     loadSettings()
   }
@@ -705,9 +795,52 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
     loadApps()
   }
 
+  // ── Folders ────────────────────────────────────────────────────────────
+  /** Puts the files of a chosen folder into a .tar, which both kiosks can open. The files are only read during the upload. */
+  function packFolder (files) {
+    const paths = files.map(f => f.webkitRelativePath)
+    const top = paths[0].split('/')[0]
+    const has = name => paths.includes(`${top}/${name}`)
+    // The browser cannot pass on which files are programs or links, so npm has to install the modules again.
+    // Packages of BrightSign Pack are not installed, they need theirs.
+    const skipsModules = has('package.json') && !has('brightsign-start.js')
+    const encoder = new TextEncoder()
+    const parts = []
+    const add = (name, content, size, type) => {
+      const header = new Uint8Array(512)
+      const put = (text, at) => header.set(encoder.encode(text), at)
+      const octal = (number, length) => number.toString(8).padStart(length, '0')
+      put(name, 0)
+      put('0000755\\0' + '0000000\\0' + '0000000\\0' + octal(size, 11) + '\\0' + octal(Math.floor(Date.now() / 1000), 11) + '\\0' + '        ' + type, 100)
+      put('ustar\\0' + '00', 257)
+      put(octal(header.reduce((sum, byte) => sum + byte, 0), 6) + '\\0 ', 148)
+      parts.push(header, content, new Uint8Array((512 - size % 512) % 512))
+    }
+    files.forEach((file, i) => {
+      const name = paths[i]
+      if (name.includes('/.git/') || (skipsModules && name.startsWith(`${top}/node_modules/`))) return
+      if (/^[\\x20-\\x7e]{1,100}$/.test(name)) return add(name, file, file.size, '0')
+      // Long names and other characters go into a record of their own, which starts with its own length
+      const record = encoder.encode(` path=${name}\\n`)
+      let length = record.length
+      while (String(length).length + record.length !== length) length = String(length).length + record.length
+      const pax = encoder.encode(`${length} path=${name}\\n`)
+      add('pax', pax, pax.length, 'x')
+      add(`file${i}`, file, file.size, '0')
+    })
+    parts.push(new Uint8Array(1024))
+    return new File(parts, `${top}.tar`)
+  }
+
+  /** Only one of the two can be uploaded. */
+  function clearOther (id) {
+    if ($(id).value) $(id).value = ''
+  }
+
   function uploadApp() {
-    const file = $('app-file').files[0]
-    if (!file) { toast('Choose a file first'); return }
+    const folder = [...$('app-folder').files]
+    const file = $('app-file').files[0] || (folder.length && packFolder(folder))
+    if (!file) { toast('Choose a file or a folder first'); return }
     const form = new FormData()
     form.append('file', file)
     form.append('name', $('app-name').value.trim())
@@ -727,6 +860,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       if (xhr.status === 200 && data.ok) {
         toast(`${data.name} ${data.replaced ? 'replaced' : 'uploaded'} on port ${data.port}, installing…`)
         $('app-file').value = ''
+        $('app-folder').value = ''
         $('app-name').value = ''
         $('app-port').value = ''
         openLog(data.name)
@@ -875,6 +1009,7 @@ def status():
     safe['hostname'] = socket.gethostname()
     safe['ip_addresses'] = get_ip_addresses()
     safe['active'] = is_chrome_active(cfg)
+    safe['home'] = nodeapps.home_url(cfg)
     return jsonify(safe)
 
 
@@ -891,12 +1026,34 @@ def command():
     return jsonify({'ok': True})
 
 
+def set_home(cfg, body):
+    """Changes what loads at the start. An app has to have a page, and starts at boot from now on."""
+    home = {key: body.get(key, cfg.get(key, default))
+            for key, default in (('start_mode', 'website'), ('start_app', ''), ('start_url', ''))}
+    if home['start_mode'] not in ('website', 'app'):
+        raise nodeapps.AppError('start_mode must be website or app')
+    changed = any(home[key] != cfg.get(key) for key in ('start_mode', 'start_app'))
+    if home['start_mode'] == 'app' and (changed or 'start_page' in body):
+        name = home['start_app']
+        if 'start_page' in body:
+            nodeapps.set_page(name, body['start_page'])
+        nodeapps.url(name)  # refuses an app that does not exist or has no page
+        nodeapps.set_autostart(name, True)
+        if node_apps_enabled():
+            try:
+                nodeapps.start(name)
+            except nodeapps.AppError:
+                pass  # still being installed, starts afterwards
+    cfg.update(home)
+
+
 @app.route('/api/config', methods=['POST'])
 @require_auth
 def update_config():
     body = request.get_json(force=True, silent=True) or {}
     cfg = read_config()
-    for key in ('start_url', 'reset_time', 'screensaver_enabled', 'screensaver_timeout'):
+    set_home(cfg, body)
+    for key in ('reset_time', 'screensaver_enabled', 'screensaver_timeout'):
         if key in body:
             cfg[key] = body[key]
     write_config(cfg)
@@ -1064,7 +1221,7 @@ def apps_action(name, action):
         send_osc('goto', nodeapps.url(name))
     elif action == 'home':
         cfg = read_config()
-        cfg['start_url'] = nodeapps.url(name)
+        set_home(cfg, {'start_mode': 'app', 'start_app': name})
         write_config(cfg)
         restart_avakiosc_service()
     else:

@@ -211,7 +211,7 @@ The kiosk can run your own Node.js apps and Node-RED flows and show them in the 
      tar czf my-app.tgz --exclude=node_modules my-app/
      ```
      GitHub's "Download tar.gz" archives work too.
-2. Upload it in the WebAdmin. Optionally give it a name (default: the `name` from `package.json`, or the file name) and a port (default: the one of the package if it is free, otherwise the next free port from 3001).
+2. Upload it in the WebAdmin, or choose the folder of the project itself: the browser packs it, without `.git` and `node_modules`. Optionally give it a name (default: the `name` from `package.json`, or the file name) and a port (default: the one of the package if it is free, otherwise the next free port from 3001).
 3. AVAkiOSC installs and starts it:
    - Dependencies, dev dependencies included: `npm ci` if there is a `package-lock.json` (plain `npm install` if that lockfile is out of sync with `package.json`), otherwise `npm install`. Projects with a `pnpm-lock.yaml` or `yarn.lock` (or a `packageManager` field) are installed with pnpm or yarn through corepack, with npm as the fallback. Native addons are compiled for the device (node-gyp, against the runtime's own headers), and `github:`/`git+` dependencies work.
    - Then `npm run build` if the app has a `build` script.
@@ -219,7 +219,7 @@ The kiosk can run your own Node.js apps and Node-RED flows and show them in the 
    - Flows run in Node-RED 4.1.20 without its editor.
    - It then starts the app with `PORT=<port>` and `NODE_ENV=production`: the `start` script if there is one, otherwise the file named in `"main"`, `index.js`, `server.js` or `app.js`. An app with none of these is refused with a clear message (a static site needs a `start` script that serves it).
    - The app should listen on `process.env.PORT`. If it listens on a fixed port instead, the WebAdmin says so and **Show in kiosk** opens the port it really uses.
-4. Use **Show in kiosk** to open the app in the kiosk browser, or **Set as home** to make it the start URL. At boot, the kiosk waits up to `local_url_wait` seconds (default 60) for a `localhost` start URL to answer with its page before opening it.
+4. Use **Show in kiosk** to open the app in the kiosk browser, or **Load at start** to load it at every boot. The **Settings** card has the same choice (**Website** / **App**), where you can also enter the page of an app that has no dashboard. At boot, the kiosk waits up to `local_url_wait` seconds (default 60) for a `localhost` start URL to answer with its page before opening it.
 5. **Data** has the inputs and outputs of the app, other environment variables, and the page to show. Apps from an earlier version of AVAkiOSC need a **Reinstall** first.
 
 Uploading an app under an existing name replaces its code but keeps its port and autostart setting. If the new version fails to install or build, the previous version is put back and keeps running, and the error is shown next to the app. Each app has a **Log** with npm's output and the app's stdout/stderr, plus Start/Stop/Restart, **Reinstall** (runs npm again) and **Delete**.

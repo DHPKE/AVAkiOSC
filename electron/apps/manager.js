@@ -513,12 +513,17 @@ function toName (text) {
   return String(text || '').split('/').pop().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+/, '').slice(0, 40).replace(/[-_]+$/, '') || 'app'
 }
 
-function isFree (port) {
-  return new Promise((resolve) => {
-    const server = net.createServer()
-    server.once('error', () => resolve(false))
-    server.listen(port, () => server.close(() => resolve(true)))
-  })
+async function isFree (port) {
+  // Windows lets a program listen on all addresses while another one has the port on 0.0.0.0, and that one gets the requests
+  for (const host of ['0.0.0.0', undefined]) {
+    const isHostFree = await new Promise((resolve) => {
+      const server = net.createServer()
+      server.once('error', () => resolve(false))
+      server.listen(port, host, () => server.close(() => resolve(true)))
+    })
+    if (!isHostFree) return false
+  }
+  return true
 }
 
 function readTail (file, length = LOG_TAIL) {

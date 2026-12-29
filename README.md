@@ -115,7 +115,7 @@ Protected by HTTP Basic Auth — default credentials: `admin` / `changeme`.
 | **Status** | Live view of current URL, active state, auto-reset timer |
 | **Find this device** | mDNS hostname and copy buttons for OSC port, UDP port, web admin URL |
 | **Navigate** | Type any URL and press Go, or use Reload / Home / Stop / Clear Cache |
-| **Settings** | Change home URL, auto-reset timer, mDNS device name (saved to disk) |
+| **Settings** | Choose what loads at the start (a website or an app), auto-reset timer, mDNS device name (saved to disk) |
 | **Apps** | Upload Node.js apps and Node-RED flows, show them on the kiosk, see their log and data |
 
 ---
@@ -125,8 +125,8 @@ Protected by HTTP Basic Auth — default credentials: `admin` / `changeme`.
 AVAkiOSC runs your own apps on the kiosk and shows their pages, on macOS, Windows and Linux. It takes the same projects as [BrightSign Pack](https://github.com/DHPKE/BrightsignApp), and its packages and backups too. The installers include Node.js 24, so nothing else has to be installed.
 
 1. Open the web admin panel and press **Switch on** in the **Apps** card. It is off at first.
-2. Choose a file, or paste flows from the clipboard, and press **Upload**.
-3. Press **Show on kiosk**, or **Set as home** to show it after every start.
+2. Choose a file or a folder, or paste flows from the clipboard, and press **Upload**.
+3. Press **Show on kiosk** to show it now, or **Load at start** to show it after every start. The same choice is in the **Settings** card: **Load at start: Website / App**.
 
 | Upload | What happens |
 |---|---|
@@ -139,6 +139,7 @@ AVAkiOSC runs your own apps on the kiosk and shows their pages, on macOS, Window
 Good to know:
 
 - **Node-RED has no editor on the kiosk.** Change the flows on your computer and upload them again.
+- **Folders:** the browser packs a folder before it uploads it. It leaves out `.git`, and `node_modules` of projects, so npm installs the modules again. For a kiosk without internet, upload a `.zip` or `.tgz` with `node_modules` instead.
 - **Port:** the app gets a free one as `PORT`, a package keeps its own if it is free. If an app ignores `PORT`, AVAkiOSC finds out where it listens.
 - **Page:** a Node-RED dashboard is found automatically. Enter another page under **Data**. While the app starts, the kiosk says so, and loads the page as soon as it is there.
 - **Updates:** upload an app with the same name. The old version runs until the new one is installed, and stays if that fails. Files that the app wrote into its own folder are lost.
@@ -243,13 +244,15 @@ If none is found, built-in defaults are used.
 ### Full config reference
 
 ```yaml
-# URL to load on startup and after auto-reset
+# What to load on startup and after auto-reset: website (start_url) or app (start_app)
+start_mode: website
 start_url: "https://example.com"
+start_app: ""            # name of an uploaded app
 
 # Enable full-screen kiosk mode (false = windowed, useful for development)
 kiosk: true
 
-# Automatically load start_url after this many seconds of inactivity (0 = disabled)
+# Automatically load the website or app again after this many seconds of inactivity (0 = disabled)
 reset_time: 3600
 
 # mDNS device name — shown in OSC browser and web admin

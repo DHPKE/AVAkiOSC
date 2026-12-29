@@ -26,6 +26,9 @@ after(async () => {
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
 })
 
+// WSL can share the ports of Windows, and they stay in use for a while
+const FIRST_PORT = process.platform === 'win32' ? 38200 : 38600
+
 let count = 0
 function createDir () {
   const dir = path.join(root, String(++count))
@@ -94,7 +97,7 @@ const get = (url) => fetch(url).then((r) => r.text()).catch(() => '')
 async function install (manager, files, options = {}) {
   const fileName = options.fileName || 'demo.zip'
   // The tests run at the same time, so each has a port of its own
-  const port = manager.names().length ? undefined : 38200 + ++count
+  const port = manager.names().length ? undefined : FIRST_PORT + ++count
   const result = await manager.upload(save(Buffer.isBuffer(files) ? files : zip(files), fileName), { fileName, port, ...options })
   await until(() => !manager.readMeta(result.name).installing, 'installation')
   return result
@@ -227,6 +230,8 @@ describe('apps', { concurrency: 6 }, () => {
     await until(async () => await get(url) === 'undefined', 'first page')
     manager.setInputs(name, [{ name: 'PLACE', value: 'Bar' }])
     await until(async () => await get(url) === 'Bar', 'restart')
+    // systemd would not start it again after another code, and here it would count as a crash
+    assert.match(fs.readFileSync(manager.file(name, '.log'), 'utf8'), /ended \(exit 75\), starts again in 0 s/)
   })
 
   test('finds the page of an app that ignores PORT', async () => {
@@ -251,14 +256,14 @@ describe('apps', { concurrency: 6 }, () => {
 
   test('keeps the version that works when an update fails, and its port', async () => {
     const manager = createManager()
-    const first = await install(manager, { 'package.json': '{"name":"demo"}', 'index.js': SERVER }, { port: 38123 })
-    assert.equal(first.port, 38123)
+    const first = await install(manager, { 'package.json': '{"name":"demo"}', 'index.js': SERVER }, { port: FIRST_PORT - 77 })
+    assert.equal(first.port, FIRST_PORT - 77)
     await install(manager, { 'package.json': '{"name":"demo"}', 'readme.md': '' })
     assert.match(manager.list()[0].error, /Update failed: No way to start.*previous version stays/)
-    await until(async () => (await get('http://localhost:38123/')).startsWith('hello'), 'old version')
+    await until(async () => (await get(`http://localhost:${FIRST_PORT - 77}/`)).startsWith('hello'), 'old version')
     const again = await install(manager, { 'package.json': '{"name":"demo"}', 'index.js': SERVER.replace('hello', 'new') })
-    assert.deepEqual([again.port, again.replaced], [38123, true])
-    await until(async () => (await get('http://localhost:38123/')).startsWith('new'), 'new version')
+    assert.deepEqual([again.port, again.replaced], [FIRST_PORT - 77, true])
+    await until(async () => (await get(`http://localhost:${FIRST_PORT - 77}/`)).startsWith('new'), 'new version')
     assert.equal(fs.readdirSync(manager.versions).length, 1)
     await manager.delete('demo')
     assert.deepEqual([manager.names(), fs.readdirSync(manager.versions), fs.readdirSync(manager.state)], [[], [], []])
@@ -343,6 +348,41 @@ describe('apps', { concurrency: 6 }, () => {
       manager.upload(save("setInterval(() => {}, 1000)", `${name}.js`), { fileName: `${name}.js` })))
     assert.equal(new Set(results.map((r) => r.port)).size, 3)
     await until(() => manager.names().every((n) => !manager.readMeta(n).installing), 'installation')
+  })
+
+  test('does not choose a port that another program has on IPv4', async () => {
+    const server = http.createServer().listen(0, '0.0.0.0')
+    await once(server, 'listening')
+    const { port } = server.address()
+    const chosen = await createManager().pickPort('demo', undefined, undefined, port)
+    server.close()
+    assert.notEqual(chosen, port)
+  })
+
+  test('both web admins pack a folder so that it can be opened', async () => {
+    const pages = [
+      fs.readFileSync(path.join(__dirname, '../electron/webadmin/index.html'), 'utf8'),
+      fs.readFileSync(path.join(__dirname, '../app/webadmin.py'), 'utf8').replaceAll('\\\\', '\\') // is in a Python string
+    ].map((text) => /  function packFolder[^]*?\n  }\r?\n/.exec(text)[0].replaceAll('\r', ''))
+    assert.equal(pages[0], pages[1])
+    const packFolder = new Function(`${pages[0]}; return packFolder`)()
+    const pack = async (files) => {
+      const list = Object.entries(files).map(([name, text]) => Object.defineProperty(new File([text], path.basename(name)), 'webkitRelativePath', { value: `Mein Projekt/${name}` }))
+      const file = packFolder(list)
+      return open(Buffer.from(await file.arrayBuffer()), file.name)
+    }
+    const long = `public/${'long-folder-name/'.repeat(9)}page.html`
+    const { spec, app } = await pack({
+      'package.json': '{"scripts":{"start":"node index.js"}}', 'index.js': 'x'.repeat(512), 'public/Übersicht 1.html': 'ü', [long]: 'long', empty: '',
+      '.config.json': '{}', '.git/HEAD': 'x', 'node_modules/a/index.js': 'x'
+    })
+    assert.deepEqual([spec.kind, spec.name, spec.prebuilt], ['node', 'Mein Projekt', ''])
+    assert.deepEqual(fs.readdirSync(app).sort(), ['.config.json', 'empty', 'index.js', 'package.json', 'public'])
+    assert.equal(fs.readFileSync(path.join(app, 'index.js'), 'utf8').length, 512)
+    assert.equal(fs.readFileSync(path.join(app, 'public/Übersicht 1.html'), 'utf8'), 'ü')
+    assert.equal(fs.readFileSync(path.join(app, long), 'utf8'), 'long')
+    assert.equal((await pack({ 'flows.json': '[{"id":"1","type":"tab"}]' })).spec.kind, 'node-red')
+    assert.equal((await pack({ 'index.js': '', 'node_modules/a/index.js': '' })).spec.prebuilt, 'modules')
   })
 
   test('data files are not flows, and Node-RED folders keep their own names', () => {
