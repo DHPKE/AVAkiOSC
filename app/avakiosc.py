@@ -175,6 +175,8 @@ def _launch_browser(target_url=None):
         url=url_token
     )
     cmd = [part.replace(url_token, url or '') for part in shlex.split(template)]
+    if 'chrom' in os.path.basename(cmd[0]) and '--hide-scrollbars' not in cmd:
+        cmd.insert(1, '--hide-scrollbars')  # would be a grey bar on the kiosk; pages still scroll by touch, wheel and keys
     
     logger.info(f"Launching: {cmd}")
     # Output is discarded: an unread PIPE fills up and eventually blocks the browser.

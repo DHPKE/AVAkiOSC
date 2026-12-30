@@ -511,7 +511,7 @@ setup_app() {
     apt_install ${NODE_PACKAGES}
     sudo -u "${SERVICE_USER}" -H env NODE_MAJOR="${NODE_MAJOR}" NODE_PREFIX=/opt/avakiosc/node \
       bash /opt/avakiosc/app/install-node.sh \
-      || echo "WARNING: Node.js install failed; retry later from the WebAdmin (Node.js Apps card)."
+      || echo "WARNING: Node.js install failed; retry later from the WebAdmin (Apps page)."
   fi
   put /etc/profile.d/avakiosc-node.sh 0644 <<'NODEPATH'
 # node / npm / npx from the AVAkiOSC Node.js runtime

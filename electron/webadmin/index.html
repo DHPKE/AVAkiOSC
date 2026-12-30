@@ -1,627 +1,365 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
+  <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AVAkiOSC Admin</title>
+  <title>AVAkiOSC</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b6a63'/%3E%3Cg fill='%23fff' stroke='%23fff' stroke-width='2'%3E%3Cpath d='M16 16L7 7M16 16l5-10M16 16l11-2M16 16l7 9M16 16l-6 8'/%3E%3Crect x='9' y='11' width='14' height='10' rx='2'/%3E%3Ccircle cx='7' cy='7' r='1.6'/%3E%3Ccircle cx='21' cy='6' r='1'/%3E%3Ccircle cx='27' cy='14' r='1'/%3E%3Ccircle cx='23' cy='25' r='1.6'/%3E%3Ccircle cx='10' cy='24' r='1'/%3E%3C/g%3E%3Cpath d='M14 13v6l5-3z' fill='%230b6a63'/%3E%3C/svg%3E">
   <style>
-    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-
+    /*
+     * The look of AvaScan: dark, after Apple's Human Interface Guidelines, with a source-list sidebar and a title bar.
+     * The same in both web admins: electron/webadmin/index.html and app/webadmin.py (a test compares them).
+     */
     :root {
-      --bg:       #0d1117;
-      --surface:  #161b22;
-      --border:   #253040;
-      --accent:   #128FCF;
-      --accent2:  #4bb8f0;
-      --danger:   #f87171;
-      --text:     #e5e7eb;
-      --muted:    #7d9ab5;
-      --radius:   10px;
+      color-scheme: dark;
+      --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", Inter, Ubuntu, system-ui, sans-serif;
+      --mono: "SF Mono", ui-monospace, Menlo, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+      /* Fills carry white text; the lighter blue and red are for text on dark */
+      --blue: #0071e3; --blue-text: #6cb6ff; --green: #30d158; --orange: #ff9f0a; --red: #d70015; --red-text: #ff6961;
+      --label: rgba(255, 255, 255, .88); --label-secondary: rgba(235, 235, 245, .65); --mark: rgba(235, 235, 245, .35);
+      --separator: rgba(255, 255, 255, .08); --fill: rgba(120, 120, 128, .24); --fill-secondary: rgba(120, 120, 128, .16); --fill-hover: rgba(255, 255, 255, .05);
+      --bg-window: #1c1c1e; --bg-sidebar: #232325; --bg-elevated: #2c2c2e; --bg-control: #3a3a3c;
+      --radius: 10px; --toolbar-height: 52px; --sidebar-width: 232px;
     }
-
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    [hidden] { display: none !important; }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      min-height: 100vh;
-      padding: 0 0 40px;
+      display: grid; grid-template-columns: var(--sidebar-width) minmax(0, 1fr); height: 100vh; height: 100dvh; overflow: hidden;
+      background: var(--bg-window); color: var(--label); font: 13px/1.4 var(--font); -webkit-font-smoothing: antialiased;
     }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { border: 0; background: none; }
+    a { color: var(--blue-text); }
+    code, .mono { font-family: var(--mono); font-size: 12px; }
+    ::placeholder { color: var(--label-secondary); opacity: 1; }
+    :focus-visible { outline: 2px solid var(--blue-text); outline-offset: 1px; }
+    .symbol { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
-    header {
-      background: var(--surface);
-      border-bottom: 1px solid var(--border);
-      padding: 18px 28px;
-      display: flex;
-      align-items: center;
-      gap: 16px;
-    }
-    header h1 {
-      font-size: 1.25rem;
-      font-weight: 700;
-      color: var(--accent);
-      letter-spacing: -0.5px;
-    }
-    header .dot {
-      width: 10px; height: 10px;
-      border-radius: 50%;
-      background: var(--muted);
-      flex-shrink: 0;
-      transition: background 0.3s;
-    }
-    header .dot.active { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
-    header .status-text { font-size: 0.85rem; color: var(--muted); }
-    header .spacer { flex: 1; }
-    header .hostname {
-      font-size: 0.85rem;
-      color: var(--accent2);
-      font-family: 'SF Mono', 'Fira Code', monospace;
-    }
+    /* Sidebar */
+    .sidebar { display: flex; flex-direction: column; min-height: 0; background: var(--bg-sidebar); border-right: 1px solid rgba(0, 0, 0, .5); }
+    .brand { display: flex; align-items: center; gap: 8px; flex: none; height: var(--toolbar-height); padding: 0 16px; font-size: 14px; font-weight: 600; letter-spacing: -.01em; }
+    .brand svg { width: 22px; height: 22px; }
+    .source-list { flex: 1; overflow-y: auto; padding: 0 10px 12px; }
+    .source-list h2 { margin: 10px 0 2px; padding: 3px 8px; color: var(--label-secondary); font-size: 11px; font-weight: 600; }
+    .source-list a { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border-radius: 6px; color: inherit; text-decoration: none; }
+    .source-list a:hover { background: var(--fill-hover); }
+    .source-list a[aria-current] { background: var(--fill); }
+    .source-list a:focus-visible { outline-offset: -2px; }
+    .source-list .symbol { color: var(--blue-text); }
+    .sidebar-footer { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--separator); color: var(--label-secondary); font-size: 11px; }
+    .dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--mark); }
+    .dot.active { background: var(--green); }
 
-    main {
-      max-width: 1100px;
-      margin: 28px auto;
-      padding: 0 20px;
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-      gap: 20px;
-    }
+    /* Title bar */
+    main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+    .toolbar { display: flex; align-items: center; gap: 10px; flex: none; height: var(--toolbar-height); padding: 0 20px; border-bottom: 1px solid var(--separator); }
+    .toolbar h1 { font-size: 15px; font-weight: 600; white-space: nowrap; }
+    .subtitle { color: var(--label-secondary); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .nav-toggle, .nav-backdrop { display: none; }
 
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 22px 24px;
-    }
-    .card.wide { grid-column: 1 / -1; }
+    /* A page: groups of rows with the name on the left and the control on the right */
+    .view { flex: 1; overflow: auto; min-height: 0; padding: 20px 20px 72px; }
+    .view > section { max-width: 820px; }
+    .view h3 { margin: 20px 16px 6px; color: var(--label-secondary); font-size: 12px; font-weight: 600; }
+    .view section > h3:first-child { margin-top: 0; }
+    .group { border-radius: var(--radius); background: var(--bg-elevated); }
+    .group > * + *, .part > * + * { border-top: 1px solid var(--separator); }
+    .row { display: flex; align-items: center; gap: 6px 16px; min-height: 42px; padding: 6px 16px; }
+    .row > :first-child { flex: 1 1 180px; min-width: 0; font-weight: 500; }
+    .row small, .note { display: block; color: var(--label-secondary); font-size: 11px; font-weight: 400; }
+    .row > .value { flex: 0 1 auto; min-width: 0; text-align: right; overflow-wrap: anywhere; color: var(--label-secondary); }
+    .row > .control { flex: 0 1 380px; min-width: 0; display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+    .note { padding: 6px 16px 0; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .group > .actions { padding: 8px 16px; }
+    .save { margin-top: 12px; justify-content: flex-end; }
+    .muted { color: var(--label-secondary); font-size: 12px; }
 
-    .card h2 {
-      font-size: 0.7rem;
-      font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 1px;
-      color: var(--muted);
-      margin-bottom: 16px;
-    }
+    /* Controls */
+    .btn { height: 28px; padding: 0 14px; border-radius: 7px; background: var(--bg-control); font-weight: 500; white-space: nowrap; }
+    .btn:hover { background: #48484a; }
+    .btn-primary { background: var(--blue); color: white; }
+    .btn-primary:hover { background: #0068d1; }
+    .btn-danger { color: var(--red-text); }
+    .btn-danger:hover { background: var(--red); color: white; }
+    .btn:disabled { background: var(--fill-secondary); color: var(--label-secondary); opacity: .7; }
+    .icon-button { place-items: center; width: 30px; height: 28px; flex: none; border-radius: 7px; color: var(--label-secondary); }
+    .icon-button:hover { background: var(--fill-secondary); color: var(--label); }
+    .end { margin-left: auto; }
+    input:not([type=checkbox]):not([type=radio]), select, textarea { width: 100%; min-width: 0; height: 28px; padding: 0 8px; border: 0; border-radius: 6px; background: var(--fill); }
+    select option { background: var(--bg-elevated); }
+    input[type=file] { padding: 2px; }
+    input[type=file]::file-selector-button { height: 24px; margin-right: 8px; padding: 0 10px; border: 0; border-radius: 5px; background: var(--bg-control); color: inherit; font: inherit; font-weight: 500; }
+    input[type=number].short { width: 100px; flex: none; }
+    input[type=time] { width: 100px !important; flex: none; }
+    textarea { height: 90px !important; padding: 6px 8px !important; resize: vertical; font: 12px var(--mono); }
+    .switch { appearance: none; flex: none; position: relative; width: 38px; height: 22px; border-radius: 11px; background: var(--fill); transition: background .2s; }
+    .switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: white; transition: transform .2s; }
+    .switch:checked { background: var(--green); }
+    .switch:checked::after { transform: translateX(16px); }
+    .switch:disabled { opacity: .5; }
+    .segments { display: inline-flex; gap: 2px; flex: none; padding: 2px; border-radius: 8px; background: var(--fill-secondary); }
+    .segments label { position: relative; }
+    .segments input { position: absolute; inset: 0; opacity: 0; }
+    .segments span, .seg { display: flex; align-items: center; height: 26px; padding: 0 14px; border-radius: 6px; color: var(--label-secondary); font-weight: 500; }
+    .segments span:hover, .seg:hover { color: var(--label); }
+    .segments input:checked + span, .seg.active { background: #636366; color: var(--label); }
+    .segments input:focus-visible + span { outline: 2px solid var(--blue-text); }
 
-    /* Connection card */
-    .mdns-name {
-      font-size: 1.5rem;
-      font-weight: 700;
-      color: var(--accent);
-      font-family: 'SF Mono', 'Fira Code', monospace;
-      margin-bottom: 16px;
-      word-break: break-all;
-    }
-    .addr-table { width: 100%; border-collapse: collapse; }
-    .addr-table td {
-      padding: 6px 8px;
-      font-size: 0.85rem;
-      border-bottom: 1px solid var(--border);
-    }
-    .addr-table td:first-child { color: var(--muted); width: 90px; }
-    .addr-table td:last-child { font-family: 'SF Mono', 'Fira Code', monospace; }
-    .addr-table tr:last-child td { border-bottom: none; }
-    .addr-table .copy-btn {
-      float: right;
-      background: none;
-      border: 1px solid var(--border);
-      color: var(--muted);
-      padding: 1px 7px;
-      border-radius: 4px;
-      font-size: 0.72rem;
-      cursor: pointer;
-    }
-    .addr-table .copy-btn:hover { color: var(--accent); border-color: var(--accent); }
-    .ip-row { margin-top: 12px; font-size: 0.8rem; color: var(--muted); }
-    .ip-row span { color: var(--text); font-family: 'SF Mono', 'Fira Code', monospace; }
+    /* Schedules */
+    .days { display: flex; flex-wrap: wrap; gap: 4px; }
+    .day { min-width: 38px; height: 26px; border-radius: 6px; background: var(--fill); color: var(--label-secondary); }
+    .day[aria-pressed=true] { background: var(--blue); color: white; font-weight: 600; }
 
-    /* Status card */
-    .status-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 6px 14px;
-      border-radius: 20px;
-      font-size: 0.82rem;
-      font-weight: 600;
-      margin-bottom: 14px;
-      background: rgba(107,114,128,0.15);
-      color: var(--muted);
-      border: 1px solid var(--border);
-    }
-    .status-badge.active {
-      background: rgba(52,211,153,0.1);
-      color: var(--accent);
-      border-color: rgba(52,211,153,0.3);
-    }
-    .status-badge .led {
-      width: 7px; height: 7px;
-      border-radius: 50%;
-      background: currentColor;
-    }
-    .current-url {
-      font-size: 0.83rem;
-      color: var(--muted);
-      word-break: break-all;
-      margin-bottom: 4px;
-    }
-    .current-url strong { color: var(--text); font-weight: 400; }
+    /* Apps */
+    summary { padding: 11px 16px; font-weight: 500; }
+    details > .part { border-top: 1px solid var(--separator); }
+    .app { padding: 12px 16px; }
+    .app-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 8px; }
+    .app-head strong { font-size: 13px; font-weight: 600; }
+    .pill { padding: 0 8px; border-radius: 10px; background: var(--fill-secondary); color: var(--label-secondary); font-size: 11px; }
+    .pill.ok { background: var(--green); color: black; }
+    .pill.warn { background: var(--orange); color: black; }
+    .pill.bad { background: var(--red); color: white; }
+    .app-err, .app-note { margin-bottom: 8px; color: var(--orange); font-size: 12px; overflow-wrap: anywhere; }
+    .app-err { color: var(--red-text); }
+    .app-panel { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--separator); }
+    .view .app-panel h3 { margin: 14px 0 6px; }
+    .view .app-panel h3:first-child { margin-top: 0; }
+    .data-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+    .field label { display: block; margin-bottom: 3px; }
+    .field label, .field small { color: var(--label-secondary); font-size: 12px; }
+    .log-box { max-height: 320px; margin: 8px 0; padding: 8px 12px; overflow: auto; border-radius: var(--radius); background: var(--bg-elevated); font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+    .app .log-box { background: var(--bg-window); }
+    .outputs { width: 100%; border-collapse: collapse; }
+    .outputs td { height: 28px; padding: 4px 8px 4px 0; border-top: 1px solid var(--separator); overflow-wrap: anywhere; }
 
-    /* Navigate card */
-    .url-row {
-      display: flex;
-      gap: 8px;
-      margin-bottom: 12px;
-    }
-    input[type="url"], input[type="text"], input[type="number"] {
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      color: var(--text);
-      padding: 9px 12px;
-      font-size: 0.88rem;
-      width: 100%;
-      outline: none;
-      transition: border-color 0.2s;
-    }
-    input:focus { border-color: var(--accent2); }
-    .btn {
-      padding: 9px 18px;
-      border-radius: 6px;
-      border: none;
-      font-size: 0.88rem;
-      font-weight: 600;
-      cursor: pointer;
-      white-space: nowrap;
-      transition: opacity 0.15s;
-    }
-    .btn:hover { opacity: 0.85; }
-    .btn-primary   { background: var(--accent);  color: #111; }
-    .btn-secondary { background: var(--border);  color: var(--text); }
-    .btn-danger    { background: rgba(248,113,113,0.15); color: var(--danger); border: 1px solid rgba(248,113,113,0.3); }
+    /* Commands */
+    .command { padding: 8px 16px; }
+    .command strong { font-weight: 500; }
+    .lines { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .copy { display: inline-flex; align-items: center; gap: 10px; max-width: 100%; min-height: 28px; padding: 3px 10px; border-radius: 6px; background: var(--fill); text-align: left; }
+    .copy:hover { background: var(--bg-control); }
+    .copy code { overflow-wrap: anywhere; }
+    .copy span { color: var(--label-secondary); font-size: 11px; white-space: nowrap; }
+    .copy .symbol { width: 14px; height: 14px; color: var(--blue-text); }
 
-    .action-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
-      gap: 8px;
-    }
-
-    /* Settings card */
-    .field { margin-bottom: 14px; }
-    .field label {
-      display: block;
-      font-size: 0.78rem;
-      color: var(--muted);
-      margin-bottom: 5px;
-    }
-
-    /* Toast */
     #toast {
-      position: fixed;
-      bottom: 24px;
-      left: 50%;
-      transform: translateX(-50%) translateY(20px);
-      background: #1a1a2e;
-      border: 1px solid var(--accent);
-      color: var(--accent);
-      padding: 10px 24px;
-      border-radius: 24px;
-      font-size: 0.85rem;
-      font-weight: 500;
-      pointer-events: none;
-      opacity: 0;
-      transition: opacity 0.25s, transform 0.25s;
-      z-index: 999;
+      position: fixed; bottom: 20px; left: 50%; z-index: 9; width: max-content; max-width: min(560px, calc(100vw - 32px)); padding: 10px 16px; transform: translateX(-50%);
+      border: 1px solid rgba(255, 255, 255, .1); border-radius: var(--radius); background: var(--bg-control); box-shadow: 0 8px 30px rgba(0, 0, 0, .45); opacity: 0; visibility: hidden; transition: opacity .2s, visibility .2s;
     }
-    #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+    #toast.show { opacity: 1; visibility: visible; }
+    #toast.error { background: var(--red); color: white; }
 
-    /* Toggle switch */
-    .toggle-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 11px 0;
-      border-bottom: 1px solid var(--border);
-      gap: 12px;
-    }
-    .toggle-row:last-child { border-bottom: none; }
-    .toggle-label { display: flex; flex-direction: column; gap: 3px; flex: 1; }
-    .toggle-label span { font-size: 0.88rem; color: var(--text); }
-    .toggle-label small { font-size: 0.74rem; color: var(--muted); }
-    .switch { position: relative; display: inline-block; width: 42px; height: 24px; flex-shrink: 0; }
-    .switch input { opacity: 0; width: 0; height: 0; position: absolute; }
-    .switch .knob {
-      position: absolute; inset: 0;
-      background: var(--border);
-      border-radius: 24px;
-      cursor: pointer;
-      transition: background 0.2s;
-    }
-    .switch .knob::before {
-      content: '';
-      position: absolute;
-      height: 18px; width: 18px;
-      left: 3px; top: 3px;
-      background: var(--muted);
-      border-radius: 50%;
-      transition: transform 0.2s, background 0.2s;
-    }
-    .switch input:checked + .knob { background: rgba(52,211,153,0.25); }
-    .switch input:checked + .knob::before { transform: translateX(18px); background: var(--accent); }
-    .toggle-row.warn .switch input:checked + .knob { background: rgba(251,191,36,0.18); }
-    .toggle-row.warn .switch input:checked + .knob::before { background: #fbbf24; }
+    ::-webkit-scrollbar { width: 10px; height: 10px; }
+    ::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 5px; background: rgba(255, 255, 255, .2) padding-box; }
+    ::-webkit-scrollbar-corner { background: transparent; }
 
-    /* Network card */
-    .net-row { display:flex; align-items:center; gap:12px; margin-bottom:10px; }
-    .net-row label { width:120px; font-size:0.85rem; color:var(--muted); flex-shrink:0; }
-    .net-row input, .net-row select {
-      flex:1; background:var(--bg); border:1px solid var(--border);
-      color:var(--text); padding:7px 10px; border-radius:6px; font-size:0.9rem;
+    /* Narrow windows: the sidebar slides in */
+    @media (max-width: 900px) {
+      body { grid-template-columns: minmax(0, 1fr); }
+      .toolbar { padding: 0 10px; }
+      .nav-toggle { display: grid; }
+      .sidebar { position: fixed; z-index: 5; inset: 0 auto 0 0; width: min(280px, 85vw); visibility: hidden; transform: translateX(-100%); transition: transform .2s ease, visibility .2s; }
+      .nav-open .sidebar { visibility: visible; transform: none; box-shadow: 0 8px 30px rgba(0, 0, 0, .45); }
+      .nav-open .nav-backdrop { display: block; position: fixed; z-index: 4; inset: 0; background: rgba(0, 0, 0, .4); }
     }
-    .net-row input:focus, .net-row select:focus { outline:none; border-color:var(--accent); }
-    .net-addr-row { display:flex; align-items:center; gap:6px; flex:1; }
-    .net-addr-row span { color:var(--muted); font-weight:600; }
-    .net-prefix { width:64px !important; flex:none !important; }
-    .seg-ctrl { display:flex; border:1px solid var(--border); border-radius:6px; overflow:hidden; }
-    .seg { background:none; border:none; color:var(--muted); padding:6px 20px; cursor:pointer; font-size:0.85rem; }
-    .seg.active { background:var(--accent); color:#111; font-weight:600; }
-    .net-hint { margin-top:10px; font-size:0.8rem; color:var(--muted); min-height:1.2em; }
-
-    /* Scheduler card */
-    .sched-list { margin-bottom:14px; }
-    .sched-entry {
-      background: var(--bg); border:1px solid var(--border); border-radius:8px;
-      padding:12px 14px; margin-bottom:8px;
+    /* Phones: the control below its name */
+    @media (max-width: 640px) {
+      .view { padding: 12px 12px 72px; }
+      .row { flex-wrap: wrap; }
+      .row:has(> .value) { flex-wrap: nowrap; }
+      .row:has(> .value) > :first-child { flex-basis: 90px; }
+      .row > .control { flex: 1 1 100%; justify-content: flex-start; }
     }
-    .sched-entry-header {
-      display:flex; align-items:center; gap:10px; margin-bottom:10px;
+    @media (pointer: coarse) {
+      .btn, .copy, .day, .segments span, .seg, .source-list a, input:not([type=checkbox]):not([type=radio]), select { height: auto; min-height: 40px; }
+      input[type=file]::file-selector-button { height: 34px; }
+      .icon-button { width: 40px; height: 40px; }
+      input, select, textarea { font-size: 16px !important; } /* smaller text makes iOS zoom in on focus */
     }
-    .sched-entry-header .sched-idx {
-      font-size:0.72rem; color:var(--muted); text-transform:uppercase;
-      letter-spacing:.5px; flex:1;
-    }
-    .sched-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px; }
-    .sched-row label { font-size:0.78rem; color:var(--muted); width:64px; flex-shrink:0; }
-    .sched-row input[type="time"], .sched-row select {
-      background:var(--bg); border:1px solid var(--border);
-      color:var(--text); padding:6px 10px; border-radius:6px; font-size:0.88rem;
-    }
-    .sched-row input[type="time"]:focus, .sched-row select:focus { outline:none; border-color:var(--accent2); }
-    .day-pills { display:flex; gap:4px; flex-wrap:wrap; }
-    .day-pill {
-      background:var(--border); color:var(--muted); border:none;
-      border-radius:4px; padding:4px 9px; font-size:0.78rem; cursor:pointer;
-    }
-    .day-pill.on { background:var(--accent2); color:#111; font-weight:600; }
-    .btn-del { background:none; border:1px solid rgba(248,113,113,0.3);
-      color:var(--danger); border-radius:5px; padding:3px 10px;
-      font-size:0.75rem; cursor:pointer; }
-    .btn-del:hover { background:rgba(248,113,113,0.1); }
-    .sched-empty { color:var(--muted); font-size:0.85rem; padding:8px 0; }
-    .ntp-row { display:flex; align-items:center; gap:8px; margin-top:14px; }
-    .ntp-row label { font-size:0.78rem; color:var(--muted); white-space:nowrap; }
-    .ntp-row input { flex:1; }
-    .ntp-row .btn { flex-shrink:0; }
-
-    .start-switch { display:grid; grid-template-columns:1fr 1fr; border:1px solid var(--border); border-radius:6px; overflow:hidden; }
-    .start-switch label { margin:0; cursor:pointer; }
-    .start-switch input { position:absolute; opacity:0; width:auto; }
-    .start-switch span { display:block; padding:9px; text-align:center; font-size:0.88rem; color:var(--muted); background:var(--bg); }
-    .start-switch input:checked + span { background:var(--accent); color:#fff; font-weight:600; }
-    .start-switch input:focus-visible + span { outline:2px solid var(--accent2); outline-offset:-2px; }
-
-    /* Apps card */
-    .muted { color:var(--muted); font-size:0.82rem; }
-    .btn:disabled { opacity:0.35; cursor:default; }
-    .btn-sm { padding:5px 11px; font-size:0.78rem; }
-    .btn-row { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
-    .app-form { display:grid; grid-template-columns:2fr 1fr 110px auto; gap:10px; align-items:end; margin:14px 0 10px; }
-    .app-form .field { margin:0; }
-    @media (max-width: 760px) { .app-form { grid-template-columns:1fr; } }
-    .card select, .card textarea, input[type="password"], input[type="file"] {
-      background:var(--bg); border:1px solid var(--border); border-radius:6px;
-      color:var(--text); padding:8px 12px; font-size:0.88rem; width:100%; outline:none;
-    }
-    .card textarea { font-family:monospace; min-height:90px; resize:vertical; margin-top:8px; }
-    .app { border:1px solid var(--border); border-radius:8px; background:var(--bg); padding:14px 16px; margin-top:10px; }
-    .app-head { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-bottom:10px; }
-    .app-head strong { font-size:1rem; }
-    .pill { border:1px solid var(--border); border-radius:12px; padding:1px 10px; font-size:0.74rem; color:var(--muted); }
-    .pill.ok { color:#34d399; border-color:#34d39966; }
-    .pill.warn { color:#fbbf24; border-color:#fbbf2466; }
-    .pill.bad { color:var(--danger); border-color:#f8717166; }
-    .app-err { color:var(--danger); font-size:0.82rem; margin-bottom:8px; }
-    .app-note { color:#fbbf24; font-size:0.82rem; margin-bottom:8px; }
-    .app-panel { border-top:1px solid var(--border); margin-top:14px; padding-top:14px; }
-    .app-panel h3 { font-size:0.8rem; color:var(--muted); margin:14px 0 8px; font-weight:600; }
-    .app-panel h3:first-child { margin-top:0; }
-    .data-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; }
-    .data-grid .field { margin:0; }
-    .data-grid small { color:var(--muted); font-size:0.74rem; }
-    .log-box { background:#05080c; border-radius:6px; padding:12px; max-height:340px; overflow:auto;
-      font:0.76rem/1.5 ui-monospace,Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
-    .app-panel a, .app-head a { color:var(--accent2); font-size:0.82rem; }
+    @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
   </style>
 </head>
 <body>
 
-<header>
-  <img src="pke-logo.svg" alt="PKE" style="height:26px;width:auto;flex-shrink:0;">
-  <div style="width:1px;height:22px;background:var(--border);flex-shrink:0"></div>
-  <div class="dot" id="hdr-dot"></div>
-  <h1>AVAkiOSC</h1>
-  <span class="status-text" id="hdr-status">connecting…</span>
-  <div class="spacer"></div>
-  <span class="hostname" id="hdr-hostname"></span>
-</header>
+<aside class="sidebar" id="sidebar">
+  <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#0b6a63"/><g fill="#fff" stroke="#fff" stroke-width="2"><path d="M16 16L7 7M16 16l5-10M16 16l11-2M16 16l7 9M16 16l-6 8"/><rect x="9" y="11" width="14" height="10" rx="2"/><circle cx="7" cy="7" r="1.6"/><circle cx="21" cy="6" r="1"/><circle cx="27" cy="14" r="1"/><circle cx="23" cy="25" r="1.6"/><circle cx="10" cy="24" r="1"/></g><path d="M14 13v6l5-3z" fill="#0b6a63"/></svg>AVAkiOSC</div>
+  <nav class="source-list" aria-label="Pages">
+    <h2>Show</h2>
+    <a href="#kiosk"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>Kiosk</a>
+    <a href="#apps"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg>Apps</a>
+    <a href="#startup"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9M6.3 7a8 8 0 1 0 11.4 0"/></svg>Startup</a>
+    <a href="#schedule"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Schedule</a>
+    <h2>Device</h2>
+    <a href="#display"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"/></svg>Display and input</a>
+    <a href="#network"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18"/></svg>Network</a>
+    <a href="#system"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></svg>System</a>
+    <h2>Control</h2>
+    <a href="#commands"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6l5 6-5 6M12 18h8"/></svg>Commands</a>
+  </nav>
+  <footer class="sidebar-footer"><span class="dot" id="hdr-dot"></span><span id="hdr-status">connecting…</span></footer>
+</aside>
+<div class="nav-backdrop" onclick="toggleMenu(false)"></div>
 
 <main>
-
-  <!-- ── Connection card (full width) ───────────────────────────── -->
-  <div class="card wide">
-    <h2>Find this device on the network</h2>
-    <div class="mdns-name" id="mdns-hostname">—</div>
-    <table class="addr-table">
-      <tbody>
-        <tr>
-          <td>OSC (UDP)</td>
-          <td id="addr-osc">—
-            <button class="copy-btn" onclick="copy('addr-osc')">copy</button>
-          </td>
-        </tr>
-        <tr>
-          <td>UDP Text</td>
-          <td id="addr-udp">—
-            <button class="copy-btn" onclick="copy('addr-udp')">copy</button>
-          </td>
-        </tr>
-        <tr>
-          <td>Web Admin</td>
-          <td id="addr-web">—
-            <button class="copy-btn" onclick="copy('addr-web')">copy</button>
-          </td>
-        </tr>
-      </tbody>
-    </table>
-    <div class="ip-row">IP addresses: <span id="ip-list">—</span></div>
-  </div>
-
-  <!-- ── Status card ─────────────────────────────────────────────── -->
-  <div class="card">
-    <h2>Status</h2>
-    <div class="status-badge" id="status-badge">
-      <span class="led"></span>
-      <span id="status-label">Inactive</span>
+  <header class="toolbar">
+    <button class="icon-button nav-toggle" id="nav-toggle" aria-label="Pages" aria-controls="sidebar" aria-expanded="false" onclick="toggleMenu()"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+    <h1 id="view-title"></h1>
+    <span class="subtitle" id="hdr-hostname"></span>
+  </header>
+  <div class="view" id="view">
+  <section data-page="kiosk">
+    <div class="group">
+      <div class="row"><span>On screen now</span><span class="value" id="status-url">—</span></div>
+      <div class="row"><span>Start page</span><span class="value" id="status-home">—</span></div>
+      <div class="row"><span>Returns to the start page</span><span class="value" id="status-reset">—</span></div>
     </div>
-    <p class="current-url">URL: <strong id="status-url">—</strong></p>
-    <p class="current-url" style="margin-top:6px">Home: <strong id="status-home">—</strong></p>
-    <p class="current-url" style="margin-top:6px">Auto-reset: <strong id="status-reset">—</strong></p>
-  </div>
-
-  <!-- ── Navigate card ───────────────────────────────────────────── -->
-  <div class="card">
-    <h2>Navigate</h2>
-    <div class="url-row">
-      <input type="url" id="nav-url" placeholder="https://…" autocomplete="off">
-      <button class="btn btn-primary" onclick="sendNav()">Go</button>
-    </div>
-    <div class="action-grid">
-      <button class="btn btn-secondary" onclick="cmd('reload')">Reload</button>
-      <button class="btn btn-secondary" onclick="cmd('home')">Home</button>
-      <button class="btn btn-secondary" onclick="cmd('stop')">Stop</button>
-      <button class="btn btn-danger"    onclick="cmd('clear')">Clear Cache</button>
-    </div>
-  </div>
-
-  <!-- ── Reload Scheduler + NTP card ────────────────────────────── -->
-  <div class="card">
-    <h2>Reload Scheduler</h2>
-    <div class="sched-list" id="sched-list"><p class="sched-empty">No schedules yet.</p></div>
-    <button class="btn btn-secondary" style="width:100%;margin-bottom:4px" onclick="addSchedule()">+ Add schedule</button>
-
-    <h2 style="margin-top:20px">NTP Time Sync</h2>
-    <div class="ntp-row">
-      <label>NTP server</label>
-      <input type="text" id="cfg-ntp" placeholder="pool.ntp.org" autocomplete="off">
-    </div>
-    <div style="display:flex;gap:8px;margin-top:10px">
-      <button class="btn btn-primary" style="flex:1" onclick="saveSchedulerNtp()">Save</button>
-      <button class="btn btn-secondary" onclick="syncNtpNow()" title="Sync now">Sync now</button>
-    </div>
-  </div>
-
-  <!-- ── Settings card ───────────────────────────────────────────── -->
-  <div class="card">
-    <h2>Settings</h2>
-    <div class="field">
-      <label>Load at start</label>
-      <div class="start-switch">
-        <label><input type="radio" name="start-mode" value="website" checked onchange="showStartMode()"><span>Website</span></label>
-        <label><input type="radio" name="start-mode" value="app" onchange="showStartMode()"><span>App</span></label>
+    <h3>Control</h3>
+    <div class="group">
+      <div class="row"><label for="nav-url">Open a page</label><form class="control" onsubmit="sendNav();return false"><input type="url" id="nav-url" placeholder="https://…" autocomplete="off"><button class="btn btn-primary">Open</button></form></div>
+      <div class="actions">
+        <button class="btn" onclick="cmd('home', 'Start page')">Start page</button>
+        <button class="btn" onclick="cmd('reload', 'Loading again')">Reload</button>
+        <button class="btn" onclick="cmd('stop', 'The screen is black')">Black screen</button>
+        <button class="btn btn-danger end" onclick="clearBrowser()">Clear browser data…</button>
       </div>
     </div>
-    <div class="field" id="start-website">
-      <label>Website URL</label>
-      <input type="url" id="cfg-start-url" placeholder="https://example.com">
-    </div>
-    <div id="start-app" hidden>
-      <div class="field">
-        <label>App</label>
-        <select id="cfg-start-app" onchange="showStartPage()"></select>
-      </div>
-      <div class="field">
-        <label>Page of the app</label>
-        <input type="text" id="cfg-start-page" placeholder="/dashboard" autocomplete="off">
-      </div>
-      <p class="muted" id="start-app-hint" style="margin-bottom:12px"></p>
-    </div>
-    <div class="field">
-      <label>Auto-reset timer (seconds, 0 = disabled)</label>
-      <input type="number" id="cfg-reset-time" min="0" step="60">
-    </div>
-    <div class="field">
-      <label>Device name (shown in mDNS)</label>
-      <input type="text" id="cfg-mdns-name">
-    </div>
-    <button class="btn btn-primary" style="width:100%" onclick="saveSettings()">Save settings</button>
-  </div>
+  </section>
 
-  <!-- ── Input & Display card ────────────────────────────────────── -->
-  <div class="card">
-    <h2>Input &amp; Display</h2>
-
-    <div class="toggle-row">
-      <div class="toggle-label">
-        <span>Hide cursor</span>
-        <small>Remove mouse pointer from the kiosk display</small>
-      </div>
-      <label class="switch">
-        <input type="checkbox" id="tog-hide-cursor" onchange="toggleSetting('hide_cursor', this.checked)">
-        <span class="knob"></span>
-      </label>
+  <section data-page="apps" hidden>
+    <div class="group">
+      <div class="row"><label for="apps-toggle">Run apps<small id="apps-runtime"></small></label><button class="btn" id="apps-runtime-btn" hidden onclick="appsCall('POST', '/-/runtime')">Install Node.js</button><input type="checkbox" role="switch" class="switch" id="apps-toggle" onchange="toggleApps()"></div>
     </div>
-
-    <div class="toggle-row">
-      <div class="toggle-label">
-        <span>Disable touch</span>
-        <small>Block all touchscreen input events</small>
-      </div>
-      <label class="switch">
-        <input type="checkbox" id="tog-disable-touch" onchange="toggleSetting('disable_touch', this.checked)">
-        <span class="knob"></span>
-      </label>
-    </div>
-
-    <div class="toggle-row">
-      <div class="toggle-label">
-        <span>Disable keyboard</span>
-        <small>Block all keyboard input to the kiosk window</small>
-      </div>
-      <label class="switch">
-        <input type="checkbox" id="tog-disable-keyboard" onchange="toggleSetting('disable_keyboard', this.checked)">
-        <span class="knob"></span>
-      </label>
-    </div>
-
-    <div class="toggle-row warn">
-      <div class="toggle-label">
-        <span>Test mode</span>
-        <small>Show hostname &amp; IP addresses fullscreen on display</small>
-      </div>
-      <label class="switch">
-        <input type="checkbox" id="tog-test-mode" onchange="toggleSetting('test_mode', this.checked)">
-        <span class="knob"></span>
-      </label>
-    </div>
-  </div>
-
-  <!-- ── System card ─────────────────────────────────────────────── -->
-  <div class="card">
-    <h2>System</h2>
-
-    <div class="toggle-row">
-      <div class="toggle-label">
-        <span>Always on top</span>
-        <small>Keep kiosk window above all other apps; re-focus automatically on blur</small>
-      </div>
-      <label class="switch">
-        <input type="checkbox" id="tog-always-on-top" onchange="toggleSetting('always_on_top', this.checked)">
-        <span class="knob"></span>
-      </label>
-    </div>
-
-    <div class="toggle-row">
-      <div class="toggle-label">
-        <span>Launch at login</span>
-        <small>Start AVAkiOSC automatically when the system boots</small>
-      </div>
-      <label class="switch">
-        <input type="checkbox" id="tog-launch-at-login" onchange="toggleSetting('launch_at_login', this.checked)">
-        <span class="knob"></span>
-      </label>
-    </div>
-
-    <div style="margin-top:16px">
-      <button class="btn btn-danger" style="width:100%" onclick="confirmRestart()">Restart App</button>
-    </div>
-  </div>
-
-  <!-- ── Apps card ────────────────────────────────────────── -->
-  <div class="card wide">
-    <h2>Apps: Node.js and Node-RED</h2>
-    <div class="btn-row">
-      <div class="status-badge" id="apps-badge" style="margin:0"><span class="led"></span><span id="apps-label">…</span></div>
-      <span class="muted" id="apps-runtime"></span>
-      <span style="flex:1"></span>
-      <button class="btn btn-secondary btn-sm" id="apps-runtime-btn" hidden onclick="appsCall('POST', '/-/runtime')">Install Node.js</button>
-      <button class="btn btn-primary btn-sm" id="apps-toggle" onclick="toggleApps()">Switch on</button>
-    </div>
-    <pre class="log-box" id="apps-runtime-log" hidden style="margin-top:10px"></pre>
+    <pre class="log-box" id="apps-runtime-log" hidden></pre>
     <div id="apps-body" hidden>
-      <div class="app-form">
-        <div class="field">
-          <label>File: flows (.json), project or Node-RED folder (.zip, .tgz), BrightSign Pack package or backup (.zip), script (.js)</label>
-          <input type="file" id="app-file" accept=".json,.zip,.tgz,.gz,.tar,.txz,.xz,.tbz2,.bz2,.js,.cjs,.mjs" onchange="clearOther('app-folder')">
-          <label style="margin-top:8px">or a whole folder: project, Node-RED folder, package</label>
-          <input type="file" id="app-folder" webkitdirectory onchange="clearOther('app-file')">
+      <h3>Node.js and Node-RED</h3>
+    <div class="group">
+      <details id="app-add"><summary>Add or replace an app</summary>
+        <div class="part">
+          <div class="row"><label for="app-file">File<small>Flows (.json), project, Node-RED folder or BrightSign Pack package (.zip, .tgz), script (.js)</small></label><div class="control"><input type="file" id="app-file" accept=".json,.zip,.tgz,.gz,.tar,.txz,.xz,.tbz2,.bz2,.js,.cjs,.mjs" onchange="clearOther('app-folder')"></div></div>
+          <div class="row"><label for="app-folder">or a whole folder</label><div class="control"><input type="file" id="app-folder" webkitdirectory onchange="clearOther('app-file')"></div></div>
+          <div class="row"><label for="app-paste">or paste flows<small>Node-RED: Menu → Export → Copy to clipboard</small></label><div class="control"><textarea id="app-paste" spellcheck="false"></textarea></div></div>
+          <div class="row"><label for="app-name">Name<small>Optional. An app with the same name is replaced and keeps its port and data</small></label><div class="control"><input type="text" id="app-name" placeholder="from the file" autocomplete="off"></div></div>
+          <div class="row"><label for="app-port">Port<small>Optional</small></label><input type="number" class="short" id="app-port" min="1024" max="65535" placeholder="auto"></div>
+          <div class="row"><small>Apps can do everything that AVAkiOSC may do on this computer. Only upload what you trust.</small><button class="btn btn-primary" id="app-upload" onclick="uploadApp()">Upload</button></div>
         </div>
-        <div class="field"><label>Name (optional)</label><input type="text" id="app-name" placeholder="from the file" autocomplete="off"></div>
-        <div class="field"><label>Port (optional)</label><input type="number" id="app-port" min="1024" max="65535" placeholder="auto"></div>
-        <button class="btn btn-primary" id="app-upload" onclick="uploadApp()">Upload</button>
-      </div>
-      <details class="muted">
-        <summary style="cursor:pointer">Paste flows from Node-RED instead</summary>
-        <textarea id="app-paste" placeholder="Node-RED: Menu → Export → Copy to clipboard" spellcheck="false"></textarea>
       </details>
-      <p class="muted" style="margin-top:8px">An app with the same name is replaced and keeps its port and data. Apps can do everything that AVAkiOSC may do on this computer, so only upload what you trust.</p>
-      <div id="apps-list"></div>
     </div>
-  </div>
+      <h3>Your apps</h3>
+      <div class="group" id="apps-list"></div>
+      <p class="note" id="apps-empty" hidden>No apps yet. Add one above.</p>
+    </div>
+  </section>
 
-  <!-- ── Network card ─────────────────────────────────────── -->
-  <div class="card wide">
-    <h2>Network</h2>
-    <div id="net-unsupported" style="display:none; color:var(--muted); font-size:0.9rem; padding:8px 0">
-      Network configuration requires Linux with NetworkManager (<code>nmcli</code>).
+  <section data-page="startup" hidden>
+    <div class="group">
+      <div class="row"><span>Load at start</span>
+        <div class="segments" role="radiogroup" aria-label="Load at start">
+          <label><input type="radio" name="start-mode" value="website" checked onchange="showStartMode()"><span>Website</span></label>
+          <label><input type="radio" name="start-mode" value="app" onchange="showStartMode()"><span>App</span></label>
+        </div>
+      </div>
+      <div class="row" id="start-website"><label for="cfg-start-url">Website</label><div class="control"><input type="url" id="cfg-start-url" placeholder="https://example.com"></div></div>
+      <div class="part" id="start-app" hidden>
+        <div class="row"><label for="cfg-start-app">App</label><div class="control"><select id="cfg-start-app" onchange="showStartPage()"></select></div></div>
+        <div class="row"><label for="cfg-start-page">Page of the app<small id="start-app-hint"></small></label><div class="control"><input type="text" id="cfg-start-page" placeholder="/dashboard" autocomplete="off"></div></div>
+      </div>
+      <div class="row"><label for="cfg-reset-time">Return to this page after<small>Seconds after the last command, 0 = never</small></label><input type="number" class="short" id="cfg-reset-time" min="0" step="60"></div>
     </div>
+    <div class="actions save"><button class="btn btn-primary" onclick="saveSettings()">Save</button></div>
+  </section>
+
+  <section data-page="schedule" hidden>
+    <h3>Load the page again at a set time</h3>
+    <div class="group" id="sched-list"></div>
+    <div class="actions" style="margin-top:8px"><button class="btn" onclick="addSchedule()">Add a time</button></div>
+    <h3>Clock</h3>
+    <div class="group">
+      <div class="row"><label for="cfg-ntp">Time server (NTP)<small>Empty = AVAkiOSC does not set the clock</small></label><div class="control"><input type="text" id="cfg-ntp" placeholder="pool.ntp.org" autocomplete="off"><button class="btn" onclick="syncNtpNow()">Sync now</button></div></div>
+    </div>
+    <div class="actions save"><button class="btn btn-primary" onclick="saveSchedulerNtp()">Save</button></div>
+  </section>
+
+  <section data-page="display" hidden>
+    <div class="group">
+      <div class="row"><label for="tog-hide-cursor">Hide the mouse pointer<small>On the screen of the kiosk</small></label><input type="checkbox" role="switch" class="switch" id="tog-hide-cursor" onchange="toggleSetting('hide_cursor', this.checked)"></div>
+      <div class="row"><label for="tog-disable-touch">Block touch<small>The page does not react to the touchscreen</small></label><input type="checkbox" role="switch" class="switch" id="tog-disable-touch" onchange="toggleSetting('disable_touch', this.checked)"></div>
+      <div class="row"><label for="tog-disable-keyboard">Block the keyboard<small>The page does not react to keys</small></label><input type="checkbox" role="switch" class="switch" id="tog-disable-keyboard" onchange="toggleSetting('disable_keyboard', this.checked)"></div>
+      <div class="row"><label for="tog-test-mode">Test picture<small>Shows the name and IP addresses instead of the page</small></label><input type="checkbox" role="switch" class="switch" id="tog-test-mode" onchange="toggleSetting('test_mode', this.checked)"></div>
+    </div>
+  </section>
+
+  <section data-page="network" hidden>
+    <div class="group">
+      <div class="row"><span>Name</span><span class="value mono" id="mdns-hostname">—</span><button class="btn" data-from="mdns-hostname" aria-label="Copy the name">Copy</button></div>
+      <div class="row"><span>IP addresses</span><span class="value mono" id="ip-list">—</span><button class="btn" data-from="ip-list" aria-label="Copy the IP addresses">Copy</button></div>
+      <div class="row"><span>OSC (UDP)</span><span class="value mono" id="addr-osc">—</span><button class="btn" data-from="addr-osc" aria-label="Copy the OSC address">Copy</button></div>
+      <div class="row"><span>Text commands (UDP)</span><span class="value mono" id="addr-udp">—</span><button class="btn" data-from="addr-udp" aria-label="Copy the UDP address">Copy</button></div>
+      <div class="row"><span>This web admin</span><span class="value mono" id="addr-web">—</span><button class="btn" data-from="addr-web" aria-label="Copy the address of the web admin">Copy</button></div>
+    </div>
+    <h3>IP settings</h3>
+    <p class="note" id="net-unsupported" style="display:none;padding-top:0">Can be changed here on Linux with NetworkManager. On this computer, use the settings of the operating system.</p>
     <div id="net-ui">
-      <div class="net-row">
-        <label>Interface</label>
-        <select id="net-iface" onchange="showNetInterface(parseInt(this.value))"></select>
-      </div>
-      <div class="net-row">
-        <label>Mode</label>
-        <div class="seg-ctrl">
-          <button class="seg" id="net-mode-dhcp"   onclick="setNetMode('auto')">DHCP</button>
-          <button class="seg" id="net-mode-static" onclick="setNetMode('manual')">Static</button>
+      <div class="group">
+        <div class="row"><label for="net-iface">Interface</label><div class="control"><select id="net-iface" onchange="showNetInterface(parseInt(this.value))"></select></div></div>
+        <div class="row"><span>Address</span><div class="segments" role="group" aria-label="Address"><button class="seg" id="net-mode-dhcp" onclick="setNetMode('auto')">Automatic (DHCP)</button><button class="seg" id="net-mode-static" onclick="setNetMode('manual')">Manual</button></div></div>
+        <div class="part" id="net-static-fields">
+          <div class="row"><label for="net-address">IP address / prefix</label><div class="control"><input type="text" id="net-address" placeholder="192.168.1.100" autocomplete="off"><span>/</span><input type="number" class="short" id="net-prefix" min="1" max="32" value="24" aria-label="Prefix" style="width:70px"></div></div>
+          <div class="row"><label for="net-gateway">Gateway</label><div class="control"><input type="text" id="net-gateway" placeholder="192.168.1.1" autocomplete="off"></div></div>
+          <div class="row"><label for="net-dns">DNS</label><div class="control"><input type="text" id="net-dns" placeholder="8.8.8.8" autocomplete="off"></div></div>
         </div>
       </div>
-      <div id="net-static-fields">
-        <div class="net-row">
-          <label>IP Address</label>
-          <div class="net-addr-row">
-            <input type="text" id="net-address" placeholder="192.168.1.100" autocomplete="off">
-            <span>/</span>
-            <input type="number" id="net-prefix" class="net-prefix" min="1" max="32" value="24">
-          </div>
-        </div>
-        <div class="net-row">
-          <label>Gateway</label>
-          <input type="text" id="net-gateway" placeholder="192.168.1.1" autocomplete="off">
-        </div>
-        <div class="net-row">
-          <label>DNS</label>
-          <input type="text" id="net-dns" placeholder="8.8.8.8" autocomplete="off">
-        </div>
-      </div>
-      <button class="btn btn-primary" style="margin-top:4px" onclick="saveNetwork()">Apply network settings</button>
-      <p class="net-hint" id="net-hint"></p>
+      <p class="note" id="net-hint" role="status"></p>
+      <div class="actions save"><button class="btn btn-primary" onclick="saveNetwork()">Apply</button></div>
     </div>
-  </div>
+  </section>
 
+  <section data-page="system" hidden>
+    <div class="group">
+      <div class="row"><label for="cfg-mdns-name">Device name<small>Shown to OSC apps that search the network (mDNS)</small></label><form class="control" onsubmit="saveName();return false"><input type="text" id="cfg-mdns-name" autocomplete="off"><button class="btn">Save</button></form></div>
+    </div>
+    <h3>Keep the kiosk running</h3>
+    <div class="group">
+      <div class="row"><label for="tog-watchdog">Watchdog<small><span id="watchdog-text">Starts AVAkiOSC again when it crashes or hangs</span></small></label><input type="checkbox" role="switch" class="switch" id="tog-watchdog" onchange="toggleSetting('watchdog', this.checked)"></div>
+      <div class="row"><label for="tog-launch-at-login">Start with the computer<small>Starts AVAkiOSC after the login</small></label><input type="checkbox" role="switch" class="switch" id="tog-launch-at-login" onchange="toggleSetting('launch_at_login', this.checked)"></div>
+      <div class="row"><label for="tog-always-on-top">Always on top<small>Keeps the kiosk in front of all other windows</small></label><input type="checkbox" role="switch" class="switch" id="tog-always-on-top" onchange="toggleSetting('always_on_top', this.checked)"></div>
+    </div>
+    <h3>AVAkiOSC</h3>
+    <div class="group"><div class="actions">
+      <button class="btn" onclick="confirmRestart()">Restart…</button>
+      <button class="btn btn-danger end" onclick="confirmQuit()">Quit…</button>
+    </div></div>
+  </section>
+
+  <section data-page="commands" hidden>
+    <p class="muted" style="margin:0 16px 12px">Everything that a control system can send to this device. Click a command to copy it.</p>
+    <div class="group">
+      <div class="row"><span>Protocol</span>
+        <div class="segments" role="radiogroup" aria-label="Protocol">
+          <label><input type="radio" name="protocol" value="osc" checked onchange="renderCommands()"><span>OSC</span></label>
+          <label><input type="radio" name="protocol" value="udp" onchange="renderCommands()"><span>UDP text</span></label>
+          <label><input type="radio" name="protocol" value="http" onchange="renderCommands()"><span>HTTP</span></label>
+        </div>
+      </div>
+      <div class="row"><label for="target-host">Send to</label><div class="control"><select id="target-host" onchange="renderCommands()"></select><button class="btn" onclick="this.dataset.copy = $('target-host').value">Copy</button></div></div>
+      <div class="row"><span>Port</span><span class="value mono" id="target-port">—</span><button class="btn" data-from="target-port" aria-label="Copy the port">Copy</button></div>
+      <div class="row" id="target-url-row" hidden><span>URL</span><span class="value mono" id="target-url"></span><button class="btn" data-from="target-url" aria-label="Copy the URL">Copy</button></div>
+    </div>
+    <p class="note" id="target-note"></p>
+    <h3>Your values, used in the commands below</h3>
+    <div class="group">
+      <div class="row"><label for="sample-url">Page</label><div class="control"><input type="url" id="sample-url" placeholder="https://example.com" autocomplete="off" oninput="renderCommands()"></div></div>
+      <div class="row"><label for="sample-app">App</label><div class="control"><input type="text" id="sample-app" list="app-names" placeholder="my-app" autocomplete="off" oninput="renderCommands()"><datalist id="app-names"></datalist></div></div>
+      <div class="row"><label for="sample-seconds">Seconds</label><div class="control"><input type="number" class="short" id="sample-seconds" min="0" value="300" oninput="renderCommands()"></div></div>
+    </div>
+    <div id="commands-list"></div>
+    <div class="actions save"><button class="btn" id="commands-all">Copy all as a list</button></div>
+  </section>
+  </div>
 </main>
 
-<div id="toast"></div>
+<div id="toast" role="status"></div>
 
 <script>
   // ── API helpers ────────────────────────────────────────────────────────
@@ -647,44 +385,176 @@
       .replace(/"/g, '&quot;')
   }
 
+  // ── The same in both web admins (a test compares them) ─────────────────
+  /** Shows the page of the menu that the address names, such as #apps. */
+  function showSection () {
+    const sections = [...document.querySelectorAll('.view > section')]
+    const current = sections.find(s => '#' + s.dataset.page === location.hash) || sections[0]
+    for (const s of sections) s.hidden = s !== current
+    for (const a of document.querySelectorAll('.source-list a')) {
+      const isCurrent = a.hash === '#' + current.dataset.page
+      if (isCurrent) {
+        a.setAttribute('aria-current', 'page')
+        $('view-title').textContent = a.textContent
+        document.title = a.textContent + ' – AVAkiOSC'
+      } else a.removeAttribute('aria-current')
+    }
+    toggleMenu(false)
+    $('view').scrollTop = 0
+    for (const box of current.querySelectorAll('.log-box')) box.scrollTop = box.scrollHeight // is forgotten while hidden
+  }
+
+  /** The menu of narrow windows */
+  function toggleMenu (isOpen = !document.body.classList.contains('nav-open')) {
+    const wasOpen = document.body.classList.contains('nav-open')
+    document.body.classList.toggle('nav-open', isOpen)
+    $('nav-toggle').setAttribute('aria-expanded', isOpen)
+    if (isOpen) document.querySelector('.source-list [aria-current]').focus()
+    else if (wasOpen) $('nav-toggle').focus()
+  }
+  addEventListener('keydown', (e) => { if (e.key === 'Escape') toggleMenu(false) })
+  addEventListener('hashchange', showSection)
+
+  let toastTimer = null
+  function toast (message, isError) {
+    const el = $('toast')
+    el.textContent = message
+    el.className = 'show' + (isError ? ' error' : '')
+    clearTimeout(toastTimer)
+    toastTimer = setTimeout(() => { el.className = '' }, isError ? 7000 : 2500)
+  }
+  const fail = (message) => toast(message, true)
+
+  // Buttons with data-copy copy that text, those with data-from the text of another element
+  document.addEventListener('click', async (e) => {
+    const button = e.target.closest('[data-copy], [data-from]')
+    if (!button) return
+    const text = button.dataset.copy || $(button.dataset.from).textContent
+    if (await copyText(text, button)) toast(text.length > 80 ? 'Copied' : 'Copied: ' + text)
+    else fail('The browser does not allow copying. Select the text instead')
+  })
+
+  async function copyText (text, button) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch { /* browsers only allow this with https or on the device itself */ }
+    const field = document.createElement('textarea')
+    field.value = text
+    field.style.cssText = 'position:fixed;top:0;opacity:0'
+    document.body.append(field)
+    field.select()
+    const isCopied = document.execCommand('copy')
+    field.remove()
+    button.focus()
+    return isCopied
+  }
+
+  // ── Commands for a control system ──────────────────────────────────────
+  const COPY_SYMBOL = '<svg class="symbol" viewBox="0 0 24 24" aria-label="Copy"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>'
+  let device = null // the last answer of /api/status
+
+  const getProtocol = () => document.querySelector('[name=protocol]:checked').value
+
+  /** What a command needs, as the control system has to send it: { label, text } */
+  function commandLines ({ cmd, param, values }, protocol) {
+    const samples = { url: $('sample-url').value.trim() || 'https://example.com', name: $('sample-app').value.trim() || 'my-app', seconds: Number($('sample-seconds').value) || 0 }
+    const sent = !param ? [undefined] : values || [samples[param]]
+    if (protocol === 'udp') return sent.map(value => ({ text: value === undefined ? cmd : `${cmd} ${value}` }))
+    if (protocol === 'http') return sent.map(value => ({ text: JSON.stringify({ cmd, params: value === undefined ? undefined : { [param]: value } }) }))
+    if (!param) return [{ label: 'address', text: '/' + cmd }]
+    return [{ label: 'address', text: '/' + cmd }, ...sent.map(value => ({
+      label: values ? `integer: ${value ? 'on' : 'off'}` : param === 'seconds' ? 'integer' : 'string', text: String(value)
+    }))]
+  }
+
+  function renderCommands () {
+    if (!device) return
+    const protocol = getProtocol()
+    const hosts = [...new Set([...(device.ip_addresses || []), device.hostname + '.local', device.hostname])]
+    const hostHtml = hosts.map(h => `<option>${esc(h)}</option>`).join('')
+    const select = $('target-host')
+    if (select.dataset.html !== hostHtml) {
+      const chosen = select.value || location.hostname
+      select.innerHTML = select.dataset.html = hostHtml
+      if (hosts.includes(chosen)) select.value = chosen
+    }
+    const isHttp = protocol === 'http'
+    $('target-port').textContent = isHttp ? device.web_port : protocol === 'osc' ? device.osc_port : device.udp_text_port
+    $('target-url-row').hidden = !isHttp
+    $('target-url').textContent = `http://${select.value}:${device.web_port}/api/command`
+    $('target-note').textContent = isHttp ? 'Send each command as the body of a POST request, with Basic authentication: the user and password of this web admin.'
+      : protocol === 'osc' ? 'Send OSC over UDP. Enter the address and the value separately. OSC has no password.'
+        : device.needs_signature ? 'Send plain text over UDP. This device needs a signature (HMAC-SHA256, hex) after every command, because hmac_secret is set.'
+          : 'Send plain text over UDP, one command in each packet.'
+    const list = COMMANDS.filter(c => !isHttp || !c.isNotHttp)
+    const html = [...new Set(list.map(c => c.group))].map(group => `<h3>${group}</h3><div class="group">${list.filter(c => c.group === group).map(c =>
+      `<div class="command"><strong>${c.title}</strong><small class="muted"> ${c.text}</small><div class="lines">${commandLines(c, protocol).map(({ label, text }) =>
+        `<button class="copy" data-copy="${esc(text)}" title="Copy"><code>${esc(text)}</code>${label ? `<span>${label}</span>` : ''}${COPY_SYMBOL}</button>`).join('')}</div></div>`).join('')}</div>`).join('')
+    const box = $('commands-list')
+    if (box.dataset.html !== html) box.innerHTML = box.dataset.html = html
+    $('commands-all').dataset.copy = [`${$('target-host').value} ${protocol.toUpperCase()} port ${$('target-port').textContent}`,
+      ...list.map(c => `${c.title}: ${commandLines(c, protocol).map(l => l.text).join(protocol === 'osc' ? ' ' : ' | ')}`)].join(String.fromCharCode(10))
+  }
+  // ── End of the same part ───────────────────────────────────────────────
+
+  const COMMANDS = [
+    { group: 'Pages', cmd: 'goto', param: 'url', title: 'Show a page', text: 'Stays until the next command or the return to the start page.' },
+    { group: 'Pages', cmd: 'app', param: 'name', title: 'Show an app', text: 'One of the uploaded apps, by its name.' },
+    { group: 'Pages', cmd: 'home', title: 'Start page', text: 'What loads at the start.' },
+    { group: 'Pages', cmd: 'reload', title: 'Reload', text: 'Loads the page again.' },
+    { group: 'Pages', cmd: 'stop', title: 'Black screen', text: 'Until the next page.' },
+    { group: 'Settings', cmd: 'test_mode', param: 'value', values: [1, 0], title: 'Test picture', text: '1 = shows the name and IP addresses, 0 = off.' },
+    { group: 'Settings', cmd: 'set_reset_time', param: 'seconds', title: 'Return to the start page', text: 'After this many seconds, 0 = never.' },
+    { group: 'Settings', cmd: 'hide_cursor', param: 'value', values: [1, 0], title: 'Hide the mouse pointer', text: '1 = hidden, 0 = visible.' },
+    { group: 'Settings', cmd: 'disable_touch', param: 'value', values: [1, 0], title: 'Block touch', text: '1 = blocked, 0 = allowed.' },
+    { group: 'Settings', cmd: 'disable_keyboard', param: 'value', values: [1, 0], title: 'Block the keyboard', text: '1 = blocked, 0 = allowed.' },
+    { group: 'Settings', cmd: 'always_on_top', param: 'value', values: [1, 0], title: 'Always on top', text: '1 = in front of all other windows, 0 = off.' },
+    { group: 'Settings', cmd: 'launch_at_login', param: 'value', values: [1, 0], title: 'Start with the computer', text: '1 = on, 0 = off.' },
+    { group: 'Maintenance', cmd: 'restart_app', title: 'Restart AVAkiOSC', text: 'Closes it and starts it again.' },
+    { group: 'Maintenance', cmd: 'sync_ntp', title: 'Set the clock', text: 'Asks the time server now.' },
+    { group: 'Maintenance', cmd: 'clear', title: 'Clear browser data', text: 'Deletes the cache, cookies and logins of all pages.' }
+  ]
+
   // ── Refresh status ─────────────────────────────────────────────────────
   async function refresh() {
     try {
       const s = await apiFetch('GET', '/api/status')
 
       // Header
+      device = s
       const hn = s.hostname + '.local'
       $('hdr-hostname').textContent = hn
-      $('hdr-status').textContent = s.active ? 'Active' : 'Inactive'
+      $('hdr-status').textContent = s.active ? 'Running' : 'No window'
       $('hdr-dot').className = 'dot' + (s.active ? ' active' : '')
 
       // Connection card
       $('mdns-hostname').textContent = hn
-      $('addr-osc').innerHTML = `${esc(hn)}:${s.osc_port} <button class="copy-btn" onclick="copy('addr-osc')">copy</button>`
-      $('addr-udp').innerHTML = `${esc(hn)}:${s.udp_text_port} <button class="copy-btn" onclick="copy('addr-udp')">copy</button>`
-      $('addr-web').innerHTML = `http://${esc(hn)}:${s.web_port} <button class="copy-btn" onclick="copy('addr-web')">copy</button>`
+      $('addr-osc').textContent = `${hn}:${s.osc_port}`
+      $('addr-udp').textContent = `${hn}:${s.udp_text_port}`
+      $('addr-web').textContent = `http://${hn}:${s.web_port}`
       $('ip-list').textContent = (s.ip_addresses && s.ip_addresses.length)
         ? s.ip_addresses.join(', ')
         : '—'
 
       // Status card
-      const badge = $('status-badge')
-      badge.className = 'status-badge' + (s.active ? ' active' : '')
-      $('status-label').textContent = s.active ? 'Active' : 'Inactive'
       $('status-url').textContent  = s.url  || '—'
       $('status-home').textContent = s.home || '—'
       $('status-reset').textContent = s.reset_interval > 0
-        ? `${s.reset_interval}s`
-        : 'disabled'
+        ? `after ${s.reset_interval} seconds`
+        : 'never'
 
       $('tog-always-on-top').checked    = !!s.always_on_top
       $('tog-launch-at-login').checked  = !!s.launch_at_login
+      $('tog-watchdog').checked         = !!s.watchdog
+      $('watchdog-text').textContent = 'Starts AVAkiOSC again when it crashes or hangs' + (s.crashes ? `. Restarts so far: ${s.crashes}` : '')
 
       // Input & display toggles
       $('tog-hide-cursor').checked      = !!s.hide_cursor
       $('tog-disable-touch').checked    = !!s.disable_touch
       $('tog-disable-keyboard').checked = !!s.disable_keyboard
       $('tog-test-mode').checked        = !!s.test_mode
+      renderCommands()
     } catch (e) {
       $('hdr-status').textContent = 'offline'
       $('hdr-dot').className = 'dot'
@@ -736,8 +606,8 @@
       select.innerHTML = select.dataset.html = html
       if (chosen) select.value = chosen
     }
-    $('start-app-hint').textContent = !appsState.enabled ? 'Apps are switched off. Switch them on in the Apps card.'
-      : !names.length ? 'Upload an app in the Apps card first.'
+    $('start-app-hint').textContent = !appsState.enabled ? 'Apps are switched off. Switch them on under Apps.'
+      : !names.length ? 'Add an app under Apps first.'
         : 'The page is found automatically if the app has a dashboard. Otherwise enter it, such as /hello.'
     showStartPage()
   }
@@ -779,21 +649,25 @@
     try {
       await apiFetch('POST', '/api/command', { cmd: 'goto', params: { url } })
     } catch (e) {
-      return toast(e.message)
+      return fail(e.message)
     }
-    toast('Navigating…')
+    toast('Loading ' + url)
     $('nav-url').value = ''
     setTimeout(refresh, 600)
   }
 
-  async function cmd(name) {
+  async function cmd (name, done) {
     try {
       await apiFetch('POST', '/api/command', { cmd: name })
     } catch (e) {
-      return toast(e.message)
+      return fail(e.message)
     }
-    toast(name + '…')
+    toast(done)
     setTimeout(refresh, 600)
+  }
+
+  async function clearBrowser () {
+    if (confirm('Delete the cache, cookies and logins of all pages on the kiosk?')) await cmd('clear', 'Browser data cleared')
   }
 
   // ── Save settings ──────────────────────────────────────────────────────
@@ -801,21 +675,32 @@
     try {
       await apiFetch('POST', '/api/config', {
         ...readStart(),
-        reset_time: parseInt($('cfg-reset-time').value, 10) || 0,
-        mdns_name:  $('cfg-mdns-name').value.trim()
+        reset_time: parseInt($('cfg-reset-time').value, 10) || 0
       })
       toast('Settings saved')
       startPageOf = null // shows the page as it is now
       loadApps()
       setTimeout(refresh, 300)
     } catch (e) {
-      toast('Save failed: ' + e.message)
+      fail('Save failed: ' + e.message)
     }
   }
-  async function confirmRestart() {
-    if (!confirm('Restart the AVAkiOSC app now?')) return
-    await apiFetch('POST', '/api/command', { cmd: 'restart_app' })
-    toast('Restarting…')
+
+  async function saveName () {
+    try {
+      await apiFetch('POST', '/api/config', { mdns_name: $('cfg-mdns-name').value.trim() })
+      toast('Name saved. The network shows it after a restart')
+    } catch (e) {
+      fail('Save failed: ' + e.message)
+    }
+  }
+
+  async function confirmRestart () {
+    if (confirm('Restart AVAkiOSC now? The screen is dark for a few seconds.')) await cmd('restart_app', 'Restarting…')
+  }
+
+  async function confirmQuit () {
+    if (confirm('Quit AVAkiOSC? The kiosk goes dark, and it can only be started again on the device itself.')) await cmd('quit_app', 'AVAkiOSC was closed')
   }
 
   // ── Network configuration ───────────────────────────────────────
@@ -860,6 +745,8 @@
   }
 
   function updateNetModeUI () {
+    $('net-mode-dhcp').setAttribute('aria-pressed', netMode === 'auto')
+    $('net-mode-static').setAttribute('aria-pressed', netMode === 'manual')
     $('net-mode-dhcp').className   = 'seg' + (netMode === 'auto'   ? ' active' : '')
     $('net-mode-static').className = 'seg' + (netMode === 'manual' ? ' active' : '')
     $('net-static-fields').style.display = netMode === 'manual' ? '' : 'none'
@@ -888,7 +775,7 @@
       }
       setTimeout(loadNetwork, 3000)
     } catch (e) {
-      toast('Network error: ' + e.message)
+      fail('Network error: ' + e.message)
     }
   }
 
@@ -900,39 +787,26 @@
     schedules = list.map(e => ({ ...e }))  // deep copy
     const container = $('sched-list')
     if (!schedules.length) {
-      container.innerHTML = '<p class="sched-empty">No schedules yet.</p>'
+      container.innerHTML = '<div class="row muted">No times yet</div>'
       return
     }
-    container.innerHTML = schedules.map((entry, idx) => {
-      const dayPills = DAY_NAMES.map((d, di) => {
-        const on = (entry.days || []).includes(di) ? ' on' : ''
-        return `<button class="day-pill${on}" onclick="toggleDay(${idx},${di})">${d}</button>`
-      }).join('')
-      return `
-      <div class="sched-entry" id="sched-${idx}">
-        <div class="sched-entry-header">
-          <span class="sched-idx">Schedule ${idx + 1}</span>
-          <label class="switch" title="Enable/disable">
-            <input type="checkbox" ${entry.enabled ? 'checked' : ''} onchange="toggleSchedEnabled(${idx},this.checked)">
-            <span class="knob"></span>
-          </label>
-          <button class="btn-del" onclick="deleteSchedule(${idx})">Remove</button>
-        </div>
-        <div class="sched-row">
-          <label>Time</label>
-          <input type="time" value="${esc(entry.time||'08:00')}" onchange="updateSchedField(${idx},'time',this.value)">
-          <select onchange="updateSchedField(${idx},'type',this.value)">
-            <option value="daily"  ${entry.type==='daily'  ?'selected':''}>Daily</option>
-            <option value="weekly" ${entry.type==='weekly' ?'selected':''}>Weekly</option>
+    container.innerHTML = schedules.map((entry, idx) => `
+      <div class="row" id="sched-${idx}" style="flex-wrap:wrap">
+        <div class="actions">
+          <input type="time" aria-label="Time" value="${esc(entry.time || '08:00')}" onchange="updateSchedField(${idx},'time',this.value)">
+          <select aria-label="How often" style="width:auto" onchange="updateSchedField(${idx},'type',this.value)">
+            <option value="daily" ${entry.type === 'daily' ? 'selected' : ''}>Every day</option>
+            <option value="weekly" ${entry.type === 'weekly' ? 'selected' : ''}>On these days</option>
           </select>
+          <div class="days" id="sched-days-${idx}" style="${entry.type === 'weekly' ? '' : 'display:none'}">${dayButtons(idx)}</div>
         </div>
-        <div class="sched-row" id="sched-days-${idx}" style="${entry.type==='weekly'?'':'display:none'}">
-          <label>Days</label>
-          <div class="day-pills">${dayPills}</div>
-        </div>
-      </div>`
-    }).join('')
+        <input type="checkbox" role="switch" class="switch" aria-label="Use this time" ${entry.enabled ? 'checked' : ''} onchange="toggleSchedEnabled(${idx},this.checked)">
+        <button class="btn btn-danger" onclick="deleteSchedule(${idx})">Remove</button>
+      </div>`).join('')
   }
+
+  const dayButtons = (idx) => DAY_NAMES.map((name, day) =>
+    `<button class="day" aria-pressed="${(schedules[idx].days || []).includes(day)}" onclick="toggleDay(${idx},${day})">${name}</button>`).join('')
 
   function addSchedule () {
     schedules.push({ enabled: true, time: '08:00', type: 'daily', days: [1,2,3,4,5] })
@@ -961,15 +835,9 @@
     const pos = days.indexOf(day)
     if (pos >= 0) days.splice(pos, 1); else days.push(day)
     schedules[idx].days = days
-    // Re-render just the day pills row
-    const container = $(`sched-days-${idx}`)
-    if (!container) return
-    const pillsDiv = container.querySelector('.day-pills')
-    if (!pillsDiv) return
-    pillsDiv.innerHTML = DAY_NAMES.map((d, di) => {
-      const on = days.includes(di) ? ' on' : ''
-      return `<button class="day-pill${on}" onclick="toggleDay(${idx},${di})">${d}</button>`
-    }).join('')
+    const box = $(`sched-days-${idx}`)
+    box.innerHTML = dayButtons(idx)
+    box.children[day].focus()
   }
 
   async function saveSchedulerNtp () {
@@ -978,18 +846,18 @@
         ntp_server:       $('cfg-ntp').value.trim(),
         reload_schedules: schedules
       })
-      toast('Scheduler & NTP saved')
+      toast('Saved')
     } catch (e) {
-      toast('Save failed: ' + e.message)
+      fail('Save failed: ' + e.message)
     }
   }
 
   async function syncNtpNow () {
     try {
       await apiFetch('POST', '/api/command', { cmd: 'sync_ntp' })
-      toast('NTP sync triggered')
+      toast('Setting the clock…')
     } catch (e) {
-      toast('Sync failed: ' + e.message)
+      fail('Sync failed: ' + e.message)
     }
   }
 
@@ -997,15 +865,17 @@
   async function toggleSetting (key, value) {
     try {
       await apiFetch('POST', '/api/config', { [key]: value })
-      toast(key.replace(/_/g, ' ') + (value ? ' on' : ' off'))
+      toast($('tog-' + key.replace(/_/g, '-')).labels[0].firstChild.textContent + (value ? ': on' : ': off'))
       setTimeout(refresh, 400)
     } catch (e) {
-      toast('Error: ' + e.message)
+      fail(e.message)
+      refresh() // shows the setting as it still is
     }
   }
 
   // ── Apps ───────────────────────────────────────────────────────────────
   let appsState = null
+  let appsShown = false
   let openPanel = null   // { name, kind: 'log' | 'data' }
 
   async function appsApi (method, pathname, body) {
@@ -1025,7 +895,7 @@
       if (done) toast(done)
       return true
     } catch (e) {
-      toast(e.message)
+      fail(e.message)
       return false
     } finally {
       loadApps()
@@ -1040,18 +910,23 @@
   async function loadApps () {
     try { appsState = await appsApi('GET', '') } catch { return }
     const { enabled, runtime, apps } = appsState
-    $('apps-badge').className = 'status-badge' + (enabled ? ' active' : '')
-    $('apps-label').textContent = enabled ? 'On' : 'Off'
     $('apps-runtime').textContent = runtime.installing ? 'Installing Node.js…'
       : runtime.installed ? `Node.js ${runtime.node_version} · npm ${runtime.npm_version || '?'}` : 'Node.js is not installed'
     $('apps-runtime-btn').hidden = runtime.installed || runtime.installing
     $('apps-runtime-log').hidden = !runtime.log
     $('apps-runtime-log').textContent = runtime.log || ''
-    $('apps-toggle').textContent = enabled ? 'Switch off' : 'Switch on'
+    $('apps-toggle').checked = enabled
     $('apps-body').hidden = !enabled
     $('app-upload').disabled = !runtime.installed || uploading
+    if (!appsShown) $('app-add').open = !apps.length // later it stays as the user left it
+    appsShown = true
+    $('apps-empty').hidden = !!apps.length
+    $('apps-list').hidden = !apps.length
+    $('app-names').innerHTML = apps.map(a => `<option value="${esc(a.name)}">`).join('')
+    if (!$('sample-app').value && document.activeElement !== $('sample-app') && apps.length) $('sample-app').value = apps[0].name
     renderApps(apps)
     renderStartApps()
+    renderCommands()
     if (openPanel && openPanel.kind === 'log') await loadLog()
     if (openPanel && openPanel.kind === 'data') await loadOutputs()
   }
@@ -1082,22 +957,23 @@
     const isOn = a.state !== 'inactive'
     const ready = a.status !== 'failed' && a.url !== undefined
     const link = a.url && a.url.replace('//localhost:', `//${location.hostname}:`)
-    const act = (action, label, on = true, look = 'secondary') =>
-      `<button class="btn btn-${look} btn-sm" ${on ? '' : 'disabled'} onclick="appAction('${a.name}', '${action}')">${label}</button>`
+    const act = (action, label, on = true, look = '') =>
+      `<button class="btn ${look}" ${on ? '' : 'disabled'} onclick="appAction('${a.name}', '${action}')">${label}</button>`
     return `<div class="app-head">
         <strong>${esc(a.name)}</strong><span class="pill ${look}">${text}</span>
         <span class="muted">${esc([a.kind === 'node-red' ? 'Node-RED' : 'Node.js', a.version && 'v' + a.version, 'port ' + a.port, a.description].filter(Boolean).join(' · '))}</span>
         ${link && a.state === 'active' ? `<a href="${esc(link)}" target="_blank" rel="noopener">Open here</a>` : ''}
       </div>
-      ${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}${ready && a.status === 'ready' && !a.url ? '<div class="app-note">No page found. To show the app on the kiosk, enter its page under Data or in the Settings.</div>' : ''}
-      <div class="btn-row">
-        ${act('show', 'Show on kiosk', ready && !!a.url, 'primary')}${act('home', 'Load at start', ready && !!a.url)}
+      ${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}${ready && a.status === 'ready' && !a.url ? '<div class="app-note">No page found. To show the app on the kiosk, enter its page under Data.</div>' : ''}
+      <div class="actions">
+        ${act('show', 'Show on kiosk', ready && !!a.url, 'btn-primary')}
         ${a.status === 'failed' ? act('retry', 'Try again') : isOn ? act('stop', 'Stop') : act('start', 'Start')}
         ${act('restart', 'Restart', ready && isOn)}
-        <button class="btn btn-secondary btn-sm" onclick="togglePanel('${a.name}', 'data')">Data</button>
-        <button class="btn btn-secondary btn-sm" onclick="togglePanel('${a.name}', 'log')">Log</button>
-        <button class="btn btn-danger btn-sm" onclick="deleteApp('${a.name}')">Delete</button>
-        <label class="muted" style="margin-left:auto"><input type="checkbox" ${a.autostart ? 'checked' : ''} onchange="appsCall('POST', '/${a.name}/autostart', { enabled: this.checked })"> start with AVAkiOSC</label>
+        ${act('home', 'Load at start', ready && !!a.url)}
+        <button class="btn" onclick="togglePanel('${a.name}', 'data')">Data</button>
+        <button class="btn" onclick="togglePanel('${a.name}', 'log')">Log</button>
+        <label class="actions muted end">Start with AVAkiOSC <input type="checkbox" role="switch" class="switch" ${a.autostart ? 'checked' : ''} onchange="appsCall('POST', '/${a.name}/autostart', { enabled: this.checked })"></label>
+        <button class="btn btn-danger" onclick="deleteApp('${a.name}')">Delete…</button>
       </div>`
   }
 
@@ -1167,15 +1043,15 @@
     const pasted = $('app-paste').value.trim()
     const folder = [...$('app-folder').files]
     const file = $('app-file').files[0] || (folder.length && packFolder(folder)) || (pasted && new File([pasted], 'flows.json'))
-    if (!file) return toast('Choose a file or a folder, or paste flows')
+    if (!file) return fail('Choose a file or a folder, or paste flows')
     const query = new URLSearchParams({ filename: file.name, name: $('app-name').value.trim(), port: $('app-port').value.trim() })
     const xhr = new XMLHttpRequest()
     const button = $('app-upload')
-    const finish = (message) => {
+    const finish = (message, isError) => {
       uploading = false
       button.disabled = false
       button.textContent = 'Upload'
-      toast(message)
+      toast(message, isError)
       loadApps()
     }
     uploading = true
@@ -1183,12 +1059,13 @@
     xhr.open('POST', '/api/apps?' + query)
     xhr.setRequestHeader('X-AVAkiOSC', '1')
     xhr.upload.onprogress = e => { button.textContent = e.loaded < e.total ? Math.floor(100 * e.loaded / e.total) + ' %' : 'Unpacking…' }
-    xhr.onerror = () => finish('Upload failed: no connection, or a file could not be read')
+    xhr.onerror = () => finish('Upload failed: no connection, or a file could not be read', true)
     xhr.onload = async () => {
       let r = {}
       try { r = JSON.parse(xhr.responseText) } catch { /* shown as status */ }
-      if (!r.ok) return finish('Upload failed: ' + (r.error || `HTTP ${xhr.status}`))
+      if (!r.ok) return finish('Upload failed: ' + (r.error || `HTTP ${xhr.status}`), true)
       for (const id of ['app-file', 'app-folder', 'app-name', 'app-port', 'app-paste']) $(id).value = ''
+      $('app-add').open = false
       finish(`${r.name} is being installed`)
       await loadApps()
       if (!openPanel || openPanel.name !== r.name || openPanel.kind !== 'log') togglePanel(r.name, 'log')
@@ -1221,7 +1098,7 @@
 
   function inputField (i) {
     const attributes = Object.entries(i.attributes || {}).map(([k, v]) => v === true ? k : v === false ? '' : `${k}="${esc(v)}"`).join(' ')
-    const common = `data-input="${esc(i.name)}" data-type="${esc(i.type)}" data-old="${esc(i.value || '')}"`
+    const common = `aria-label="${esc(i.label)}" data-input="${esc(i.name)}" data-type="${esc(i.type)}" data-old="${esc(i.value || '')}"`
     let field
     if (i.type === 'select') {
       // Without a valid value nothing is chosen, so that saving does not choose the first one
@@ -1239,17 +1116,17 @@
   async function loadData () {
     const { name } = openPanel
     let d
-    try { d = await appsApi('GET', `/${name}/data`) } catch (e) { return toast(e.message) }
+    try { d = await appsApi('GET', `/${name}/data`) } catch (e) { return fail(e.message) }
     const panel = $('approw-' + name).lastElementChild
     panel.innerHTML = `<form onsubmit="saveData();return false">
       <h3>Inputs</h3>
       <div class="data-grid">${d.inputs.map(inputField).join('') || '<span class="muted">This app does not ask for any.</span>'}</div>
       <h3>Add a variable (process.env)</h3>
-      <div class="data-grid"><input type="text" id="new-name" placeholder="NAME" autocomplete="off"><input type="text" id="new-value" placeholder="Value" autocomplete="off"></div>
+      <div class="data-grid"><input type="text" id="new-name" aria-label="Name of the variable" placeholder="NAME" autocomplete="off"><input type="text" id="new-value" aria-label="Value of the variable" placeholder="Value" autocomplete="off"></div>
       <h3>Page on the kiosk</h3>
-      <input type="text" id="app-page" data-old="${esc(d.page)}" value="${esc(d.page)}" placeholder="${esc(d.found_page || 'none found, such as /dashboard')}" autocomplete="off">
-      <div class="btn-row" style="margin-top:12px"><button class="btn btn-primary btn-sm">Save</button></div>
-    </form><h3>Outputs</h3><table class="addr-table"><tbody id="app-outputs"></tbody></table>`
+      <input type="text" id="app-page" aria-label="Page on the kiosk" data-old="${esc(d.page)}" value="${esc(d.page)}" placeholder="${esc(d.found_page || 'none found, such as /dashboard')}" autocomplete="off">
+      <div class="actions save"><button class="btn btn-primary">Save</button></div>
+    </form><h3>Outputs</h3><table class="outputs"><tbody id="app-outputs"></tbody></table>`
     renderOutputs(d.outputs)
   }
 
@@ -1281,34 +1158,6 @@
     if (await appsCall('POST', `/${openPanel.name}/inputs`, { inputs: [{ name: input, remove: true }] })) loadData()
   }
 
-  // ── Copy to clipboard ──────────────────────────────────────────────────
-  async function copy(id) {
-    const el = $(id)
-    // Text content without the copy button text
-    const text = el.firstChild.textContent.trim()
-    try {
-      await navigator.clipboard.writeText(text)
-      toast('Copied!')
-    } catch {
-      toast('Copy not available')
-    }
-  }
-
-  // ── Toast ──────────────────────────────────────────────────────────────
-  let toastTimer = null
-  function toast(msg) {
-    const t = $('toast')
-    t.textContent = msg
-    t.classList.add('show')
-    if (toastTimer) clearTimeout(toastTimer)
-    toastTimer = setTimeout(() => t.classList.remove('show'), 2200)
-  }
-
-  // ── Keyboard ───────────────────────────────────────────────────────────
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && document.activeElement.id === 'nav-url') sendNav()
-  })
-
   /** Not while the page is in the background, and not again before the last answer. */
   function poll (load, interval) {
     let isLoading = false
@@ -1320,6 +1169,7 @@
   }
 
   // ── Init ───────────────────────────────────────────────────────────────
+  showSection()
   refresh()
   loadSettings()
   loadNetwork()

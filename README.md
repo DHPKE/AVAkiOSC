@@ -113,13 +113,20 @@ Protected by HTTP Basic Auth — default credentials: `admin` / `changeme`.
 
 ### What you can do from the admin panel
 
-| Section | Actions |
+| Page | What it is for |
 |---|---|
-| **Status** | Live view of current URL, active state, auto-reset timer |
-| **Find this device** | mDNS hostname and copy buttons for OSC port, UDP port, web admin URL |
-| **Navigate** | Type any URL and press Go, or use Reload / Home / Stop / Clear Cache |
-| **Settings** | Choose what loads at the start (a website or an app), auto-reset timer, mDNS device name (saved to disk) |
+| **Kiosk** | What is on screen now, open another page, reload, start page, black screen |
 | **Apps** | Upload Node.js apps and Node-RED flows, show them on the kiosk, see their log and data |
+| **Startup** | What loads at the start (a website or an app), and when the kiosk returns to it |
+| **Schedule** | Times at which the page is loaded again, time server |
+| **Display and input** | Mouse pointer, touch, keyboard, test picture |
+| **Network** | Name and addresses to copy, IP settings (Linux) |
+| **System** | Device name, watchdog, start with the computer, restart, quit |
+| **Commands** | All OSC, UDP and HTTP commands with your own values, ready to copy into a control system |
+
+### Watchdog
+
+The desktop app starts a small second process, which starts AVAkiOSC again when it crashes, or when it does not respond for two minutes. If it keeps crashing, the pause before the next start grows up to a minute. To end AVAkiOSC, use **Quit** on the **System** page: a program that is ended in the task manager comes back. Switch the watchdog off there, or with `watchdog: false` in the configuration. It does not run with `--no-kiosk`. On the Debian kiosk, systemd does the same.
 
 ---
 
@@ -127,9 +134,9 @@ Protected by HTTP Basic Auth — default credentials: `admin` / `changeme`.
 
 AVAkiOSC runs your own apps on the kiosk and shows their pages, on macOS, Windows and Linux. It takes the same projects as [BrightSign Pack](https://github.com/DHPKE/BrightsignApp), and its packages and backups too. The installers include Node.js 24, so nothing else has to be installed.
 
-1. Open the web admin panel and press **Switch on** in the **Apps** card. It is off at first.
+1. Open the web admin panel and switch on **Run apps** on the **Apps** page. It is off at first.
 2. Choose a file or a folder, or paste flows from the clipboard, and press **Upload**.
-3. Press **Show on kiosk** to show it now, or **Load at start** to show it after every start. The same choice is in the **Settings** card: **Load at start: Website / App**.
+3. Press **Show on kiosk** to show it now, or **Load at start** to show it after every start. The same choice is on the **Startup** page: **Load at start: Website / App**.
 
 | Upload | What happens |
 |---|---|
@@ -171,6 +178,13 @@ Default port: **9000 UDP**
 | `/clear` | — | Clear browser cache and storage |
 | `/set_reset_time` | `int seconds` | Set auto-reset timer (0 = disabled) |
 | `/status` | — | Log current status to console |
+| `/test_mode` | `int` 1 or 0 | Test picture with the name and IP addresses |
+| `/hide_cursor`, `/disable_touch`, `/disable_keyboard` | `int` 1 or 0 | Hide the mouse pointer, block touch or the keyboard |
+| `/always_on_top`, `/launch_at_login` | `int` 1 or 0 | The settings of the same name |
+| `/restart_app` | — | Restart AVAkiOSC |
+| `/sync_ntp` | — | Set the clock from the time server |
+
+The **Commands** page of the web admin panel lists them ready to copy.
 
 **Example** (from TouchOSC, QLab, or any OSC app):
 - Target: `<hostname>.local` port `9000`
@@ -299,6 +313,9 @@ hmac_secret: ""
 # Start kiosk browser on launch
 autostart: true
 
+# Start AVAkiOSC again when it crashes or hangs (desktop app)
+watchdog: true
+
 # Run uploaded Node.js apps and Node-RED flows
 node_apps_enabled: false
 ```
@@ -386,7 +403,7 @@ For a dedicated Debian/Ubuntu kiosk machine that boots straight into the browser
 sudo bash Debian-installer/setup-avakiosc.sh
 ```
 
-The Debian kiosk can also host **Node.js apps and Node-RED flows** and show them in the kiosk browser: upload them in the WebAdmin's *Apps* card, and AVAkiOSC installs and runs them. Node.js and npm are installed by the setup script. See [INSTALL.md › Node.js apps](INSTALL.md#nodejs-apps).
+The Debian kiosk can also host **Node.js apps and Node-RED flows** and show them in the kiosk browser: upload them on the *Apps* page of the WebAdmin, and AVAkiOSC installs and runs them. Node.js and npm are installed by the setup script. See [INSTALL.md › Node.js apps](INSTALL.md#nodejs-apps).
 
 For the new Electron-based service on Linux, install the `.deb` from Releases and enable it as a systemd service:
 

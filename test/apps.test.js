@@ -462,6 +462,14 @@ describe('apps', { concurrency: 6 }, () => {
     assert.notEqual(chosen, port)
   })
 
+  test('both web admins have the same look and shared script', () => {
+    const [desktop, debian] = ['../electron/webadmin/index.html', '../app/webadmin.py'].map((file) => {
+      const text = fs.readFileSync(path.join(__dirname, file), 'utf8').replaceAll('\r', '')
+      return [/<style>[^]*?<\/style>/, /  \/\/ ── The same in both web admins[^]*?── End of the same part/].map((part) => part.exec(text)[0])
+    })
+    assert.deepEqual(debian, desktop)
+  })
+
   test('both web admins pack a folder so that it can be opened', async () => {
     const pages = [
       fs.readFileSync(path.join(__dirname, '../electron/webadmin/index.html'), 'utf8'),

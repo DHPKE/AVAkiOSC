@@ -13,6 +13,7 @@ const { Bonjour } = require('bonjour-service')
 const { AppManager } = require('./apps/manager')
 const { PageLoader, escape } = require('./apps/page-loader')
 const { createAppRoutes } = require('./apps/routes')
+const { watch } = require('./watchdog')
 const { DEFAULTS, parseBool, checkUrl, cleanConfig, loadConfig, saveConfig: writeConfig, isSame, checkSignature } = require('./config')
 
 const PORT_RETRY = 10 * 1000
@@ -25,6 +26,9 @@ process.on('uncaughtException', (e) => console.error('[app]', e))
 process.on('unhandledRejection', (e) => console.error('[app]', e))
 // When the terminal is gone, logging that a line could not be written would fail as well, without end
 for (const output of [process.stdout, process.stderr]) output.on('error', () => {})
+
+// A scrollbar would be a grey bar on the kiosk. Pages still scroll by touch, wheel and keys
+app.commandLine.appendSwitch('hide-scrollbars')
 
 // ── Config ─────────────────────────────────────────────────────────────────
 
@@ -61,6 +65,11 @@ let apps                 = null  // uploaded Node.js apps and Node-RED flows
 const pages = new PageLoader(() => mainWindow, () => apps)
 
 let isQuitting = false
+let endWatchdog = null // set while the watchdog runs
+
+/** How often the watchdog had to start AVAkiOSC again. Not for an AVAkiOSC that this one starts. */
+const crashes = Number(process.env.AVAKIOSC_CRASHES) || 0
+delete process.env.AVAKIOSC_CRASHES
 
 const logged = new Set()
 setInterval(() => logged.clear(), 60 * 60 * 1000)
@@ -181,6 +190,9 @@ function getStatus () {
     test_mode:        cfg.test_mode,
     always_on_top:    cfg.always_on_top,
     launch_at_login:  cfg.launch_at_login,
+    watchdog:         cfg.watchdog,
+    crashes,
+    needs_signature:  !!cfg.hmac_secret,
     ntp_server:       cfg.ntp_server,
     reload_schedules: cfg.reload_schedules
   }
@@ -513,6 +525,19 @@ function applyLoginItem () {
   }
 }
 
+/** Not during the development with --no-kiosk, where AVAkiOSC is often ended the hard way. */
+function applyWatchdog () {
+  const isWanted = cfg.watchdog && !process.argv.includes('--no-kiosk')
+  if (isWanted === !!endWatchdog) return
+  if (isWanted) {
+    const { APPIMAGE } = process.env
+    endWatchdog = watch({ dir: app.getPath('userData'), command: APPIMAGE || process.execPath, args: process.argv.slice(1) })
+  } else {
+    endWatchdog()
+    endWatchdog = null
+  }
+}
+
 function applyWindowBehavior () {
   if (!mainWindow || mainWindow.isDestroyed()) return
   mainWindow.setAlwaysOnTop(cfg.always_on_top, 'screen-saver')
@@ -590,6 +615,9 @@ function dispatch (cmd, params = {}) {
     case 'restart_app':
       restartApp()
       break
+    case 'quit_app':
+      app.quit()
+      break
     case 'sync_ntp':
       if (cfg.ntp_server) syncNtp(cfg.ntp_server)
       break
@@ -604,6 +632,11 @@ function dispatch (cmd, params = {}) {
       applyLoginItem()
       saveConfig()
       console.log(`[autostart] launch_at_login=${cfg.launch_at_login}`)
+      break
+    case 'watchdog':
+      cfg.watchdog = parseBool(params.value)
+      applyWatchdog()
+      saveConfig()
       break
     case 'status':
       console.log('[status]', JSON.stringify(getStatus()))
@@ -622,6 +655,8 @@ function isAllowed (source, address) {
 
 /** A command from the network. Whatever is in it, AVAkiOSC has to go on. */
 function receive (source, address, cmd, value) {
+  // Nobody could start the kiosk again from the network, so these need the password of the web admin
+  if (['quit_app', 'watchdog'].includes(cmd)) return warnOnce(`[${source}] ${address}: ${cmd} is only for the web admin`)
   const params = {}
   if (['start', 'restart', 'goto'].includes(cmd)) params.url = value
   if (cmd === 'set_reset_time') params.seconds = value
@@ -803,13 +838,6 @@ function startWebAdmin () {
       return res.end(fs.readFileSync(htmlPath, 'utf8'))
     }
 
-    // GET /pke-logo.svg → serve logo asset
-    if (req.method === 'GET' && url.pathname === '/pke-logo.svg') {
-      const logoPath = path.join(__dirname, 'webadmin', 'pke-logo.svg')
-      res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=86400' })
-      return res.end(fs.readFileSync(logoPath))
-    }
-
     // GET /api/status
     if (req.method === 'GET' && url.pathname === '/api/status') {
       return sendJson(res, 200, getStatus())
@@ -838,7 +866,7 @@ function startWebAdmin () {
       return readBody(req, res, (body) => {
         const editable = ['reset_time', 'mdns_name', 'kiosk',
                           'hide_cursor', 'disable_touch', 'disable_keyboard', 'test_mode',
-                          'always_on_top', 'launch_at_login',
+                          'always_on_top', 'launch_at_login', 'watchdog',
                           'ntp_server', 'reload_schedules']
         const prevHome = getHomeUrl()
         setHome(body) // first, because it can refuse
@@ -848,6 +876,7 @@ function startWebAdmin () {
         saveConfig()
         applyInputSettings()
         applyWindowBehavior()
+        applyWatchdog()
         if (cfg.launch_at_login !== previous.launch_at_login) applyLoginItem()
         if (cfg.ntp_server !== previous.ntp_server) startNtpSync()
         if (JSON.stringify(cfg.reload_schedules) !== JSON.stringify(previous.reload_schedules)) startScheduler()
@@ -1023,7 +1052,7 @@ function keepAlive (contents) {
 
 function start () {
   // One that fails must not keep the kiosk from starting
-  for (const step of [readConfig, applyLoginItem, startOsc, startUdp, startMdns, startNtpSync, startScheduler, startApps, startWebAdmin]) {
+  for (const step of [readConfig, applyWatchdog, applyLoginItem, startOsc, startUdp, startMdns, startNtpSync, startScheduler, startApps, startWebAdmin]) {
     try { step() } catch (e) { console.error(`[app] ${step.name}:`, e) }
   }
   session.defaultSession.on('will-download', (e, item) => {
@@ -1058,6 +1087,7 @@ app.on('activate', () => {
 app.on('before-quit', () => {
   if (isQuitting) return
   isQuitting = true
+  if (endWatchdog) endWatchdog()
   // Does not wait for them, which would hold up a logout
   if (apps) apps.close().catch((e) => console.error('[apps]', e.message))
   clearTimeout(resetTimer)

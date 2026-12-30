@@ -31,6 +31,7 @@ const DEFAULTS = {
   test_mode:        false,
   always_on_top:    false,
   launch_at_login:  false,
+  watchdog:         true, // starts AVAkiOSC again when it crashes or hangs
   ntp_server:       '',
   reload_schedules: [],
   node_apps_enabled: false

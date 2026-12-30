@@ -18,7 +18,6 @@ from pythonosc.udp_client import SimpleUDPClient
 import nodeapps
 
 CONFIG_FILE = os.environ.get('AVAKIOSC_CONFIG', '/etc/avakiosc/config.yaml')
-LOGO_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pke-logo.svg')
 MAX_UPLOAD_BYTES = 1024 * 1024 * 1024  # Node.js app tarballs may ship node_modules
 
 
@@ -64,7 +63,7 @@ def write_config(cfg):
 def send_osc(command, *args):
     cfg = read_config()
     client = SimpleUDPClient(
-        cfg.get('osc_bind') if cfg.get('osc_bind') not in ('0.0.0.0', '') else '127.0.0.1',
+        cfg.get('osc_bind') if cfg.get('osc_bind') not in ('0.0.0.0', '', None) else '127.0.0.1',
         cfg.get('osc_port', 9000)
     )
     client.send_message(f"/{command}", list(args))
@@ -215,335 +214,349 @@ def require_auth(handler):
 PAGE_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AVAkiOSC Admin</title>
-<style>
-*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AVAkiOSC</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b6a63'/%3E%3Cg fill='%23fff' stroke='%23fff' stroke-width='2'%3E%3Cpath d='M16 16L7 7M16 16l5-10M16 16l11-2M16 16l7 9M16 16l-6 8'/%3E%3Crect x='9' y='11' width='14' height='10' rx='2'/%3E%3Ccircle cx='7' cy='7' r='1.6'/%3E%3Ccircle cx='21' cy='6' r='1'/%3E%3Ccircle cx='27' cy='14' r='1'/%3E%3Ccircle cx='23' cy='25' r='1.6'/%3E%3Ccircle cx='10' cy='24' r='1'/%3E%3C/g%3E%3Cpath d='M14 13v6l5-3z' fill='%230b6a63'/%3E%3C/svg%3E">
+  <style>
+    /*
+     * The look of AvaScan: dark, after Apple's Human Interface Guidelines, with a source-list sidebar and a title bar.
+     * The same in both web admins: electron/webadmin/index.html and app/webadmin.py (a test compares them).
+     */
+    :root {
+      color-scheme: dark;
+      --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", Inter, Ubuntu, system-ui, sans-serif;
+      --mono: "SF Mono", ui-monospace, Menlo, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+      /* Fills carry white text; the lighter blue and red are for text on dark */
+      --blue: #0071e3; --blue-text: #6cb6ff; --green: #30d158; --orange: #ff9f0a; --red: #d70015; --red-text: #ff6961;
+      --label: rgba(255, 255, 255, .88); --label-secondary: rgba(235, 235, 245, .65); --mark: rgba(235, 235, 245, .35);
+      --separator: rgba(255, 255, 255, .08); --fill: rgba(120, 120, 128, .24); --fill-secondary: rgba(120, 120, 128, .16); --fill-hover: rgba(255, 255, 255, .05);
+      --bg-window: #1c1c1e; --bg-sidebar: #232325; --bg-elevated: #2c2c2e; --bg-control: #3a3a3c;
+      --radius: 10px; --toolbar-height: 52px; --sidebar-width: 232px;
+    }
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    [hidden] { display: none !important; }
+    body {
+      display: grid; grid-template-columns: var(--sidebar-width) minmax(0, 1fr); height: 100vh; height: 100dvh; overflow: hidden;
+      background: var(--bg-window); color: var(--label); font: 13px/1.4 var(--font); -webkit-font-smoothing: antialiased;
+    }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { border: 0; background: none; }
+    a { color: var(--blue-text); }
+    code, .mono { font-family: var(--mono); font-size: 12px; }
+    ::placeholder { color: var(--label-secondary); opacity: 1; }
+    :focus-visible { outline: 2px solid var(--blue-text); outline-offset: 1px; }
+    .symbol { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
-:root {
-  --bg:       #0d1117;
-  --surface:  #161b22;
-  --border:   #253040;
-  --accent:   #128FCF;
-  --accent2:  #4bb8f0;
-  --danger:   #f87171;
-  --text:     #e5e7eb;
-  --muted:    #7d9ab5;
-  --radius:   10px;
-}
+    /* Sidebar */
+    .sidebar { display: flex; flex-direction: column; min-height: 0; background: var(--bg-sidebar); border-right: 1px solid rgba(0, 0, 0, .5); }
+    .brand { display: flex; align-items: center; gap: 8px; flex: none; height: var(--toolbar-height); padding: 0 16px; font-size: 14px; font-weight: 600; letter-spacing: -.01em; }
+    .brand svg { width: 22px; height: 22px; }
+    .source-list { flex: 1; overflow-y: auto; padding: 0 10px 12px; }
+    .source-list h2 { margin: 10px 0 2px; padding: 3px 8px; color: var(--label-secondary); font-size: 11px; font-weight: 600; }
+    .source-list a { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border-radius: 6px; color: inherit; text-decoration: none; }
+    .source-list a:hover { background: var(--fill-hover); }
+    .source-list a[aria-current] { background: var(--fill); }
+    .source-list a:focus-visible { outline-offset: -2px; }
+    .source-list .symbol { color: var(--blue-text); }
+    .sidebar-footer { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--separator); color: var(--label-secondary); font-size: 11px; }
+    .dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--mark); }
+    .dot.active { background: var(--green); }
 
-body {
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  background: var(--bg);
-  color: var(--text);
-  min-height: 100vh;
-  padding: 0 0 40px;
-}
+    /* Title bar */
+    main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+    .toolbar { display: flex; align-items: center; gap: 10px; flex: none; height: var(--toolbar-height); padding: 0 20px; border-bottom: 1px solid var(--separator); }
+    .toolbar h1 { font-size: 15px; font-weight: 600; white-space: nowrap; }
+    .subtitle { color: var(--label-secondary); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .nav-toggle, .nav-backdrop { display: none; }
 
-header {
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  padding: 18px 28px;
-  display: flex;
-  align-items: center;
-  gap: 16px;
-}
-header h1 { font-size: 1.25rem; font-weight: 700; color: var(--accent); letter-spacing: -0.5px; }
-header .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex-shrink: 0; transition: background 0.3s; }
-header .dot.active { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
-header .status-text { font-size: 0.85rem; color: var(--muted); }
-header .spacer { flex: 1; }
-header .hostname { font-size: 0.85rem; color: var(--accent2); font-family: 'SF Mono', 'Fira Code', monospace; }
+    /* A page: groups of rows with the name on the left and the control on the right */
+    .view { flex: 1; overflow: auto; min-height: 0; padding: 20px 20px 72px; }
+    .view > section { max-width: 820px; }
+    .view h3 { margin: 20px 16px 6px; color: var(--label-secondary); font-size: 12px; font-weight: 600; }
+    .view section > h3:first-child { margin-top: 0; }
+    .group { border-radius: var(--radius); background: var(--bg-elevated); }
+    .group > * + *, .part > * + * { border-top: 1px solid var(--separator); }
+    .row { display: flex; align-items: center; gap: 6px 16px; min-height: 42px; padding: 6px 16px; }
+    .row > :first-child { flex: 1 1 180px; min-width: 0; font-weight: 500; }
+    .row small, .note { display: block; color: var(--label-secondary); font-size: 11px; font-weight: 400; }
+    .row > .value { flex: 0 1 auto; min-width: 0; text-align: right; overflow-wrap: anywhere; color: var(--label-secondary); }
+    .row > .control { flex: 0 1 380px; min-width: 0; display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+    .note { padding: 6px 16px 0; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .group > .actions { padding: 8px 16px; }
+    .save { margin-top: 12px; justify-content: flex-end; }
+    .muted { color: var(--label-secondary); font-size: 12px; }
 
-main {
-  max-width: 1100px;
-  margin: 28px auto;
-  padding: 0 20px;
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-  gap: 20px;
-}
+    /* Controls */
+    .btn { height: 28px; padding: 0 14px; border-radius: 7px; background: var(--bg-control); font-weight: 500; white-space: nowrap; }
+    .btn:hover { background: #48484a; }
+    .btn-primary { background: var(--blue); color: white; }
+    .btn-primary:hover { background: #0068d1; }
+    .btn-danger { color: var(--red-text); }
+    .btn-danger:hover { background: var(--red); color: white; }
+    .btn:disabled { background: var(--fill-secondary); color: var(--label-secondary); opacity: .7; }
+    .icon-button { place-items: center; width: 30px; height: 28px; flex: none; border-radius: 7px; color: var(--label-secondary); }
+    .icon-button:hover { background: var(--fill-secondary); color: var(--label); }
+    .end { margin-left: auto; }
+    input:not([type=checkbox]):not([type=radio]), select, textarea { width: 100%; min-width: 0; height: 28px; padding: 0 8px; border: 0; border-radius: 6px; background: var(--fill); }
+    select option { background: var(--bg-elevated); }
+    input[type=file] { padding: 2px; }
+    input[type=file]::file-selector-button { height: 24px; margin-right: 8px; padding: 0 10px; border: 0; border-radius: 5px; background: var(--bg-control); color: inherit; font: inherit; font-weight: 500; }
+    input[type=number].short { width: 100px; flex: none; }
+    input[type=time] { width: 100px !important; flex: none; }
+    textarea { height: 90px !important; padding: 6px 8px !important; resize: vertical; font: 12px var(--mono); }
+    .switch { appearance: none; flex: none; position: relative; width: 38px; height: 22px; border-radius: 11px; background: var(--fill); transition: background .2s; }
+    .switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: white; transition: transform .2s; }
+    .switch:checked { background: var(--green); }
+    .switch:checked::after { transform: translateX(16px); }
+    .switch:disabled { opacity: .5; }
+    .segments { display: inline-flex; gap: 2px; flex: none; padding: 2px; border-radius: 8px; background: var(--fill-secondary); }
+    .segments label { position: relative; }
+    .segments input { position: absolute; inset: 0; opacity: 0; }
+    .segments span, .seg { display: flex; align-items: center; height: 26px; padding: 0 14px; border-radius: 6px; color: var(--label-secondary); font-weight: 500; }
+    .segments span:hover, .seg:hover { color: var(--label); }
+    .segments input:checked + span, .seg.active { background: #636366; color: var(--label); }
+    .segments input:focus-visible + span { outline: 2px solid var(--blue-text); }
 
-.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 22px 24px; }
-.card.wide { grid-column: 1 / -1; }
-.card h2 { font-size: 0.7rem; font-weight: 600; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); margin-bottom: 16px; }
+    /* Schedules */
+    .days { display: flex; flex-wrap: wrap; gap: 4px; }
+    .day { min-width: 38px; height: 26px; border-radius: 6px; background: var(--fill); color: var(--label-secondary); }
+    .day[aria-pressed=true] { background: var(--blue); color: white; font-weight: 600; }
 
-.mdns-name { font-size: 1.5rem; font-weight: 700; color: var(--accent); font-family: 'SF Mono', 'Fira Code', monospace; margin-bottom: 16px; word-break: break-all; }
-.addr-table { width: 100%; border-collapse: collapse; }
-.addr-table td { padding: 6px 8px; font-size: 0.85rem; border-bottom: 1px solid var(--border); }
-.addr-table td:first-child { color: var(--muted); width: 90px; }
-.addr-table td:last-child { font-family: 'SF Mono', 'Fira Code', monospace; }
-.addr-table tr:last-child td { border-bottom: none; }
-.addr-table .copy-btn { float: right; background: none; border: 1px solid var(--border); color: var(--muted); padding: 1px 7px; border-radius: 4px; font-size: 0.72rem; cursor: pointer; }
-.addr-table .copy-btn:hover { color: var(--accent); border-color: var(--accent); }
-.ip-row { margin-top: 12px; font-size: 0.8rem; color: var(--muted); }
-.ip-row span { color: var(--text); font-family: 'SF Mono', 'Fira Code', monospace; }
+    /* Apps */
+    summary { padding: 11px 16px; font-weight: 500; }
+    details > .part { border-top: 1px solid var(--separator); }
+    .app { padding: 12px 16px; }
+    .app-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 8px; }
+    .app-head strong { font-size: 13px; font-weight: 600; }
+    .pill { padding: 0 8px; border-radius: 10px; background: var(--fill-secondary); color: var(--label-secondary); font-size: 11px; }
+    .pill.ok { background: var(--green); color: black; }
+    .pill.warn { background: var(--orange); color: black; }
+    .pill.bad { background: var(--red); color: white; }
+    .app-err, .app-note { margin-bottom: 8px; color: var(--orange); font-size: 12px; overflow-wrap: anywhere; }
+    .app-err { color: var(--red-text); }
+    .app-panel { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--separator); }
+    .view .app-panel h3 { margin: 14px 0 6px; }
+    .view .app-panel h3:first-child { margin-top: 0; }
+    .data-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+    .field label { display: block; margin-bottom: 3px; }
+    .field label, .field small { color: var(--label-secondary); font-size: 12px; }
+    .log-box { max-height: 320px; margin: 8px 0; padding: 8px 12px; overflow: auto; border-radius: var(--radius); background: var(--bg-elevated); font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+    .app .log-box { background: var(--bg-window); }
+    .outputs { width: 100%; border-collapse: collapse; }
+    .outputs td { height: 28px; padding: 4px 8px 4px 0; border-top: 1px solid var(--separator); overflow-wrap: anywhere; }
 
-.status-badge { display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border-radius: 20px; font-size: 0.82rem; font-weight: 600; margin-bottom: 14px; background: rgba(107,114,128,0.15); color: var(--muted); border: 1px solid var(--border); }
-.status-badge.active { background: rgba(52,211,153,0.1); color: var(--accent); border-color: rgba(52,211,153,0.3); }
-.status-badge .led { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-.current-url { font-size: 0.83rem; color: var(--muted); word-break: break-all; margin-bottom: 4px; }
-.current-url strong { color: var(--text); font-weight: 400; }
+    /* Commands */
+    .command { padding: 8px 16px; }
+    .command strong { font-weight: 500; }
+    .lines { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .copy { display: inline-flex; align-items: center; gap: 10px; max-width: 100%; min-height: 28px; padding: 3px 10px; border-radius: 6px; background: var(--fill); text-align: left; }
+    .copy:hover { background: var(--bg-control); }
+    .copy code { overflow-wrap: anywhere; }
+    .copy span { color: var(--label-secondary); font-size: 11px; white-space: nowrap; }
+    .copy .symbol { width: 14px; height: 14px; color: var(--blue-text); }
 
-.url-row { display: flex; gap: 8px; margin-bottom: 12px; }
-input[type="url"], input[type="text"], input[type="number"] {
-  background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text);
-  padding: 9px 12px; font-size: 0.88rem; width: 100%; outline: none; transition: border-color 0.2s;
-}
-input:focus { border-color: var(--accent2); }
-.btn { padding: 9px 18px; border-radius: 6px; border: none; font-size: 0.88rem; font-weight: 600; cursor: pointer; white-space: nowrap; transition: opacity 0.15s; }
-.btn:hover { opacity: 0.85; }
-.btn-primary   { background: var(--accent);  color: #111; }
-.btn-secondary { background: var(--border);  color: var(--text); }
-.btn-danger    { background: rgba(248,113,113,0.15); color: var(--danger); border: 1px solid rgba(248,113,113,0.3); }
-.action-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 8px; }
+    #toast {
+      position: fixed; bottom: 20px; left: 50%; z-index: 9; width: max-content; max-width: min(560px, calc(100vw - 32px)); padding: 10px 16px; transform: translateX(-50%);
+      border: 1px solid rgba(255, 255, 255, .1); border-radius: var(--radius); background: var(--bg-control); box-shadow: 0 8px 30px rgba(0, 0, 0, .45); opacity: 0; visibility: hidden; transition: opacity .2s, visibility .2s;
+    }
+    #toast.show { opacity: 1; visibility: visible; }
+    #toast.error { background: var(--red); color: white; }
 
-.field { margin-bottom: 14px; }
-.field label { display: block; font-size: 0.78rem; color: var(--muted); margin-bottom: 5px; }
+    ::-webkit-scrollbar { width: 10px; height: 10px; }
+    ::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 5px; background: rgba(255, 255, 255, .2) padding-box; }
+    ::-webkit-scrollbar-corner { background: transparent; }
 
-.apps-table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 0.85rem; }
-.apps-table th { text-align: left; font-size: 0.7rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--border); }
-.apps-table td { padding: 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
-.apps-table tr:last-child td { border-bottom: none; }
-.apps-table .app-name { font-weight: 600; }
-.apps-table .app-sub { color: var(--muted); font-size: 0.75rem; margin-top: 2px; }
-.apps-table .app-err { color: var(--danger); font-size: 0.75rem; margin-top: 2px; }
-.apps-table .app-note { color: #facc15; font-size: 0.75rem; margin-top: 2px; }
-.mono { font-family: 'SF Mono', 'Fira Code', monospace; font-size: 0.92em; }
-.btn:disabled { opacity: 0.35; cursor: not-allowed; }
-.data-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
-.data-grid select, .data-grid input[type=password] { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 9px 12px; }
-.data-grid small, .data-grid a { color: var(--muted); font-size: 0.74rem; }
-.apps-table .btns { display: flex; flex-wrap: wrap; gap: 6px; }
-.btn-sm { padding: 5px 10px; font-size: 0.76rem; }
-.pill { display: inline-block; padding: 2px 9px; border-radius: 10px; font-size: 0.75rem; font-weight: 600; background: rgba(107,114,128,0.15); color: var(--muted); }
-.pill.ok   { background: rgba(18,143,207,0.15); color: var(--accent2); }
-.pill.warn { background: rgba(250,204,21,0.12); color: #facc15; }
-.pill.bad  { background: rgba(248,113,113,0.15); color: var(--danger); }
-.start-switch { display:grid; grid-template-columns:1fr 1fr; border:1px solid var(--border); border-radius:6px; overflow:hidden; }
-.start-switch label { margin:0; cursor:pointer; }
-.start-switch input { position:absolute; opacity:0; width:auto; }
-.start-switch span { display:block; padding:9px; text-align:center; font-size:0.88rem; color:var(--muted); background:var(--bg); }
-.start-switch input:checked + span { background:var(--accent); color:#fff; font-weight:600; }
-.start-switch input:focus-visible + span { outline:2px solid var(--accent2); outline-offset:-2px; }
-#start-app select { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 9px 12px; }
-.upload-row { display: grid; grid-template-columns: 2fr 1fr 110px auto; gap: 8px; align-items: end; }
-.upload-row .field { margin-bottom: 0; }
-input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
-.log-box { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; margin-top: 12px; max-height: 320px; overflow: auto; font: 0.75rem/1.45 'SF Mono', 'Fira Code', monospace; white-space: pre-wrap; word-break: break-all; color: var(--text); }
-.muted { color: var(--muted); font-size: 0.82rem; }
-.progress { height: 4px; background: var(--border); border-radius: 2px; margin-top: 10px; overflow: hidden; display: none; }
-.progress > div { height: 100%; width: 0; background: var(--accent); transition: width 0.2s; }
-@media (max-width: 700px) { .upload-row { grid-template-columns: 1fr; } }
-
-#toast {
-  position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%) translateY(20px);
-  background: #1a1a2e; border: 1px solid var(--accent); color: var(--accent); padding: 10px 24px;
-  border-radius: 24px; font-size: 0.85rem; font-weight: 500; pointer-events: none; opacity: 0;
-  transition: opacity 0.25s, transform 0.25s; z-index: 999;
-}
-#toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
-</style>
+    /* Narrow windows: the sidebar slides in */
+    @media (max-width: 900px) {
+      body { grid-template-columns: minmax(0, 1fr); }
+      .toolbar { padding: 0 10px; }
+      .nav-toggle { display: grid; }
+      .sidebar { position: fixed; z-index: 5; inset: 0 auto 0 0; width: min(280px, 85vw); visibility: hidden; transform: translateX(-100%); transition: transform .2s ease, visibility .2s; }
+      .nav-open .sidebar { visibility: visible; transform: none; box-shadow: 0 8px 30px rgba(0, 0, 0, .45); }
+      .nav-open .nav-backdrop { display: block; position: fixed; z-index: 4; inset: 0; background: rgba(0, 0, 0, .4); }
+    }
+    /* Phones: the control below its name */
+    @media (max-width: 640px) {
+      .view { padding: 12px 12px 72px; }
+      .row { flex-wrap: wrap; }
+      .row:has(> .value) { flex-wrap: nowrap; }
+      .row:has(> .value) > :first-child { flex-basis: 90px; }
+      .row > .control { flex: 1 1 100%; justify-content: flex-start; }
+    }
+    @media (pointer: coarse) {
+      .btn, .copy, .day, .segments span, .seg, .source-list a, input:not([type=checkbox]):not([type=radio]), select { height: auto; min-height: 40px; }
+      input[type=file]::file-selector-button { height: 34px; }
+      .icon-button { width: 40px; height: 40px; }
+      input, select, textarea { font-size: 16px !important; } /* smaller text makes iOS zoom in on focus */
+    }
+    @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+  </style>
 </head>
 <body>
 
-<header>
-  <img src="/pke-logo.svg" alt="PKE" style="height:26px;width:auto;flex-shrink:0" onerror="this.style.display='none'">
-  <div style="width:1px;height:22px;background:var(--border);flex-shrink:0"></div>
-  <div class="dot" id="hdr-dot"></div>
-  <h1>AVAkiOSC</h1>
-  <span class="status-text" id="hdr-status">connecting…</span>
-  <div class="spacer"></div>
-  <span class="hostname" id="hdr-hostname"></span>
-</header>
+<aside class="sidebar" id="sidebar">
+  <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#0b6a63"/><g fill="#fff" stroke="#fff" stroke-width="2"><path d="M16 16L7 7M16 16l5-10M16 16l11-2M16 16l7 9M16 16l-6 8"/><rect x="9" y="11" width="14" height="10" rx="2"/><circle cx="7" cy="7" r="1.6"/><circle cx="21" cy="6" r="1"/><circle cx="27" cy="14" r="1"/><circle cx="23" cy="25" r="1.6"/><circle cx="10" cy="24" r="1"/></g><path d="M14 13v6l5-3z" fill="#0b6a63"/></svg>AVAkiOSC</div>
+  <nav class="source-list" aria-label="Pages">
+    <h2>Show</h2>
+    <a href="#kiosk"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>Kiosk</a>
+    <a href="#apps"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg>Apps</a>
+    <a href="#startup"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9M6.3 7a8 8 0 1 0 11.4 0"/></svg>Startup</a>
+    <h2>Device</h2>
+    <a href="#display"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"/></svg>Display and input</a>
+    <a href="#network"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18"/></svg>Network</a>
+    <h2>Control</h2>
+    <a href="#commands"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6l5 6-5 6M12 18h8"/></svg>Commands</a>
+  </nav>
+  <footer class="sidebar-footer"><span class="dot" id="hdr-dot"></span><span id="hdr-status">connecting…</span></footer>
+</aside>
+<div class="nav-backdrop" onclick="toggleMenu(false)"></div>
 
 <main>
-
-  <div class="card wide">
-    <h2>Find this device on the network</h2>
-    <table class="addr-table">
-      <tbody>
-        <tr><td>OSC (UDP)</td><td id="addr-osc">—</td></tr>
-        <tr><td>UDP Text</td><td id="addr-udp">—</td></tr>
-        <tr><td>Web Admin</td><td id="addr-web">—</td></tr>
-      </tbody>
-    </table>
-    <div class="ip-row">IP addresses: <span id="ip-list">—</span></div>
-  </div>
-
-  <div class="card">
-    <h2>Status</h2>
-    <div class="status-badge" id="status-badge">
-      <span class="led"></span>
-      <span id="status-label">Inactive</span>
+  <header class="toolbar">
+    <button class="icon-button nav-toggle" id="nav-toggle" aria-label="Pages" aria-controls="sidebar" aria-expanded="false" onclick="toggleMenu()"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+    <h1 id="view-title"></h1>
+    <span class="subtitle" id="hdr-hostname"></span>
+  </header>
+  <div class="view" id="view">
+  <section data-page="kiosk">
+    <div class="group">
+      <div class="row"><span>Start page</span><span class="value" id="status-home">—</span></div>
+      <div class="row"><span>Returns to the start page</span><span class="value" id="status-reset">—</span></div>
+      <div class="row"><span>Browser</span><span class="value" id="status-engine">—</span></div>
     </div>
-    <p class="current-url">Home: <strong id="status-home">—</strong></p>
-    <p class="current-url" style="margin-top:6px">Auto-reset: <strong id="status-reset">—</strong></p>
-    <p class="current-url" style="margin-top:6px">Browser: <strong id="status-engine">—</strong></p>
-  </div>
-
-  <div class="card">
-    <h2>Navigate</h2>
-    <div class="url-row">
-      <input type="url" id="nav-url" placeholder="https://…" autocomplete="off">
-      <button class="btn btn-primary" onclick="sendNav()">Go</button>
-    </div>
-    <div class="action-grid">
-      <button class="btn btn-secondary" onclick="cmd('reload')">Reload</button>
-      <button class="btn btn-secondary" onclick="cmd('start')">Start</button>
-      <button class="btn btn-secondary" onclick="cmd('restart')">Restart</button>
-      <button class="btn btn-secondary" onclick="cmd('stop')">Stop</button>
-      <button class="btn btn-danger"    onclick="cmd('clear')">Clear Cache</button>
-    </div>
-  </div>
-
-  <div class="card">
-    <h2>Settings</h2>
-    <div class="field">
-      <label>Load at start</label>
-      <div class="start-switch">
-        <label><input type="radio" name="start-mode" value="website" checked onchange="showStartMode()"><span>Website</span></label>
-        <label><input type="radio" name="start-mode" value="app" onchange="showStartMode()"><span>App</span></label>
+    <h3>Control</h3>
+    <div class="group">
+      <div class="row"><label for="nav-url">Open a page</label><form class="control" onsubmit="sendNav();return false"><input type="url" id="nav-url" placeholder="https://…" autocomplete="off"><button class="btn btn-primary">Open</button></form></div>
+      <div class="actions">
+        <button class="btn" onclick="cmd('reload', 'Loading again')">Reload</button>
+        <button class="btn" onclick="cmd('start', 'Starting the browser')">Start browser</button>
+        <button class="btn" onclick="cmd('restart', 'Restarting the browser')">Restart browser</button>
+        <button class="btn" onclick="cmd('stop', 'Closing the browser')">Close browser</button>
+        <button class="btn btn-danger end" onclick="clearBrowser()">Clear browser data…</button>
       </div>
     </div>
-    <div class="field" id="start-website">
-      <label>Website URL</label>
-      <input type="url" id="cfg-start-url" placeholder="https://example.com">
-    </div>
-    <div id="start-app" hidden>
-      <div class="field">
-        <label>App</label>
-        <select id="cfg-start-app" onchange="showStartPage()"></select>
-      </div>
-      <div class="field">
-        <label>Page of the app</label>
-        <input type="text" id="cfg-start-page" placeholder="/dashboard" autocomplete="off">
-      </div>
-      <p class="muted" id="start-app-hint" style="margin-bottom:12px"></p>
-    </div>
-    <div class="field">
-      <label>Auto-reset timer (seconds, 0 = disabled)</label>
-      <input type="number" id="cfg-reset-time" min="0" step="60">
-    </div>
-    <button class="btn btn-primary" style="width:100%" onclick="saveSettings()">Save &amp; restart service</button>
-  </div>
+  </section>
 
-  <div class="card">
-    <h2>Screensaver</h2>
-    <div class="field">
-      <label>Enabled</label>
-      <select id="cfg-screensaver-enabled">
-        <option value="true">Enabled</option>
-        <option value="false">Disabled</option>
-      </select>
+  <section data-page="apps" hidden>
+    <div class="group">
+      <div class="row"><label for="apps-toggle">Run apps<small id="apps-runtime"></small></label><button class="btn" id="apps-runtime-btn" hidden onclick="installRuntime()">Install Node.js</button><input type="checkbox" role="switch" class="switch" id="apps-toggle" onchange="setAppsEnabled(this.checked)"></div>
     </div>
-    <div class="field">
-      <label>Idle timeout (seconds)</label>
-      <input type="number" id="cfg-screensaver-timeout" min="10" step="10">
-    </div>
-    <button class="btn btn-primary" style="width:100%" onclick="saveSettings()">Save &amp; restart service</button>
-  </div>
-
-  <div class="card">
-    <h2>Display</h2>
-    <div class="field">
-      <label>Screen rotation</label>
-      <select id="cfg-rotation">
-        <option value="normal">Normal (0&deg;)</option>
-        <option value="left">Left (90&deg; CCW)</option>
-        <option value="right">Right (90&deg; CW)</option>
-        <option value="inverted">Inverted (180&deg;)</option>
-      </select>
-    </div>
-    <button class="btn btn-primary" style="width:100%" onclick="applyRotation()">Apply rotation</button>
-  </div>
-
-  <div class="card">
-    <h2>Virtual Keyboard</h2>
-    <div class="status-badge" id="kbd-badge">
-      <span class="led"></span>
-      <span id="kbd-label">Unknown</span>
-    </div>
-    <p class="current-url" style="margin-bottom:12px">Shows an on-screen keyboard automatically when a text field is focused in the kiosk browser.</p>
-    <div class="action-grid">
-      <button class="btn btn-primary" onclick="setKeyboard(true)">Enable</button>
-      <button class="btn btn-secondary" onclick="setKeyboard(false)">Disable</button>
-    </div>
-  </div>
-
-  <div class="card wide" id="apps-card">
-    <h2>Apps: Node.js and Node-RED</h2>
-    <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:6px">
-      <div class="status-badge" id="apps-badge" style="margin-bottom:0">
-        <span class="led"></span>
-        <span id="apps-label">Unknown</span>
-      </div>
-      <span class="muted" id="apps-runtime">Runtime: —</span>
-      <div class="spacer" style="flex:1"></div>
-      <button class="btn btn-secondary btn-sm" id="apps-runtime-btn" style="display:none" onclick="installRuntime()">Install Node.js runtime</button>
-      <button class="btn btn-primary btn-sm" id="apps-enable-btn" onclick="setAppsEnabled(true)">Enable</button>
-      <button class="btn btn-secondary btn-sm" id="apps-disable-btn" onclick="setAppsEnabled(false)">Disable</button>
-    </div>
-    <p class="current-url" style="margin:10px 0 14px">Upload Node-RED flows (.json), a Node.js project or Node-RED user folder (.zip, .tgz, .tar.xz ...), a package or backup of BrightSign Pack (.zip), or a script (.js). AVAkiOSC installs the modules, runs the app with <span class="mono">PORT</span> set and finds its page. Uploading an existing name replaces that app.</p>
-    <pre class="log-box" id="apps-runtime-log" style="display:none"></pre>
-
-    <div id="apps-body" style="display:none">
-      <div class="upload-row">
-        <div class="field">
-          <label>App or flows</label>
-          <input type="file" id="app-file" accept=".json,.zip,.js,.cjs,.mjs,.tar,.tgz,.gz,.txz,.xz,.tbz2,.bz2" onchange="clearOther('app-folder')">
-          <label style="margin-top:8px">or a whole folder: project, Node-RED folder, package</label>
-          <input type="file" id="app-folder" webkitdirectory onchange="clearOther('app-file')">
+    <pre class="log-box" id="apps-runtime-log" hidden></pre>
+    <div id="apps-body" hidden>
+      <h3>Node.js and Node-RED</h3>
+    <div class="group">
+      <details id="app-add"><summary>Add or replace an app</summary>
+        <div class="part">
+          <div class="row"><label for="app-file">File<small>Flows (.json), project, Node-RED folder or BrightSign Pack package (.zip, .tgz), script (.js)</small></label><div class="control"><input type="file" id="app-file" accept=".json,.zip,.tgz,.gz,.tar,.txz,.xz,.tbz2,.bz2,.js,.cjs,.mjs" onchange="clearOther('app-folder')"></div></div>
+          <div class="row"><label for="app-folder">or a whole folder</label><div class="control"><input type="file" id="app-folder" webkitdirectory onchange="clearOther('app-file')"></div></div>
+          <div class="row"><label for="app-name">Name<small>Optional. An app with the same name is replaced and keeps its port and data</small></label><div class="control"><input type="text" id="app-name" placeholder="from the file" autocomplete="off"></div></div>
+          <div class="row"><label for="app-port">Port<small>Optional</small></label><input type="number" class="short" id="app-port" min="1024" max="65535" placeholder="auto"></div>
+          <div class="row"><small>Apps can do everything that AVAkiOSC may do on this computer. Only upload what you trust.</small><button class="btn btn-primary" id="app-upload-btn" onclick="uploadApp()">Upload</button></div>
         </div>
-        <div class="field">
-          <label>Name (optional)</label>
-          <input type="text" id="app-name" placeholder="my-app" autocomplete="off">
-        </div>
-        <div class="field">
-          <label>Port (optional)</label>
-          <input type="number" id="app-port" min="1024" max="65535" placeholder="auto">
-        </div>
-        <button class="btn btn-primary" id="app-upload-btn" onclick="uploadApp()">Upload</button>
-      </div>
-      <div class="progress" id="app-progress"><div></div></div>
+      </details>
+    </div>
+      <h3>Your apps</h3>
+      <div class="group" id="apps-rows"></div>
+      <p class="note" id="apps-empty" hidden>No apps yet. Add one above.</p>
 
-      <table class="apps-table">
-        <thead><tr><th>App</th><th>Port</th><th>State</th><th>Autostart</th><th>Actions</th></tr></thead>
-        <tbody id="apps-rows"><tr><td colspan="5" class="muted">No apps uploaded yet.</td></tr></tbody>
-      </table>
-
-      <form id="app-data-wrap" style="display:none;margin-top:16px" onsubmit="saveData();return false">
-        <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
-          <span class="muted">Data: <strong id="app-data-name" style="color:var(--text)"></strong></span>
-          <div style="flex:1"></div>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="closeData()">Close</button>
-        </div>
-        <div class="data-grid" id="app-inputs"></div>
-        <div class="data-grid">
-          <div class="field"><label>Add a variable (process.env)</label><input type="text" id="new-name" placeholder="NAME" autocomplete="off"></div>
-          <div class="field"><label>Its value</label><input type="text" id="new-value" autocomplete="off"></div>
-          <div class="field"><label>Page on the kiosk</label><input type="text" id="app-page" autocomplete="off"></div>
-        </div>
-        <button class="btn btn-primary btn-sm">Save</button>
-        <table class="apps-table"><thead><tr><th>Output</th><th>Value</th></tr></thead><tbody id="app-outputs"></tbody></table>
+      <form id="app-data-wrap" style="display:none" onsubmit="saveData();return false">
+        <h3>Data of <span id="app-data-name"></span></h3>
+        <div class="group"><div class="app">
+          <div class="data-grid" id="app-inputs"></div>
+          <div class="data-grid" style="margin-top:10px">
+            <div class="field"><label for="new-name">Add a variable (process.env)</label><input type="text" id="new-name" placeholder="NAME" autocomplete="off"></div>
+            <div class="field"><label for="new-value">Its value</label><input type="text" id="new-value" autocomplete="off"></div>
+            <div class="field"><label for="app-page">Page on the kiosk</label><input type="text" id="app-page" autocomplete="off"></div>
+          </div>
+          <div class="actions save"><button type="button" class="btn" onclick="closeData()">Close</button><button class="btn btn-primary">Save</button></div>
+          <div class="app-panel"><h3>Outputs</h3><table class="outputs"><tbody id="app-outputs"></tbody></table></div>
+        </div></div>
       </form>
 
       <div id="app-log-wrap" style="display:none">
-        <div style="display:flex;align-items:center;gap:8px;margin-top:16px">
-          <span class="muted">Log: <strong id="app-log-name" style="color:var(--text)"></strong></span>
-          <div style="flex:1"></div>
-          <button class="btn btn-secondary btn-sm" onclick="loadLog()">Refresh</button>
-          <button class="btn btn-secondary btn-sm" onclick="closeLog()">Close</button>
-        </div>
+        <h3>Log of <span id="app-log-name"></span></h3>
         <pre class="log-box" id="app-log"></pre>
+        <div class="actions save"><button class="btn" onclick="closeLog()">Close</button></div>
       </div>
     </div>
-  </div>
+  </section>
 
+  <section data-page="startup" hidden>
+    <div class="group">
+      <div class="row"><span>Load at start</span>
+        <div class="segments" role="radiogroup" aria-label="Load at start">
+          <label><input type="radio" name="start-mode" value="website" checked onchange="showStartMode()"><span>Website</span></label>
+          <label><input type="radio" name="start-mode" value="app" onchange="showStartMode()"><span>App</span></label>
+        </div>
+      </div>
+      <div class="row" id="start-website"><label for="cfg-start-url">Website</label><div class="control"><input type="url" id="cfg-start-url" placeholder="https://example.com"></div></div>
+      <div class="part" id="start-app" hidden>
+        <div class="row"><label for="cfg-start-app">App</label><div class="control"><select id="cfg-start-app" onchange="showStartPage()"></select></div></div>
+        <div class="row"><label for="cfg-start-page">Page of the app<small id="start-app-hint"></small></label><div class="control"><input type="text" id="cfg-start-page" placeholder="/dashboard" autocomplete="off"></div></div>
+      </div>
+      <div class="row"><label for="cfg-reset-time">Return to this page after<small>Seconds after the last command, 0 = never</small></label><input type="number" class="short" id="cfg-reset-time" min="0" step="60"></div>
+    </div>
+    <div class="actions save"><span class="muted">The screen goes dark for a moment</span><button class="btn btn-primary" onclick="saveSettings()">Save and restart the kiosk</button></div>
+  </section>
+
+  <section data-page="display" hidden>
+    <div class="group">
+      <div class="row"><label for="cfg-rotation">Rotation</label><div class="control"><select id="cfg-rotation">
+        <option value="normal">Normal (0°)</option>
+        <option value="left">Left (90° counterclockwise)</option>
+        <option value="right">Right (90° clockwise)</option>
+        <option value="inverted">Upside down (180°)</option>
+      </select><button class="btn" onclick="applyRotation()">Apply</button></div></div>
+      <div class="row"><label for="tog-keyboard">On-screen keyboard<small><span id="kbd-label">Appears when somebody taps a text field</span></small></label><input type="checkbox" role="switch" class="switch" id="tog-keyboard" onchange="setKeyboard(this.checked)"></div>
+    </div>
+    <h3>Screensaver</h3>
+    <div class="group">
+      <div class="row"><label for="cfg-screensaver-enabled">Show a clock when nobody uses the kiosk</label><input type="checkbox" role="switch" class="switch" id="cfg-screensaver-enabled"></div>
+      <div class="row"><label for="cfg-screensaver-timeout">After<small>Seconds, at least 10</small></label><input type="number" class="short" id="cfg-screensaver-timeout" min="10" step="10"></div>
+    </div>
+    <div class="actions save"><span class="muted">The screen goes dark for a moment</span><button class="btn btn-primary" onclick="saveScreensaver()">Save and restart the kiosk</button></div>
+  </section>
+
+  <section data-page="network" hidden>
+    <div class="group">
+      <div class="row"><span>Name</span><span class="value mono" id="mdns-hostname">—</span><button class="btn" data-from="mdns-hostname" aria-label="Copy the name">Copy</button></div>
+      <div class="row"><span>IP addresses</span><span class="value mono" id="ip-list">—</span><button class="btn" data-from="ip-list" aria-label="Copy the IP addresses">Copy</button></div>
+      <div class="row"><span>OSC (UDP)</span><span class="value mono" id="addr-osc">—</span><button class="btn" data-from="addr-osc" aria-label="Copy the OSC address">Copy</button></div>
+      <div class="row"><span>Text commands (UDP)</span><span class="value mono" id="addr-udp">—</span><button class="btn" data-from="addr-udp" aria-label="Copy the UDP address">Copy</button></div>
+      <div class="row"><span>This web admin</span><span class="value mono" id="addr-web">—</span><button class="btn" data-from="addr-web" aria-label="Copy the address of the web admin">Copy</button></div>
+    </div>
+  </section>
+
+  <section data-page="commands" hidden>
+    <p class="muted" style="margin:0 16px 12px">Everything that a control system can send to this device. Click a command to copy it.</p>
+    <div class="group">
+      <div class="row"><span>Protocol</span>
+        <div class="segments" role="radiogroup" aria-label="Protocol">
+          <label><input type="radio" name="protocol" value="osc" checked onchange="renderCommands()"><span>OSC</span></label>
+          <label><input type="radio" name="protocol" value="udp" onchange="renderCommands()"><span>UDP text</span></label>
+          <label><input type="radio" name="protocol" value="http" onchange="renderCommands()"><span>HTTP</span></label>
+        </div>
+      </div>
+      <div class="row"><label for="target-host">Send to</label><div class="control"><select id="target-host" onchange="renderCommands()"></select><button class="btn" onclick="this.dataset.copy = $('target-host').value">Copy</button></div></div>
+      <div class="row"><span>Port</span><span class="value mono" id="target-port">—</span><button class="btn" data-from="target-port" aria-label="Copy the port">Copy</button></div>
+      <div class="row" id="target-url-row" hidden><span>URL</span><span class="value mono" id="target-url"></span><button class="btn" data-from="target-url" aria-label="Copy the URL">Copy</button></div>
+    </div>
+    <p class="note" id="target-note"></p>
+    <h3>Your values, used in the commands below</h3>
+    <div class="group">
+      <div class="row"><label for="sample-url">Page</label><div class="control"><input type="url" id="sample-url" placeholder="https://example.com" autocomplete="off" oninput="renderCommands()"></div></div>
+      <div class="row" hidden><label for="sample-app">App</label><div class="control"><input type="text" id="sample-app" list="app-names" placeholder="my-app" autocomplete="off" oninput="renderCommands()"><datalist id="app-names"></datalist></div></div>
+      <div class="row"><label for="sample-seconds">Seconds</label><div class="control"><input type="number" class="short" id="sample-seconds" min="0" value="300" oninput="renderCommands()"></div></div>
+    </div>
+    <div id="commands-list"></div>
+    <div class="actions save"><button class="btn" id="commands-all">Copy all as a list</button></div>
+  </section>
+  </div>
 </main>
 
-<div id="toast"></div>
+<div id="toast" role="status"></div>
 
 <script>
   async function apiFetch(method, pathname, body) {
@@ -560,11 +573,134 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
 
   function $(id) { return document.getElementById(id) }
 
+  // ── The same in both web admins (a test compares them) ─────────────────
+  /** Shows the page of the menu that the address names, such as #apps. */
+  function showSection () {
+    const sections = [...document.querySelectorAll('.view > section')]
+    const current = sections.find(s => '#' + s.dataset.page === location.hash) || sections[0]
+    for (const s of sections) s.hidden = s !== current
+    for (const a of document.querySelectorAll('.source-list a')) {
+      const isCurrent = a.hash === '#' + current.dataset.page
+      if (isCurrent) {
+        a.setAttribute('aria-current', 'page')
+        $('view-title').textContent = a.textContent
+        document.title = a.textContent + ' – AVAkiOSC'
+      } else a.removeAttribute('aria-current')
+    }
+    toggleMenu(false)
+    $('view').scrollTop = 0
+    for (const box of current.querySelectorAll('.log-box')) box.scrollTop = box.scrollHeight // is forgotten while hidden
+  }
+
+  /** The menu of narrow windows */
+  function toggleMenu (isOpen = !document.body.classList.contains('nav-open')) {
+    const wasOpen = document.body.classList.contains('nav-open')
+    document.body.classList.toggle('nav-open', isOpen)
+    $('nav-toggle').setAttribute('aria-expanded', isOpen)
+    if (isOpen) document.querySelector('.source-list [aria-current]').focus()
+    else if (wasOpen) $('nav-toggle').focus()
+  }
+  addEventListener('keydown', (e) => { if (e.key === 'Escape') toggleMenu(false) })
+  addEventListener('hashchange', showSection)
+
+  let toastTimer = null
+  function toast (message, isError) {
+    const el = $('toast')
+    el.textContent = message
+    el.className = 'show' + (isError ? ' error' : '')
+    clearTimeout(toastTimer)
+    toastTimer = setTimeout(() => { el.className = '' }, isError ? 7000 : 2500)
+  }
+  const fail = (message) => toast(message, true)
+
+  // Buttons with data-copy copy that text, those with data-from the text of another element
+  document.addEventListener('click', async (e) => {
+    const button = e.target.closest('[data-copy], [data-from]')
+    if (!button) return
+    const text = button.dataset.copy || $(button.dataset.from).textContent
+    if (await copyText(text, button)) toast(text.length > 80 ? 'Copied' : 'Copied: ' + text)
+    else fail('The browser does not allow copying. Select the text instead')
+  })
+
+  async function copyText (text, button) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch { /* browsers only allow this with https or on the device itself */ }
+    const field = document.createElement('textarea')
+    field.value = text
+    field.style.cssText = 'position:fixed;top:0;opacity:0'
+    document.body.append(field)
+    field.select()
+    const isCopied = document.execCommand('copy')
+    field.remove()
+    button.focus()
+    return isCopied
+  }
+
+  // ── Commands for a control system ──────────────────────────────────────
+  const COPY_SYMBOL = '<svg class="symbol" viewBox="0 0 24 24" aria-label="Copy"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>'
+  let device = null // the last answer of /api/status
+
+  const getProtocol = () => document.querySelector('[name=protocol]:checked').value
+
+  /** What a command needs, as the control system has to send it: { label, text } */
+  function commandLines ({ cmd, param, values }, protocol) {
+    const samples = { url: $('sample-url').value.trim() || 'https://example.com', name: $('sample-app').value.trim() || 'my-app', seconds: Number($('sample-seconds').value) || 0 }
+    const sent = !param ? [undefined] : values || [samples[param]]
+    if (protocol === 'udp') return sent.map(value => ({ text: value === undefined ? cmd : `${cmd} ${value}` }))
+    if (protocol === 'http') return sent.map(value => ({ text: JSON.stringify({ cmd, params: value === undefined ? undefined : { [param]: value } }) }))
+    if (!param) return [{ label: 'address', text: '/' + cmd }]
+    return [{ label: 'address', text: '/' + cmd }, ...sent.map(value => ({
+      label: values ? `integer: ${value ? 'on' : 'off'}` : param === 'seconds' ? 'integer' : 'string', text: String(value)
+    }))]
+  }
+
+  function renderCommands () {
+    if (!device) return
+    const protocol = getProtocol()
+    const hosts = [...new Set([...(device.ip_addresses || []), device.hostname + '.local', device.hostname])]
+    const hostHtml = hosts.map(h => `<option>${esc(h)}</option>`).join('')
+    const select = $('target-host')
+    if (select.dataset.html !== hostHtml) {
+      const chosen = select.value || location.hostname
+      select.innerHTML = select.dataset.html = hostHtml
+      if (hosts.includes(chosen)) select.value = chosen
+    }
+    const isHttp = protocol === 'http'
+    $('target-port').textContent = isHttp ? device.web_port : protocol === 'osc' ? device.osc_port : device.udp_text_port
+    $('target-url-row').hidden = !isHttp
+    $('target-url').textContent = `http://${select.value}:${device.web_port}/api/command`
+    $('target-note').textContent = isHttp ? 'Send each command as the body of a POST request, with Basic authentication: the user and password of this web admin.'
+      : protocol === 'osc' ? 'Send OSC over UDP. Enter the address and the value separately. OSC has no password.'
+        : device.needs_signature ? 'Send plain text over UDP. This device needs a signature (HMAC-SHA256, hex) after every command, because hmac_secret is set.'
+          : 'Send plain text over UDP, one command in each packet.'
+    const list = COMMANDS.filter(c => !isHttp || !c.isNotHttp)
+    const html = [...new Set(list.map(c => c.group))].map(group => `<h3>${group}</h3><div class="group">${list.filter(c => c.group === group).map(c =>
+      `<div class="command"><strong>${c.title}</strong><small class="muted"> ${c.text}</small><div class="lines">${commandLines(c, protocol).map(({ label, text }) =>
+        `<button class="copy" data-copy="${esc(text)}" title="Copy"><code>${esc(text)}</code>${label ? `<span>${label}</span>` : ''}${COPY_SYMBOL}</button>`).join('')}</div></div>`).join('')}</div>`).join('')
+    const box = $('commands-list')
+    if (box.dataset.html !== html) box.innerHTML = box.dataset.html = html
+    $('commands-all').dataset.copy = [`${$('target-host').value} ${protocol.toUpperCase()} port ${$('target-port').textContent}`,
+      ...list.map(c => `${c.title}: ${commandLines(c, protocol).map(l => l.text).join(protocol === 'osc' ? ' ' : ' | ')}`)].join(String.fromCharCode(10))
+  }
+  // ── End of the same part ───────────────────────────────────────────────
+
+  const COMMANDS = [
+    { group: 'Pages', cmd: 'goto', param: 'url', title: 'Show a page', text: 'Stays until the next command or the return to the start page.' },
+    { group: 'Pages', cmd: 'reload', title: 'Reload', text: 'Loads the page again.' },
+    { group: 'Browser', cmd: 'start', title: 'Start the browser', text: 'Shows the start page. OSC and UDP can add another address.' },
+    { group: 'Browser', cmd: 'restart', title: 'Restart the browser', text: 'Closes it and shows the start page. OSC and UDP can add another address.' },
+    { group: 'Browser', cmd: 'stop', title: 'Close the browser', text: 'The screen stays dark until the browser is started.' },
+    { group: 'Browser', cmd: 'clear', title: 'Clear browser data', text: 'Deletes the cache and cookies.' },
+    { group: 'Settings', cmd: 'set_reset_time', param: 'seconds', isNotHttp: true, title: 'Return to the start page', text: 'After this many seconds, 0 = never. Until the kiosk restarts.' }
+  ]
+
   async function refresh() {
     try {
-      const s = await apiFetch('GET', '/api/status')
+      const s = device = await apiFetch('GET', '/api/status')
       $('hdr-hostname').textContent = s.hostname || ''
-      $('hdr-status').textContent = s.active ? 'Active' : 'Inactive'
+      $('hdr-status').textContent = s.active ? 'Running' : 'Browser is closed'
       $('hdr-dot').className = 'dot' + (s.active ? ' active' : '')
 
       $('addr-osc').textContent = `${s.hostname}:${s.osc_port}`
@@ -572,13 +708,12 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       $('addr-web').textContent = `http://${s.hostname}:${s.web_port}`
       $('ip-list').textContent = (s.ip_addresses && s.ip_addresses.length) ? s.ip_addresses.join(', ') : '—'
 
-      const badge = $('status-badge')
-      badge.className = 'status-badge' + (s.active ? ' active' : '')
-      $('status-label').textContent = s.active ? 'Active' : 'Inactive'
+      $('mdns-hostname').textContent = s.hostname || '—'
       $('status-home').textContent = s.home || '—'
-      $('status-reset').textContent = s.reset_time > 0 ? `${s.reset_time}s` : 'disabled'
+      $('status-reset').textContent = s.reset_time > 0 ? `after ${s.reset_time} seconds` : 'never'
       const engine = s.browser_engine === 'wpe' ? 'WPE WebKit (DRM/KMS)' : 'Chromium'
       $('status-engine').textContent = s.browser_profile ? `${engine} · ${s.browser_profile}` : engine
+      renderCommands()
     } catch (e) {
       $('hdr-status').textContent = 'offline'
       $('hdr-dot').className = 'dot'
@@ -591,7 +726,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       loadStart(c)
       $('cfg-reset-time').value = c.reset_time != null ? c.reset_time : 3600
       $('cfg-rotation').value   = c.screen_rotation || 'normal'
-      $('cfg-screensaver-enabled').value = (c.screensaver_enabled !== false) ? 'true' : 'false'
+      $('cfg-screensaver-enabled').checked = c.screensaver_enabled !== false
       $('cfg-screensaver-timeout').value = c.screensaver_timeout != null ? c.screensaver_timeout : 120
     } catch (e) { /* ignore */ }
   }
@@ -629,8 +764,8 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       select.innerHTML = select.dataset.html = html
       if (chosen) select.value = chosen
     }
-    $('start-app-hint').textContent = !appsState.enabled ? 'Apps are switched off. Switch them on in the Apps card.'
-      : !names.length ? 'Upload an app in the Apps card first.'
+    $('start-app-hint').textContent = !appsState.enabled ? 'Apps are switched off. Switch them on under Apps.'
+      : !names.length ? 'Add an app under Apps first.'
         : 'The page is found automatically if the app has a dashboard. Otherwise enter it, such as /hello.'
     showStartPage()
   }
@@ -668,31 +803,42 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
   async function sendNav() {
     const url = $('nav-url').value.trim()
     if (!url) return
-    await apiFetch('POST', '/api/command', { cmd: 'goto', params: { url } })
-    toast('Navigating…')
+    try {
+      await apiFetch('POST', '/api/command', { cmd: 'goto', params: { url } })
+    } catch (e) { return fail(e.message) }
+    toast('Loading ' + url)
     $('nav-url').value = ''
     setTimeout(refresh, 600)
   }
 
-  async function cmd(name) {
-    await apiFetch('POST', '/api/command', { cmd: name })
-    toast(name + '…')
+  async function cmd(name, done) {
+    try {
+      await apiFetch('POST', '/api/command', { cmd: name })
+    } catch (e) { return fail(e.message) }
+    toast(done)
     setTimeout(refresh, 600)
+  }
+
+  async function clearBrowser() {
+    if (confirm('Delete the cache and cookies of all pages on the kiosk?')) await cmd('clear', 'Browser data cleared')
   }
 
   async function saveSettings() {
     try {
-      await apiFetch('POST', '/api/config', {
-        ...readStart(),
-        reset_time: parseInt($('cfg-reset-time').value, 10) || 0,
-        screensaver_enabled: $('cfg-screensaver-enabled').value === 'true',
-        screensaver_timeout: parseInt($('cfg-screensaver-timeout').value, 10) || 120
-      })
-      toast('Settings saved, restarting service…')
-      setTimeout(() => { refresh(); loadSettings() }, 1500)
-    } catch (e) {
-      toast('Save failed: ' + e.message)
-    }
+      await saveAndRestart({ ...readStart(), reset_time: parseInt($('cfg-reset-time').value, 10) || 0 })
+    } catch (e) { fail('Save failed: ' + e.message) }
+  }
+
+  async function saveScreensaver() {
+    try {
+      await saveAndRestart({ screensaver_enabled: $('cfg-screensaver-enabled').checked, screensaver_timeout: parseInt($('cfg-screensaver-timeout').value, 10) || 120 })
+    } catch (e) { fail('Save failed: ' + e.message) }
+  }
+
+  async function saveAndRestart(settings) {
+    await apiFetch('POST', '/api/config', settings)
+    toast('Saved, the kiosk restarts…')
+    setTimeout(() => { refresh(); loadSettings() }, 1500)
   }
 
   async function applyRotation() {
@@ -701,27 +847,27 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       const r = await apiFetch('POST', '/api/screen', { rotation })
       toast(r.warning || 'Rotation applied')
     } catch (e) {
-      toast('Failed: ' + e.message)
+      fail(e.message)
     }
   }
 
   async function loadKeyboard() {
     try {
       const k = await apiFetch('GET', '/api/keyboard')
-      $('kbd-badge').className = 'status-badge' + (k.enabled ? ' active' : '')
-      $('kbd-label').textContent = k.available === false ? 'Not available (WPE engine)' : k.enabled ? 'Enabled' : 'Disabled'
-      document.querySelectorAll('#kbd-badge ~ .action-grid .btn').forEach(b => { b.disabled = k.available === false })
+      $('tog-keyboard').checked = k.enabled
+      $('tog-keyboard').disabled = k.available === false
+      if (k.available === false) $('kbd-label').textContent = 'Not available with the WPE browser'
     } catch (e) { /* ignore */ }
   }
 
   async function setKeyboard(enabled) {
     try {
       await apiFetch('POST', '/api/keyboard', { enabled })
-      toast(enabled ? 'Virtual keyboard enabled' : 'Virtual keyboard disabled')
-      loadKeyboard()
+      toast(enabled ? 'On-screen keyboard: on' : 'On-screen keyboard: off')
     } catch (e) {
-      toast('Failed: ' + e.message)
+      fail(e.message)
     }
+    loadKeyboard()
   }
 
   function esc(v) {
@@ -729,6 +875,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
   }
 
   let appsState = null
+  let appsShown = false
   let logApp = null
 
   function appStatePill(a) {
@@ -746,47 +893,47 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
     const d = appsState
     if (!d) return
     const rt = d.runtime
-    $('apps-badge').className = 'status-badge' + (d.enabled ? ' active' : '')
-    $('apps-label').textContent = d.enabled ? 'Enabled' : 'Disabled'
-    $('apps-runtime').textContent = rt.installing ? 'Runtime: installing Node.js…'
-      : rt.installed ? `Runtime: Node.js ${rt.node_version} · npm ${rt.npm_version || '?'}`
-      : 'Runtime: Node.js not installed'
+    $('apps-runtime').textContent = rt.installing ? 'Installing Node.js…'
+      : rt.installed ? `Node.js ${rt.node_version} · npm ${rt.npm_version || '?'}`
+      : 'Node.js is not installed'
     const rtBtn = $('apps-runtime-btn')
-    rtBtn.style.display = (!rt.installed || rt.install_failed) && !rt.installing ? '' : 'none'
-    rtBtn.textContent = rt.install_failed ? 'Retry Node.js install' : 'Install Node.js runtime'
+    rtBtn.hidden = (rt.installed && !rt.install_failed) || rt.installing
+    rtBtn.textContent = rt.install_failed ? 'Try again' : 'Install Node.js'
     const rtLog = $('apps-runtime-log')
-    rtLog.style.display = rt.log ? '' : 'none'
+    rtLog.hidden = !rt.log
     rtLog.textContent = rt.log || ''
-    $('apps-enable-btn').disabled = d.enabled
-    $('apps-disable-btn').disabled = !d.enabled
-    $('apps-body').style.display = d.enabled ? '' : 'none'
-    $('app-upload-btn').disabled = !rt.installed
+    $('apps-toggle').checked = d.enabled
+    $('apps-body').hidden = !d.enabled
+    if (!appsShown) $('app-add').open = !d.apps.length // later it stays as the user left it
+    appsShown = true
+    $('apps-empty').hidden = !!d.apps.length
+    $('apps-rows').hidden = !d.apps.length
+    $('app-upload-btn').disabled = !rt.installed || uploading
 
     const rows = d.apps.map(a => {
       const n = esc(a.name)
       const running = ['active', 'activating', 'auto-restart'].includes(a.state)
       const ready = a.status === 'ready'
       const sub = [a.kind === 'node-red' ? 'Node-RED' : '', a.version ? 'v' + a.version : '', a.description || ''].filter(Boolean).join(' · ')
-      return `<tr>
-        <td><div class="app-name">${n}</div>${sub ? `<div class="app-sub">${esc(sub)}</div>` : ''}${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}${ready && !a.url ? '<div class="app-note">No page found. To show the app on the kiosk, enter its page under Data or in the Settings.</div>' : ''}</td>
-        <td class="mono">${esc(a.port)}</td>
-        <td>${appStatePill(a)}</td>
-        <td><input type="checkbox" ${a.autostart ? 'checked' : ''} onchange="appAction('${n}', 'autostart', {enabled: this.checked})"></td>
-        <td><div class="btns">
-          <button class="btn btn-primary btn-sm" ${running && a.url ? '' : 'disabled'} onclick="appAction('${n}', 'show')">Show in kiosk</button>
-          ${running
-            ? `<button class="btn btn-secondary btn-sm" onclick="appAction('${n}', 'stop')">Stop</button>`
-            : `<button class="btn btn-secondary btn-sm" ${ready ? '' : 'disabled'} onclick="appAction('${n}', 'start')">Start</button>`}
-          <button class="btn btn-secondary btn-sm" ${ready ? '' : 'disabled'} onclick="appAction('${n}', 'restart')">Restart</button>
-          <button class="btn btn-secondary btn-sm" onclick="openLog('${n}')">Log</button>
-          <button class="btn btn-secondary btn-sm" onclick="openData('${n}')">Data</button>
-          <button class="btn btn-secondary btn-sm" ${ready && a.url ? '' : 'disabled'} onclick="setAppHome('${n}')">Load at start</button>
-          <button class="btn btn-secondary btn-sm" ${a.status === 'installing' ? 'disabled' : ''} onclick="appAction('${n}', 'reinstall')">Reinstall</button>
-          <button class="btn btn-danger btn-sm" ${a.status === 'installing' ? 'disabled' : ''} onclick="deleteApp('${n}')">Delete</button>
-        </div></td>
-      </tr>`
-    })
-    $('apps-rows').innerHTML = rows.length ? rows.join('') : '<tr><td colspan="5" class="muted">No apps uploaded yet.</td></tr>'
+      const act = (action, label, on, look = '') => `<button class="btn ${look}" ${on ? '' : 'disabled'} onclick="appAction('${n}', '${action}')">${label}</button>`
+      return `<div class="app">
+        <div class="app-head"><strong>${n}</strong>${appStatePill(a)}<span class="muted">${esc([sub, 'port ' + a.port].filter(Boolean).join(' · '))}</span></div>
+        ${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}${ready && !a.url ? '<div class="app-note">No page found. To show the app on the kiosk, enter its page under Data.</div>' : ''}
+        <div class="actions">
+          ${act('show', 'Show on kiosk', running && a.url, 'btn-primary')}
+          ${running ? act('stop', 'Stop', true) : act('start', 'Start', ready)}
+          ${act('restart', 'Restart', ready)}
+          <button class="btn" ${ready && a.url ? '' : 'disabled'} onclick="setAppHome('${n}')">Load at start…</button>
+          <button class="btn" onclick="openData('${n}')">Data</button>
+          <button class="btn" onclick="openLog('${n}')">Log</button>
+          ${act('reinstall', 'Reinstall', a.status !== 'installing')}
+          <label class="actions muted end">Autostart <input type="checkbox" role="switch" class="switch" ${a.autostart ? 'checked' : ''} onchange="appAction('${n}', 'autostart', {enabled: this.checked})"></label>
+          <button class="btn btn-danger" ${a.status === 'installing' ? 'disabled' : ''} onclick="deleteApp('${n}')">Delete…</button>
+        </div>
+      </div>`
+    }).join('')
+    const list = $('apps-rows')
+    if (list.dataset.html !== rows) list.innerHTML = list.dataset.html = rows // keeps the focus while nothing changes
   }
 
   async function loadApps() {
@@ -802,8 +949,8 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
   async function setAppsEnabled(enabled) {
     try {
       await apiFetch('POST', '/api/apps/enabled', { enabled })
-      toast(enabled ? 'Node.js apps enabled' : 'Node.js apps disabled, all apps stopped')
-    } catch (e) { toast('Failed: ' + e.message) }
+      toast(enabled ? 'Apps switched on' : 'All apps stopped')
+    } catch (e) { fail(e.message) }
     loadApps()
   }
 
@@ -811,7 +958,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
     try {
       await apiFetch('POST', '/api/apps/runtime')
       toast('Downloading Node.js…')
-    } catch (e) { toast('Failed: ' + e.message) }
+    } catch (e) { fail(e.message) }
     loadApps()
   }
 
@@ -819,7 +966,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
     try {
       await apiFetch('POST', `/api/apps/${encodeURIComponent(name)}/${action}`, body || {})
       toast(`${name}: ${action === 'show' ? 'showing in kiosk' : action === 'autostart' ? 'autostart saved' : action + ' ok'}`)
-    } catch (e) { toast(`${name}: ${e.message}`) }
+    } catch (e) { fail(`${name}: ${e.message}`) }
     loadApps()
   }
 
@@ -837,7 +984,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       toast(`${name} deleted`)
       if (logApp === name) closeLog()
       if (dataApp === name) closeData()
-    } catch (e) { toast(`${name}: ${e.message}`) }
+    } catch (e) { fail(`${name}: ${e.message}`) }
     loadApps()
   }
 
@@ -891,24 +1038,23 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
     if ($(id).value) $(id).value = ''
   }
 
+  let uploading = false
   function uploadApp() {
     const folder = [...$('app-folder').files]
     const file = $('app-file').files[0] || (folder.length && packFolder(folder))
-    if (!file) { toast('Choose a file or a folder first'); return }
+    if (!file) return fail('Choose a file or a folder first')
     const form = new FormData()
     form.append('file', file)
     form.append('name', $('app-name').value.trim())
     form.append('port', $('app-port').value.trim())
-    const bar = $('app-progress'), btn = $('app-upload-btn')
-    bar.style.display = 'block'
-    bar.firstElementChild.style.width = '0'
-    btn.disabled = true
+    const btn = $('app-upload-btn')
+    uploading = btn.disabled = true
     const xhr = new XMLHttpRequest()
     xhr.open('POST', '/api/apps')
-    xhr.upload.onprogress = e => { if (e.lengthComputable) bar.firstElementChild.style.width = (100 * e.loaded / e.total) + '%' }
+    xhr.upload.onprogress = e => { btn.textContent = e.loaded < e.total ? Math.floor(100 * e.loaded / e.total) + ' %' : 'Unpacking…' }
     xhr.onloadend = () => {
-      bar.style.display = 'none'
-      btn.disabled = false
+      uploading = btn.disabled = false
+      btn.textContent = 'Upload'
       let data = {}
       try { data = JSON.parse(xhr.responseText) } catch (e) { /* ignore */ }
       if (xhr.status === 200 && data.ok) {
@@ -917,9 +1063,10 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
         $('app-folder').value = ''
         $('app-name').value = ''
         $('app-port').value = ''
+        $('app-add').open = false
         openLog(data.name)
       } else {
-        toast('Upload failed: ' + (data.error || `HTTP ${xhr.status || 'connection lost'}`))
+        fail('Upload failed: ' + (data.error || `HTTP ${xhr.status || 'connection lost'}`))
       }
       loadApps()
     }
@@ -928,7 +1075,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
 
   function inputField (i) {
     const attributes = Object.entries(i.attributes || {}).map(([k, v]) => v === true ? k : v === false ? '' : `${k}="${esc(v)}"`).join(' ')
-    const common = `data-input="${esc(i.name)}" data-type="${esc(i.type)}" data-old="${esc(i.value || '')}"`
+    const common = `aria-label="${esc(i.label)}" data-input="${esc(i.name)}" data-type="${esc(i.type)}" data-old="${esc(i.value || '')}"`
     let field
     if (i.type === 'select') {
       // Without a valid value nothing is chosen, so that saving does not choose the first one
@@ -965,7 +1112,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       $('app-page').value = $('app-page').dataset.old = d.page
       $('app-page').placeholder = d.found_page || 'none found, such as /dashboard'
       renderOutputs(d.outputs)
-    } catch (e) { toast(e.message); closeData() }
+    } catch (e) { fail(e.message); closeData() }
   }
 
   function renderOutputs(outputs) {
@@ -987,14 +1134,14 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
       if (inputs.length) await apiFetch('POST', base + 'inputs', { inputs })
       toast('Saved')
       loadData()
-    } catch (e) { toast(e.message) }
+    } catch (e) { fail(e.message) }
   }
 
   async function removeInput(input) {
     try {
       await apiFetch('POST', `/api/apps/${encodeURIComponent(dataApp)}/inputs`, { inputs: [{ name: input, remove: true }] })
       loadData()
-    } catch (e) { toast(e.message) }
+    } catch (e) { fail(e.message) }
   }
 
   function openLog(name) {
@@ -1020,14 +1167,7 @@ input[type="file"] { color: var(--muted); font-size: 0.82rem; width: 100%; }
     } catch (e) { $('app-log').textContent = e.message }
   }
 
-  function toast(msg) {
-    const el = $('toast')
-    el.textContent = msg
-    el.classList.add('show')
-    clearTimeout(el._t)
-    el._t = setTimeout(() => el.classList.remove('show'), 2500)
-  }
-
+  showSection()
   refresh()
   loadSettings()
   loadKeyboard()
@@ -1046,20 +1186,12 @@ def index():
     return PAGE_TEMPLATE
 
 
-@app.route('/pke-logo.svg')
-@require_auth
-def logo():
-    if not os.path.isfile(LOGO_FILE):
-        return '', 404
-    with open(LOGO_FILE, 'rb') as f:
-        return Response(f.read(), mimetype='image/svg+xml')
-
-
 @app.route('/api/status')
 @require_auth
 def status():
     cfg = read_config()
     safe = {k: v for k, v in cfg.items() if k not in ('web_pass', 'hmac_secret')}
+    safe['needs_signature'] = bool(cfg.get('hmac_secret'))
     safe['hostname'] = socket.gethostname()
     safe['ip_addresses'] = get_ip_addresses()
     safe['active'] = is_chrome_active(cfg)
