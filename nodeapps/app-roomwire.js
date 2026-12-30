@@ -107,7 +107,7 @@ function changeCore (core, env) {
 /** Lets the server read the project with the connection from the WebAdmin. Call it before the server starts. */
 function connectSettings (dir) {
   const { readFileSync } = fs
-  const file = path.join(dir, PROJECT)
+  const file = path.join(fs.realpathSync(dir), PROJECT) // the server knows its own folder without symbolic links
   fs.readFileSync = function (name, ...options) {
     const content = readFileSync.call(this, name, ...options)
     if (typeof name !== 'string' || path.resolve(name) !== file) return content
