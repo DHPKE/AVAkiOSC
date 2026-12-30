@@ -1,6 +1,6 @@
 # AVAkiOSC
 
-OSC / UDP-controlled browser kiosk for **Linux**, **macOS**, **Windows**, **Android**, and **iOS**.
+OSC / UDP-controlled browser kiosk for **Linux**, **macOS** and **Windows**. Versions for Android and iOS are planned.
 
 A full-screen browser window is controlled remotely via OSC or plain UDP text messages — navigate to a URL, reload, clear cache, and more. Devices advertise themselves on the local network via **mDNS** so you never need to look up an IP address.
 
