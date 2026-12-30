@@ -375,7 +375,7 @@ npm run build:all      # all three
 
 ---
 
-## Mobile (Android / iOS)
+## Mobile (Android / iOS) - planned - no release available
 
 The mobile app uses [Capacitor](https://capacitorjs.com/). The kiosk display is a fullscreen `<iframe>` — your JS OSC/UDP context stays alive while the iframe shows kiosk content.
 
