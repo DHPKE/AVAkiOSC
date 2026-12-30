@@ -149,7 +149,7 @@ AVAkiOSC runs your own apps on the kiosk and shows their pages, on macOS, Window
 | Project of Roomwire Studio (`.zip`) | Has a page of its own, see [Roomwire](#roomwire) |
 | Script (`.js`) | Runs it |
 
-Good to know:
+FYI:
 
 - **Node-RED has no editor on the kiosk.** Change the flows on your computer and upload them again.
 - **Folders:** the browser packs a folder before it uploads it. It leaves out `.git`, and `node_modules` of projects, so npm installs the modules again. For a kiosk without internet, upload a `.zip` or `.tgz` with `node_modules` instead.
