@@ -173,6 +173,43 @@ class Apps(unittest.TestCase):
         self.assertEqual((status, code), ('ready', '// old'))
         self.assertIn('previous version was put back', error)
 
+        with mock.patch.object(nodeapps.shutil, 'copyfile', side_effect=OSError(28, 'No space left on device')), \
+                self.assertRaisesRegex(nodeapps.AppError, 'No space left'):   # one of the first steps
+            self.install({**PROJECT, 'server/index.js': '// new'}, 'house')
+        status, error, code = self.version()
+        self.assertEqual((status, code), ('ready', '// old'))
+        self.assertTrue(os.path.isfile(os.path.join(nodeapps._work_dir('house'), 'spec.json')))
+        self.assertIn('restart house', self.did()[-1])
+
+    def test_failed_app_stays_with_a_full_disk(self):
+        self.install({**PROJECT, 'server/index.js': '// old'}, 'house')
+        nodeapps._write_meta('house', dict(nodeapps._read_meta('house'), status='failed'))
+        with mock.patch.object(nodeapps, '_write_meta', side_effect=OSError(28, 'No space left on device')), self.assertRaises(nodeapps.AppError):
+            self.install({**PROJECT, 'server/index.js': '// new'}, 'house')
+        self.assertEqual(self.version()[::2], ('failed', '// old'))
+
+    def test_reinstall_that_cannot_begin(self):
+        class PowerCut(BaseException):
+            pass
+        self.is_enabled = True
+        self.install({'index.js': '', 'package.json': '{}', 'node_modules/a/index.js': '// good'}, 'demo', is_roomwire=False)
+        nodeapps._write_meta('demo', dict(nodeapps._read_meta('demo'), npm_install=True))
+        for error, raised in ((OSError(28, 'No space left on device'), nodeapps.AppError), (PowerCut(), PowerCut)):
+            with mock.patch.object(nodeapps, '_write_meta', side_effect=error), self.assertRaises(raised):
+                nodeapps.reinstall('demo')
+            if raised is PowerCut:
+                self.assertFalse(os.path.exists(nodeapps._modules('demo')))
+                self.restart_webadmin()
+            self.assertEqual(nodeapps.list_apps()[0]['status'], 'ready')
+            self.assertTrue(os.path.exists(os.path.join(nodeapps._modules('demo'), 'a', 'index.js')))
+            self.assertFalse(os.path.exists(nodeapps._prev_modules('demo')))
+
+    def test_app_that_opens_another_port_first(self):
+        for uptime, port in ((5, 3900), (nodeapps.PORT_GRACE + 1, 4000)):
+            with mock.patch.object(nodeapps, '_uptime', return_value=uptime):
+                url, note = nodeapps._url_and_note('house', {'port': 3900, 'page': '/'}, 'active', [4000])
+            self.assertEqual((url, bool(note)), (f'http://localhost:{port}/', port == 4000))
+
     def test_reinstall_without_internet(self):
         self.is_enabled = True
         self.install({'index.js': '', 'package.json': '{}', 'node_modules/a/index.js': '// good'}, 'demo', is_roomwire=False)

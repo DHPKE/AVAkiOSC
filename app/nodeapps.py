@@ -57,6 +57,7 @@ BEAT_SECONDS = 10                    # app-launcher.js writes a beat this often
 MISSED_BEATS = 12                    # so an app that hangs is ended after two minutes
 NPM_TIMEOUT = 30 * 60
 TAR_SUFFIXES = ('.tar.gz', '.tar.xz', '.tar.bz2', '.tgz', '.txz', '.tbz2', '.tar')
+PORT_GRACE = 30                      # seconds until another port of an app counts as its page
 PREV_PREFIX = '.prev-'               # previous version of an app while its update installs
 
 # An app that exits is always started again, however often: the kiosk runs unattended and must not
@@ -132,6 +133,8 @@ def init():
                     continue
                 meta.update(status='failed', error='Install was interrupted, use Reinstall')
                 _write_meta(name, meta)
+            elif os.path.isdir(_prev_modules(name)) and not os.path.isdir(_modules(name)):
+                os.rename(_prev_modules(name), _modules(name))   # Reinstall had only just begun
             _drop_previous(name)
         if _app_names():
             try:
@@ -353,6 +356,10 @@ def _prev_env_file(name):
     return os.path.join(STATE_DIR, f'{PREV_PREFIX}{name}.env')
 
 
+def _modules(name):
+    return os.path.join(APPS_DIR, name, 'node_modules')
+
+
 def _prev_modules(name):
     """node_modules of an app while Reinstall gets them again"""
     return os.path.join(STATE_DIR, f'{PREV_PREFIX}{name}.modules')
@@ -516,6 +523,12 @@ def _listen_ports(name):
     return sorted(ports)
 
 
+def _uptime(name):
+    """Seconds since the app was started"""
+    out = _systemctl('show', '-p', 'ActiveEnterTimestampMonotonic', '--value', _unit(name), check=False).stdout.strip()
+    return time.monotonic() - int(out) / 1e6 if out.isdigit() else float('inf')
+
+
 def _url_and_note(name, meta, state, ports):
     """The URL the kiosk should open (None without a page), and a hint when the app does not use its PORT."""
     port = meta.get('port')
@@ -526,6 +539,8 @@ def _url_and_note(name, meta, state, ports):
         return page, None
     if state != 'active' or ports is None or port in ports:
         return f'http://localhost:{port}{page}', None
+    if ports and _uptime(name) < PORT_GRACE:
+        return f'http://localhost:{port}{page}', None   # some open another port first
     if ports:
         return (f'http://localhost:{ports[0]}{page}',
                 f'The app ignores PORT={port} and listens on {", ".join(map(str, ports))}; '
@@ -691,7 +706,9 @@ def install_upload(fileobj, filename, name=None, port=None, is_roomwire=False):
                 _systemctl('stop', _unit(name), check=False)
                 _drop_previous(name)
                 meta.pop('prev_meta', None)
-                if meta.get('status', 'ready') == 'ready':
+            is_new = False
+            try:
+                if replaced and meta.get('status', 'ready') == 'ready':
                     # a working version is kept until the new one installed; a failed update puts it back
                     meta['prev_meta'] = dict(meta)
                     os.rename(dest, _prev_dir(name))
@@ -699,19 +716,21 @@ def install_upload(fileobj, filename, name=None, port=None, is_roomwire=False):
                         os.rename(_work_dir(name), _prev_work_dir(name))
                     if os.path.isfile(_state_file(name, '.env')):
                         shutil.copyfile(_state_file(name, '.env'), _prev_env_file(name))
-                else:
+                elif replaced:
                     os.rename(dest, os.path.join(staging, 'old'))
-            meta.update(port=port, autostart=meta.get('autostart', True), status='installing', error=None,
-                        npm_install=not spec.get('prebuilt'),
-                        uploaded=time.strftime('%Y-%m-%d %H:%M:%S'))
-            try:
+                meta.update(port=port, autostart=meta.get('autostart', True), status='installing', error=None,
+                            npm_install=not spec.get('prebuilt'),
+                            uploaded=time.strftime('%Y-%m-%d %H:%M:%S'))
                 _write_meta(name, meta)   # first, so that init() knows about it after a power cut
                 os.rename(os.path.join(staging, 'app'), dest)
+                is_new = True
                 _store_spec(name, staging)
                 _write_env(name, port)
             except OSError as e:   # such as a full disk
+                if not is_new and os.path.isdir(os.path.join(staging, 'old')):
+                    os.rename(os.path.join(staging, 'old'), dest)
                 shutil.rmtree(staging, ignore_errors=True)
-                if not _restore_previous(name, f'Update failed: {e}') and os.path.isdir(dest):
+                if not _restore_previous(name, f'Update failed: {e}') and is_new:
                     meta.update(status='failed', error=str(e))
                     _write_meta(name, meta)
                 raise AppError(str(e))
@@ -793,10 +812,9 @@ def _restore_modules(name, why):
     """The same after Reinstall, which only replaces the modules"""
     if not os.path.isdir(_prev_modules(name)):
         return False
-    modules = os.path.join(APPS_DIR, name, 'node_modules')
     with _lock:
-        shutil.rmtree(modules, ignore_errors=True)
-        os.rename(_prev_modules(name), modules)
+        shutil.rmtree(_modules(name), ignore_errors=True)
+        os.rename(_prev_modules(name), _modules(name))
         meta = _read_meta(name)
         meta.update(status='ready', error=f'{why} - the previous modules were put back')
         _write_meta(name, meta)
@@ -879,13 +897,17 @@ def reinstall(name):
             _describe_old_app(name, meta)  # first, because it can fail
         _systemctl('stop', _unit(name), check=False)
         if meta.get('npm_install', True):
-            modules = os.path.join(APPS_DIR, name, 'node_modules')
-            if meta.get('status', 'ready') == 'ready' and os.path.isdir(modules):
+            if meta.get('status', 'ready') == 'ready' and os.path.isdir(_modules(name)):
                 shutil.rmtree(_prev_modules(name), ignore_errors=True)
-                os.rename(modules, _prev_modules(name))   # they come back when it fails, such as without internet
-            shutil.rmtree(modules, ignore_errors=True)
-        meta.update(status='installing', error=None)
-        _write_meta(name, meta)
+                os.rename(_modules(name), _prev_modules(name))   # they come back when it fails, such as without internet
+            shutil.rmtree(_modules(name), ignore_errors=True)
+        try:
+            _write_meta(name, dict(meta, status='installing', error=None))
+        except OSError as e:   # such as a full disk
+            if os.path.isdir(_prev_modules(name)):
+                os.rename(_prev_modules(name), _modules(name))
+                _start_restored(name, meta)
+            raise AppError(str(e))
         _start_install(name)
 
 
