@@ -236,6 +236,16 @@ sudo journalctl -u avakiosc -f
 
 The service also logs to `/var/log/avakiosc/avakiosc.log` (rotated at 1 MB, three old files kept).
 
+### IP settings
+
+The web admin changes them under **Network**: DHCP, or an address, gateway and DNS server of your own (IPv4). It works with systemd-networkd (also below netplan, as on Armbian), NetworkManager (Raspberry Pi OS) and `/etc/network/interfaces`.
+
+New settings are only tried for 3 minutes. The page moves to the new address; log in there and press **Keep**. Without it the old settings come back, and also when the device restarts before that. So settings for another network cannot be prepared here: the browser has to reach the new address.
+
+With systemd-networkd, the settings are in `/etc/systemd/network/05-avakiosc-<interface>.network`. Delete that file and restart to use those of netplan again.
+
+If you are at the device itself: `sudo avakiosc-network show`, `sudo avakiosc-network try end0 manual 192.168.1.50/24 192.168.1.1 192.168.1.1`, `sudo avakiosc-network try end0 auto`, then `sudo avakiosc-network keep` or `undo`.
+
 ### Node.js apps
 
 The kiosk can run your own Node.js apps and Node-RED flows and show them in the kiosk browser. This is off by default: switch on **Run apps** on the WebAdmin's **Apps** page (or set `node_apps_enabled: true` in `config.yaml`).
@@ -297,6 +307,7 @@ This uses the record the install wrote and works offline:
 
 - Stops the services and removes every file and folder the install created, including `/opt/avakiosc` (Node.js apps too), `/etc/avakiosc`, the units, the tty1 autologin and the console masks.
 - Puts back every file it changed from its backup.
+- Leaves IP settings made in the web admin as they are, so that the device keeps its address.
 - Removes the `kiosk` user (if the install created it) and its lingering.
 - Purges the packages the install added, unless software installed later needs them (those are listed as kept).
 - Removes accounts that package scripts created, and restores apt's auto/manual marks.

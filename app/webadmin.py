@@ -23,7 +23,9 @@ from pythonosc.udp_client import SimpleUDPClient
 
 import nodeapps
 
-NTP_TOOL = '/usr/local/sbin/avakiosc-ntp'   # from setup-avakiosc.sh, the sudo rule allows it
+# From setup-avakiosc.sh, the sudo rule allows them
+NTP_TOOL = '/usr/local/sbin/avakiosc-ntp'
+NETWORK_TOOL = '/usr/local/sbin/avakiosc-network'
 # from setup-avakiosc.sh, for avahi-daemon; the service user may write into them
 MDNS_FILES = {'osc': '/etc/avahi/services/avakiosc-osc.service', 'http': '/etc/avahi/services/avakiosc-admin.service'}
 CONFIG_FILE = os.environ.get('AVAKIOSC_CONFIG', '/etc/avakiosc/config.yaml')
@@ -64,13 +66,18 @@ def restart_avakiosc_service():
     subprocess.run(['sudo', 'systemctl', 'restart', 'avakiosc.service'], check=False)
 
 
+def run_root_tool(tool, *args):
+    if not os.path.exists(tool):
+        raise nodeapps.AppError(f'Run setup-avakiosc.sh --update on the device first: it brings {os.path.basename(tool)}, which is needed for this')
+    r = subprocess.run(['sudo', '-n', tool, *args], capture_output=True, text=True, timeout=90)
+    if r.returncode:
+        raise nodeapps.AppError((r.stderr or r.stdout).strip() or f'{os.path.basename(tool)} failed')
+    return r.stdout
+
+
 def run_ntp_tool(*args):
     """'set' and the time server of systemd-timesyncd (an empty one brings back those of the installation), or 'sync'"""
-    if not os.path.exists(NTP_TOOL):
-        raise nodeapps.AppError('Run setup-avakiosc.sh --update on the device first: it brings the tool that sets the time server')
-    r = subprocess.run(['sudo', '-n', NTP_TOOL, *args], capture_output=True, text=True, timeout=30)
-    if r.returncode:
-        raise nodeapps.AppError((r.stderr or r.stdout).strip() or 'The clock could not be set')
+    run_root_tool(NTP_TOOL, *args)
 
 
 def mdns_service(kind, name, cfg):
@@ -516,6 +523,9 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     <span class="subtitle" id="hdr-hostname"></span>
   </header>
   <div class="view" id="view">
+  <div class="group" id="net-trial" role="status" style="margin-bottom:20px;max-width: 820px" hidden>
+    <div class="row"><span><span id="net-trial-title"></span><small id="net-trial-text"></small></span><div class="control" id="net-trial-buttons"><button class="btn" onclick="endTrial('undo')">Undo</button><button class="btn btn-primary" onclick="endTrial('keep')">Keep</button></div></div>
+  </div>
   <section data-page="kiosk">
     <div class="group">
       <div class="row"><span>On the screen</span><span class="value" id="status-url">—</span></div>
@@ -620,6 +630,21 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       <div class="row"><span>OSC (UDP)</span><span class="value mono" id="addr-osc">—</span><button class="btn" data-from="addr-osc" aria-label="Copy the OSC address">Copy</button></div>
       <div class="row"><span>Text commands (UDP)</span><span class="value mono" id="addr-udp">—</span><button class="btn" data-from="addr-udp" aria-label="Copy the UDP address">Copy</button></div>
       <div class="row"><span>This web admin</span><span class="value mono" id="addr-web">—</span><button class="btn" data-from="addr-web" aria-label="Copy the address of the web admin">Copy</button></div>
+    </div>
+    <h3>IP settings</h3>
+    <p class="note" id="net-unsupported" style="display:none;padding-top:0"></p>
+    <div id="net-ui">
+      <div class="group">
+        <div class="row"><label for="net-iface">Interface</label><div class="control"><select id="net-iface" onchange="showNetInterface(parseInt(this.value))"></select></div></div>
+        <div class="row"><span>Address</span><div class="segments" role="group" aria-label="Address"><button class="seg" id="net-mode-dhcp" onclick="setNetMode('auto')">Automatic (DHCP)</button><button class="seg" id="net-mode-static" onclick="setNetMode('manual')">Manual</button></div></div>
+        <div class="part" id="net-static-fields">
+          <div class="row"><label for="net-address">IP address / prefix</label><div class="control"><input type="text" id="net-address" placeholder="192.168.1.100" autocomplete="off"><span>/</span><input type="number" class="short" id="net-prefix" min="1" max="32" value="24" aria-label="Prefix" style="width:70px"></div></div>
+          <div class="row"><label for="net-gateway">Gateway</label><div class="control"><input type="text" id="net-gateway" placeholder="192.168.1.1" autocomplete="off"></div></div>
+          <div class="row"><label for="net-dns">DNS</label><div class="control"><input type="text" id="net-dns" placeholder="8.8.8.8" autocomplete="off"></div></div>
+        </div>
+      </div>
+      <p class="note">New settings are tried for 3 minutes first. The old ones come back if you do not press Keep, or if the device restarts. For that, this browser has to reach the new address.</p>
+      <div class="actions save"><button class="btn btn-primary" id="net-apply" onclick="saveNetwork()">Try</button></div>
     </div>
   </section>
 
@@ -1442,8 +1467,137 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     if (await appsCall(`${openPanel.name}/inputs`, { inputs: [{ name: input, remove: true }] })) loadData()
   }
 
+  // ── IP settings ────────────────────────────────────────────────────────
+  let netInterfaces = []
+  let netMode = 'auto'
+  let netTrial = null   // { device, mode, address, before, is_applied, seconds, ending: '', 'keep' or 'undo' }
+
+  async function loadNetwork () {
+    try {
+      const data = await apiFetch('GET', '/api/network')
+      netInterfaces = data.interfaces
+      if (!netInterfaces.length) throw new Error('This device manages its network with another program than systemd-networkd, NetworkManager or /etc/network/interfaces. Change its address there.')
+      const selected = $('net-iface').value
+      $('net-iface').innerHTML = netInterfaces.map((iface, idx) => `<option value="${idx}">${esc(iface.device)} — ${esc(iface.connection)}${iface.is_up ? '' : ' (not connected)'}</option>`).join('')
+      const idx = netInterfaces[selected] ? selected : Math.max(netInterfaces.findIndex(i => i.is_up), 0)
+      $('net-iface').value = idx
+      showNetInterface(idx)
+      if (data.trial && !netTrial) followTrial(data.trial)
+    } catch (e) {
+      $('net-ui').style.display = 'none'
+      $('net-unsupported').style.display = 'block'
+      $('net-unsupported').textContent = e.message
+    }
+  }
+
+  function showNetInterface (idx) {
+    const iface = netInterfaces[idx]
+    setNetMode(iface.mode)
+    $('net-address').value = iface.address
+    $('net-prefix').value  = iface.prefix
+    $('net-gateway').value = iface.gateway
+    $('net-dns').value     = iface.dns
+  }
+
+  function setNetMode (mode) {
+    netMode = mode
+    for (const [id, value] of [['net-mode-dhcp', 'auto'], ['net-mode-static', 'manual']]) {
+      $(id).setAttribute('aria-pressed', mode === value)
+      $(id).className = 'seg' + (mode === value ? ' active' : '')
+    }
+    $('net-static-fields').style.display = mode === 'manual' ? '' : 'none'
+  }
+
+  async function saveNetwork () {
+    const { device } = netInterfaces[$('net-iface').value]
+    const settings = {
+      device,
+      mode:    netMode,
+      address: $('net-address').value.trim(),
+      prefix:  $('net-prefix').value.trim(),
+      gateway: $('net-gateway').value.trim(),
+      dns:     $('net-dns').value.trim()
+    }
+    $('net-apply').disabled = true
+    try {
+      const { seconds } = await apiFetch('POST', '/api/network', settings)
+      followTrial({ device, mode: netMode, address: netMode === 'manual' ? settings.address : '', is_applied: false, seconds })
+    } catch (e) {
+      $('net-apply').disabled = false
+      fail(e.message)
+    }
+  }
+
+  /** Asks this address and the new one in turn until the trial is over, and moves to the new one as soon as it answers. */
+  async function followTrial (trial) {
+    netTrial = { ending: '', ...trial }
+    let end = Date.now() + trial.seconds * 1000
+    let isReached = true
+    const port = location.port ? ':' + location.port : ''
+    const pageAt = (host) => `http://${host}${port}/`
+    const next = pageAt(trial.address || $('addr-web').textContent.replace('http://', '').split(':')[0])
+    const show = () => {
+      const left = Math.max(Math.round((end - Date.now()) / 1000), 0)
+      const time = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`
+      const canKeep = isReached && netTrial.is_applied && !netTrial.ending
+      $('net-trial').hidden = false
+      $('net-apply').disabled = true
+      $('net-trial-buttons').style.display = canKeep ? '' : 'none'
+      $('net-trial-title').textContent = canKeep ? 'Keep the new IP settings?' : netTrial.ending ? 'Going back to the old IP settings…' : 'Trying the new IP settings…'
+      $('net-trial-text').textContent = netTrial.ending ? '' : canKeep
+        ? `${trial.device}: ${trial.address || 'automatic (DHCP)'}. The old settings come back in ${time}`
+        : `This page moves to ${next} when it answers there; log in again and press Keep. Otherwise the old settings come back in ${time}`
+    }
+    show()
+    const clock = setInterval(show, 1000)
+    try {
+      while (true) {
+        await new Promise(resolve => setTimeout(resolve, 1500))
+        try {
+          const r = await fetch('/api/network', { signal: AbortSignal.timeout(4000) })
+          const data = await r.json()
+          isReached = true
+          if (!data.trial) break
+          Object.assign(netTrial, data.trial)
+          end = Date.now() + data.trial.seconds * 1000
+        } catch {
+          isReached = false
+          const pages = [next, ...netTrial.before ? [pageAt(netTrial.before)] : []]
+          for (const page of pages.filter(page => page !== location.origin + '/')) {
+            // Without the login: any answer will do
+            if (await fetch(page, { mode: 'no-cors', signal: AbortSignal.timeout(3000) }).then(() => true, () => false)) {
+              location.href = page + '#network'
+              return
+            }
+          }
+          if (Date.now() > end + 60000) {
+            clearInterval(clock)
+            $('net-trial-title').textContent = 'No answer'
+            $('net-trial-text').textContent = 'The old settings should be back: open the web admin at the address from before.'
+            return
+          }
+        }
+      }
+    } finally { clearInterval(clock) }
+    if (netTrial.ending !== 'keep') toast('The old IP settings are back')
+    netTrial = null
+    $('net-trial').hidden = true
+    $('net-apply').disabled = false
+    loadNetwork()
+  }
+
+  async function endTrial (action) {
+    try {
+      await apiFetch('POST', '/api/network/' + action)
+      netTrial.ending = action   // followTrial does the rest
+      $('net-trial-buttons').style.display = 'none'
+      if (action === 'keep') toast('The new IP settings stay')
+    } catch (e) { fail(e.message) }
+  }
+
   showSection()
   refresh()
+  loadNetwork()
   loadSettings()
   loadKeyboard()
   loadApps()
@@ -1593,6 +1747,30 @@ def update_config():
     if needs_restart:
         restart_avakiosc_service()
     return jsonify({'ok': True})
+
+
+@app.route('/api/network', methods=['GET'])
+@require_auth
+def get_network():
+    return jsonify(json.loads(run_root_tool(NETWORK_TOOL, 'show')))
+
+
+@app.route('/api/network', methods=['POST'])
+@require_auth
+def try_network():
+    """Only a trial: without /api/network/keep the settings from before come back"""
+    body = request.get_json(force=True, silent=True) or {}
+    text = lambda key: str(body.get(key) or '').strip()
+    args = [text('device'), text('mode')]
+    if args[1] == 'manual':
+        args += [f"{text('address')}/{text('prefix') or 24}", text('gateway'), text('dns')]
+    return jsonify(json.loads(run_root_tool(NETWORK_TOOL, 'try', *args)))
+
+
+@app.route('/api/network/<any(keep, undo):action>', methods=['POST'])
+@require_auth
+def end_network_trial(action):
+    return jsonify(json.loads(run_root_tool(NETWORK_TOOL, action)))
 
 
 @app.route('/api/screen', methods=['GET'])

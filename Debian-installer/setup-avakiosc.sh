@@ -509,10 +509,16 @@ setup_user() {
     usermod -aG "$grp" "${KIOSK_USER}"
     echo "$grp" >> "$STATE_DIR/groups-added"
   done
-  setup_root_actions
+  local tool; tool="$(mktemp)"
+  fetch app/network-tool.py "$tool"
+  setup_root_actions "$tool"
+  rm -f "$tool"
 }
 
-setup_root_actions() {  # the only ones the kiosk user may take: restart the services, set the clock; also run by --update
+# The only ones the kiosk user may take: restart the services, set the clock and the IP settings.
+# Also run by --update. $1 = the downloaded network-tool.py: its copy belongs to root, unlike those in /opt/avakiosc
+setup_root_actions() {
+  put /usr/local/sbin/avakiosc-network 0755 root:root < "$1"
   put /usr/local/sbin/avakiosc-ntp 0755 root:root <<'NTP'
 #!/bin/sh
 # From AVAkiOSC: the web admin sets the time server of systemd-timesyncd with it, as root through sudo.
@@ -539,7 +545,7 @@ exec systemctl restart systemd-timesyncd.service
 NTP
   track /etc/systemd/timesyncd.conf.d/zz-avakiosc-webadmin.conf
   put "/etc/sudoers.d/${KIOSK_USER}-limited" 0440 root:root <<SUDO
-${KIOSK_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart avakiosc.service, /usr/bin/systemctl restart avakiosc-webadmin.service, /bin/systemctl restart avakiosc.service, /bin/systemctl restart avakiosc-webadmin.service, /usr/local/sbin/avakiosc-ntp
+${KIOSK_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart avakiosc.service, /usr/bin/systemctl restart avakiosc-webadmin.service, /bin/systemctl restart avakiosc.service, /bin/systemctl restart avakiosc-webadmin.service, /usr/local/sbin/avakiosc-ntp, /usr/local/sbin/avakiosc-network
 SUDO
   visudo -cf "/etc/sudoers.d/${KIOSK_USER}-limited" >/dev/null
 }
@@ -995,7 +1001,7 @@ do_update() {
   fi
   tmp="$(mktemp -d)"
   log_step "Downloading the latest AVAkiOSC files"
-  for f in ${APP_FILES} "${UNIT_SRC}/avakiosc.service" "${UNIT_SRC}/avakiosc-webadmin.service"; do
+  for f in ${APP_FILES} app/network-tool.py "${UNIT_SRC}/avakiosc.service" "${UNIT_SRC}/avakiosc-webadmin.service"; do
     fetch "$f" "$tmp/${f##*/}"
   done
   for f in ${APP_FILES}; do
@@ -1005,14 +1011,14 @@ do_update() {
   mkdir -p /opt/avakiosc/apps
   chown "${SERVICE_USER}:${SERVICE_USER}" /opt/avakiosc/apps
   install -m 0644 "$tmp/avakiosc.service" "$tmp/avakiosc-webadmin.service" /etc/systemd/system/
-  rm -rf "$tmp"
   # new with LogsDirectory= in the unit: ours to remove on uninstall, even if it is there already
   if [ -d "$STATE_DIR" ] && ! tracked /var/log/avakiosc; then echo /var/log/avakiosc >> "$STATE_DIR/created"; fi
   if [ ! -x "${VENV_DIR}/bin/python" ]; then
     echo "WARNING: ${VENV_DIR} is missing; reinstall AVAkiOSC." >&2
   fi
   if [ -d "$STATE_DIR" ]; then save_installer_copy; fi
-  setup_root_actions
+  setup_root_actions "$tmp/network-tool.py"
+  rm -rf "$tmp"
   setup_mdns
   setup_console
   for f in /etc/chromium/policies/managed /etc/opt/chrome/policies/managed; do
@@ -1112,6 +1118,9 @@ do_uninstall() {  # undo everything in the install record; keeps going past indi
 
   leftover_report
   rm -rf "$STATE_DIR"
+  for p in /etc/systemd/network/05-avakiosc-*.network; do
+    if [ -e "$p" ]; then echo "The IP settings from the web admin stay, so that this device keeps its address: $p"; fi
+  done
   echo
   echo "AVAkiOSC removed."
   return 0
