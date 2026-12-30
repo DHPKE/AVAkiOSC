@@ -4,6 +4,11 @@ OSC / UDP-controlled browser kiosk for **Linux**, **macOS**, **Windows**, **Andr
 
 A full-screen browser window is controlled remotely via OSC or plain UDP text messages — navigate to a URL, reload, clear cache, and more. Devices advertise themselves on the local network via **mDNS** so you never need to look up an IP address.
 
+AVAkiOSC also runs content itself, without another web server:
+
+- **[Roomwire](#roomwire)** projects: user interfaces for rooms, connected to a Q-SYS Core
+- **[Node.js apps and Node-RED flows](#nodejs-apps-and-node-red-flows)**, also from BrightSign Pack
+
 ---
 
 ## Table of contents
@@ -12,13 +17,14 @@ A full-screen browser window is controlled remotely via OSC or plain UDP text me
 2. [Escaping kiosk mode](#escaping-kiosk-mode)
 3. [Web admin panel](#web-admin-panel)
 4. [Node.js apps and Node-RED flows](#nodejs-apps-and-node-red-flows)
-5. [OSC command reference](#osc-command-reference)
-6. [UDP plaintext command reference](#udp-plaintext-command-reference)
-7. [Finding devices on the network (mDNS)](#finding-devices-on-the-network-mdns)
-8. [Configuration file](#configuration-file)
-9. [Building from source](#building-from-source)
-10. [Mobile (Android / iOS)](#mobile-android--ios)
-11. [Linux kiosk machine setup](#linux-kiosk-machine-setup)
+5. [Roomwire](#roomwire)
+6. [OSC command reference](#osc-command-reference)
+7. [UDP plaintext command reference](#udp-plaintext-command-reference)
+8. [Finding devices on the network (mDNS)](#finding-devices-on-the-network-mdns)
+9. [Configuration file](#configuration-file)
+10. [Building from source](#building-from-source)
+11. [Mobile (Android / iOS) - planned](#mobile-android--ios---planned---no-release-available)
+12. [Linux kiosk machine setup](#linux-kiosk-machine-setup)
 
 ---
 
@@ -117,6 +123,7 @@ Protected by HTTP Basic Auth — default credentials: `admin` / `changeme`.
 |---|---|
 | **Kiosk** | What is on screen now, open another page, reload, start page, black screen |
 | **Apps** | Upload Node.js apps and Node-RED flows, show them on the kiosk, see their log and data |
+| **Roomwire** | Import projects of Roomwire Studio, connect them to the Q-SYS Core, show a room on the kiosk or load it at every start |
 | **Startup** | What loads at the start (a website or an app), and when the kiosk returns to it |
 | **Schedule** | Times at which the page is loaded again, time server |
 | **Display and input** | Mouse pointer, touch, keyboard, test picture. On the Linux kiosk also the screensaver: a clock with your own logo and full-screen backgrounds |
@@ -163,19 +170,46 @@ FYI:
 
 Apps are stored in the folder `apps` of [userData](#where-is-userdata).
 
-### Roomwire
+---
 
-Projects of Roomwire Studio are a part of AVAkiOSC, with their own connection to the Q-SYS Core. They need no other web server, and no switch on the **Apps** page.
+## Roomwire
 
-1. In Roomwire Studio, download the package for the web server. Open the **Roomwire** page of the web admin and import the `.zip` as it is.
-2. Under **Connection**, enter the IP address of the Core. Everything that stays empty is as in the Studio. A project without a Core runs as a simulation.
-3. Press **Show on kiosk** or **Load at start** next to a room.
+AVAkiOSC runs projects of Roomwire Studio, the tool for user interfaces of rooms, directly on the kiosk and connects them to a Q-SYS Core. This works in the desktop app and on the Linux kiosk (not tried on macOS yet), needs no other web server, and no switch on the **Apps** page.
 
-- **Connection:** the Roomwire plugin (UDP, port 1720 for room 1, 1721 for room 2...), or QRC with a Text Controller (TCP 1710, with user and PIN if the Core asks for them). The page shows whether the Core and every room are connected.
+### Set up a project
+
+1. In Roomwire Studio, download the package for the web server.
+2. Open the **Roomwire** page of the web admin and import the `.zip` as it is. On a Linux kiosk without Node.js, the page first offers to download it.
+3. Under **Connection**, enter the IP address of the Core and save. The page then shows whether the Core and every room are connected.
+4. Press **Show on kiosk** or **Load at start** next to a room.
+
+### Connection
+
+Everything that stays empty is as in Roomwire Studio, and what you enter has priority. A project without a Core runs as a simulation.
+
+| Setting | Meaning |
+|---|---|
+| **Q-SYS Core: IP address** | The Core, or the computer that runs Q-SYS Designer in emulation |
+| **Q-SYS Core: connection** | **Roomwire plugin (UDP)**, **QRC with a Text Controller (TCP)**, or a simulation without a Core |
+| **Roomwire plugin: UDP port of room 1** | Usually 1720. Room 2 has the next one, and so on |
+| **QRC: TCP port, user, PIN** | Usually port 1710. User and PIN only if the Core asks for a login |
+| **Who can open the rooms** | At first only this kiosk, see below |
+
+### Several panels
+
+**Connect only one AVAkiOSC to a room.** The Roomwire plugin talks to one device per room. If two run the same project, they take the room from each other again and again, even though both may show **Connected**.
+
+To show a room on more panels, or to change it directly from Roomwire Studio:
+
+1. On the AVAkiOSC with the connection, choose **Also other panels and Roomwire Studio** under **Connection**. The access rules of the rooms must allow the other devices too.
+2. On the other panels, open `http://<address of this AVAkiOSC>:<port>/<room>`, such as `http://192.168.1.20:3000/1`, as a website. The port is that of the project in Roomwire Studio, or another one if it was not free: the **Kiosk** page shows the address while the room is on the screen.
+
+### Good to know
+
 - **Logic** of the rooms also runs while another page is on the screen.
-- **Other devices:** at first only the kiosk itself can open the rooms. For other panels, and for changes directly from Roomwire Studio, choose **Also other panels and Roomwire Studio** under **Connection**. They need the port of the project, which AVAkiOSC keeps if it is free. Rooms change at once, and after a change of the Core the project starts again by itself. What was entered under **Connection** has priority.
+- **Changes from Roomwire Studio** are shown at once. After a change of the Core, the project starts again by itself.
 - **Update:** import a new package with the same name. It replaces the rooms with those in the package. The connection stays.
-- **Linux kiosk with the Debian web admin:** the same. If Node.js is not installed yet, the page offers to download it.
+- **Keys:** the package contains the key of Roomwire Studio and the token for Q-SYS. Do not publish it.
 
 ---
 
