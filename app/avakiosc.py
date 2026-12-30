@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """AVAkiOSC Service - Browser remote control for kiosk systems"""
 
-import os, sys, time, glob, hmac, hashlib, html, select, shlex, shutil, socket, subprocess, threading, signal, yaml, logging
+import os, sys, time, base64, glob, hmac, hashlib, html, json, select, shlex, shutil, socket, subprocess, threading, signal, yaml, logging
 from http.client import HTTPConnection, HTTPException
 from logging.handlers import RotatingFileHandler
-from urllib.parse import quote, urlparse
+from xml.etree import ElementTree
+from urllib.parse import quote, urlencode, urlparse
 from pythonosc.dispatcher import Dispatcher
 from pythonosc.osc_server import ThreadingOSCUDPServer
 import pychrome
@@ -44,6 +45,11 @@ state = {
     'osc_server': None,
     'udp_socket': None,
     'screensaver_active': False,
+    'screensaver_overlay': False, # it lies over the start page, instead of being a page itself
+    'screensaver_script_id': None,
+    'screensaver_since': 0,
+    'woken_at': float('-inf'),   # the last end of the screensaver: counts as input
+    'screensaver_at': None,       # WPE: when it follows the start page, which loads first
     'cursor_script_id': None,
     'wanted_url': None,           # the page asked for last: loaded again when it could not be reached
     'on_test_picture': False,     # the test picture is the page shown (a remote goto can leave it)
@@ -61,7 +67,7 @@ DEFAULT_CONFIG = {
     'osc_bind': '0.0.0.0', 'osc_port': 9000, 'udp_text_bind': '0.0.0.0',
     'udp_text_port': 9100, 'reset_time': 3600, 'hmac_secret': '', 'allowed_ips': [],
     'chrome_cmd_template': "chromium --no-first-run --disable-infobars --kiosk --start-maximized --remote-debugging-port={debug} '{url}'",
-    'screensaver_enabled': True, 'screensaver_timeout': 120,
+    'screensaver_enabled': True, 'screensaver_timeout': 120, 'screensaver_interval': 60,
     'hide_cursor': False, 'disable_touch': False, 'disable_keyboard': False, 'suppress_dialogs': True,
     'test_mode': False, 'reload_schedules': [], 'ntp_server': '', 'always_on_top': False, 'watchdog': True
 }
@@ -313,7 +319,7 @@ def _launch_browser(target_url=None):
     if state['chrome_process']:
         logger.warning("Browser already running")
         return
-    state['screensaver_active'] = state['on_screensaver'] = state['page_pending'] = False
+    state['screensaver_active'] = state['on_screensaver'] = state['screensaver_overlay'] = state['page_pending'] = False
     
     url = target_url or start_page()
     if url and url.lstrip().startswith('-'):
@@ -431,7 +437,7 @@ def on_page_crash():
 
 
 def prepare_tab(tab):
-    state['cursor_script_id'] = None   # belongs to the connection before
+    state['cursor_script_id'] = state['screensaver_script_id'] = None   # belong to the connection before
     tab.set_listener('Inspector.targetCrashed', lambda **event: on_page_crash())
     if state['config'].get('suppress_dialogs', True):
         tab.set_listener('Page.javascriptDialogOpening', lambda **event: close_dialog(tab, event.get('type')))
@@ -460,22 +466,26 @@ def _connect_devtools():
 
 
 def tab_command(method, **params):
-    """Send a DevTools command; True on success. After a lost connection or a crashed tab,
+    """Send a DevTools command; True on success"""
+    return tab_call(method, **params) is not None
+
+
+def tab_call(method, **params):
+    """Send a DevTools command; its answer, or None. After a lost connection or a crashed tab,
     connects again and tries once more."""
     with state['browser_lock']:
         if not state['chrome_process']:
-            return False
+            return None
         for retry in (False, True):
             try:
                 if retry or not state['chrome_tab']:
                     _connect_devtools()
-                state['chrome_tab'].call_method(method, _timeout=5, **params)
-                return True
+                return state['chrome_tab'].call_method(method, _timeout=5, **params) or {}
             except Exception as e:
                 error = e
         _close_tab()   # the browser monitor connects again
         logger.error(f"{method}: {error}")
-        return False
+        return None
 
 
 # ── WPE WebKit (cog) ──────────────────────────────────────────────────────────
@@ -593,7 +603,7 @@ def can_connect(url):
         return False
 
 
-BLACK_PAGE = "document.documentElement.innerHTML='';document.documentElement.style.background='#000'"
+BLACK_PAGE = "document.documentElement.replaceChildren(...document.querySelectorAll('#avk-screensaver'));document.documentElement.style.background='#000'"
 
 
 def recover_error_page():
@@ -735,14 +745,17 @@ def _terminate_browser():
     logger.info("Browser terminated")
 
 
-def goto_url(url):
+def goto_url(url, below_screensaver=False):
     """Navigate to URL; True on success"""
+    if state['screensaver_overlay'] and not below_screensaver:
+        lift_screensaver(is_now=True)
+        state['screensaver_overlay'] = False
     if browser_engine() == 'wpe':
         ok = browser_ready() and cogctl('open', url)
     else:
         ok = tab_command("Page.navigate", url=url)
     if ok:
-        state['on_screensaver'] = url == SCREENSAVER_URL
+        state['on_screensaver'] = below_screensaver or url.startswith(f'file://{SCREENSAVER_PAGE}')
         state['on_test_picture'] = url == state['test_picture']
         state['wanted_url'] = url
         state['page_pending'] = False
@@ -809,17 +822,16 @@ def schedule_auto_reset():
         logger.info(f"Reset timer: {interval}s")
 
 
-SCREENSAVER_URL = f"file://{os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screensaver.html')}"
-
-
 class InputActivity:
     """Time of the last keyboard/mouse/touch event, read straight from /dev/input/event*
-    (needs the 'input' group). Used for the screensaver when there is no X server (WPE, Cage)."""
+    (needs the 'input' group). Ends the screensaver at once, and tells the idle time when there is
+    no X server (WPE, Cage)."""
 
     def __init__(self, pattern='/dev/input/event*', rescan=30):
         self.pattern = pattern
         self.rescan = rescan
         self.last = time.monotonic()
+        self.is_new = threading.Event()
         self.fds = {}
 
     def start(self):
@@ -860,6 +872,7 @@ class InputActivity:
                 try:
                     if os.read(fd, 4096):
                         self.last = time.monotonic()
+                        self.is_new.set()
                 except BlockingIOError:
                     pass
                 except OSError:  # device unplugged
@@ -920,9 +933,13 @@ def set_input_option(name, value):
                 logger.error(f"Mouse pointer: {e}")
 
 
+def has_x_idle():
+    return browser_engine() != 'wpe' and not on_wayland()
+
+
 def get_idle_seconds():
     """Seconds since the last user input: xprintidle on X11, /dev/input without X; None if unknown"""
-    if browser_engine() == 'wpe' or on_wayland():
+    if not has_x_idle():
         return input_activity.idle_seconds()
     try:
         out = subprocess.check_output(['xprintidle'], timeout=3)
@@ -931,41 +948,318 @@ def get_idle_seconds():
         return None
 
 
+# ── Screensaver ───────────────────────────────────────────────────────────────
+# Chromium: laid over the page, with the start page loaded below. So the first touch only has to take
+# it away, which the page does itself. WPE has no DevTools and shows screensaver.html instead.
+SCREENSAVER_PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screensaver.html')
+STANDARD_LOGO = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pke-logo.svg')
+WPE_PAGE_SECONDS = 10   # for the start page to load, before the screensaver page takes its place
+# Only built with functions and styles that no security policy of a page can refuse
+SCREENSAVER_SCRIPT = r"""(function (isFresh) {
+  if (window !== window.top) return ''
+  const SWALLOWED = ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'mousedown', 'mousemove', 'mouseup', 'click', 'dblclick', 'auxclick',
+    'contextmenu', 'touchstart', 'touchmove', 'touchend', 'touchcancel', 'wheel', 'keydown', 'keypress', 'keyup']
+  let saver = window.__avk_screensaver
+  if (saver && !isFresh && (saver.isAwake || saver.dialog.isConnected)) return saver.report()
+  if (saver) saver.remove()
+  const root = document.documentElement
+  if (!root) {
+    new MutationObserver((_, observer) => {
+      if (document.documentElement) { observer.disconnect(); window.__avk_show() }
+    }).observe(document, { childList: true })
+    return ''
+  }
+  const style = (element, values) => { for (const [name, value] of Object.entries(values)) element.style.setProperty(name, value, 'important') }
+  const add = (parent, tag, values) => { const element = document.createElement(tag); style(element, values); return parent.appendChild(element) }
+
+  const dialog = document.createElement('dialog')
+  dialog.id = 'avk-screensaver'
+  style(dialog, { all: 'initial', display: 'block', position: 'fixed', inset: '0', width: '100vw', height: '100vh', 'max-width': 'none', 'max-height': 'none',
+    background: '#000', overflow: 'hidden', cursor: 'none', 'touch-action': 'none', outline: 'none', opacity: '1' })
+  const host = add(dialog, 'div', { all: 'initial', cursor: 'none' })
+  const inside = host.attachShadow({ mode: 'closed' })
+  const cover = { position: 'absolute', inset: '0', width: '100%', height: '100%', 'object-fit': 'cover', opacity: '0', transition: 'opacity 1s' }
+  let [shown, spare] = [add(inside, 'canvas', cover), add(inside, 'canvas', cover)]
+  const group = add(inside, 'div', { position: 'absolute', display: 'flex', 'flex-direction': 'column', 'align-items': 'center' })
+  const clock = add(group, 'div', { color: '#fff', font: "200 9vw -apple-system, 'Segoe UI', Roboto, sans-serif", 'letter-spacing': '.05em', 'white-space': 'nowrap' })
+  let logo = add(group, 'div', {})
+
+  const updateClock = () => {
+    const now = new Date()
+    clock.textContent = [now.getHours(), now.getMinutes(), now.getSeconds()].map(n => String(n).padStart(2, '0')).join(':')
+  }
+  const move = () => {
+    style(group, { left: Math.random() * Math.max(innerWidth - group.offsetWidth, 0) + 'px', top: Math.random() * Math.max(innerHeight - group.offsetHeight, 0) + 'px' })
+  }
+  const timers = [setInterval(updateClock, 1000), setInterval(move, 20000)]
+  const keys = { logo: null, background: null }
+
+  const toBitmap = (type, data) => createImageBitmap(new Blob([Uint8Array.from(atob(data), c => c.charCodeAt(0))], { type }))
+  const draw = (canvas, bitmap, width, height) => {
+    const scale = Math.max(width / bitmap.width, height / bitmap.height)
+    canvas.width = width
+    canvas.height = height
+    canvas.getContext('2d').drawImage(bitmap, (width - bitmap.width * scale) / 2, (height - bitmap.height * scale) / 2, bitmap.width * scale, bitmap.height * scale)
+    bitmap.close()
+  }
+
+  // Not an <img>: a page can refuse those that are not its own
+  const toDrawing = ([tag, attributes, children]) => {
+    const element = document.createElementNS('http://www.w3.org/2000/svg', tag)
+    for (const [name, value] of Object.entries(attributes)) {
+      if (name === 'style') element.style.cssText = value
+      else element.setAttribute(name, value)
+    }
+    element.append(...children.map(toDrawing))
+    return element
+  }
+
+  let wakeTimer
+  const held = new Set()   // fingers, buttons and keys that are down: they belong to the wake-up, not to the page
+  const removeSoon = () => {
+    clearTimeout(wakeTimer)
+    wakeTimer = setTimeout(saver.remove, held.size ? 5000 : 400)   // the end of a touch can get lost
+  }
+  let last = null
+  const onInput = (event) => {
+    if (!event.isTrusted) return
+    event.stopImmediatePropagation()
+    if (event.cancelable) event.preventDefault()
+    const { type } = event
+    if (type === 'pointerdown') held.add('p' + event.pointerId)
+    if (type === 'keydown') held.add(event.code)
+    if (type === 'pointerup' || type === 'pointercancel') held.delete('p' + event.pointerId)
+    if (type === 'keyup') held.delete(event.code)
+    if (type === 'pointermove') {
+      // Chromium also reports a pointer that lies still, when the page below it changes
+      const place = event.screenX + ',' + event.screenY
+      const isMoved = last !== null && last !== place
+      last = place
+      if (!isMoved) return
+    }
+    if (saver.isAwake) { if (!type.endsWith('move')) removeSoon() }
+    else if (['pointerdown', 'pointermove', 'wheel', 'keydown'].includes(type)) saver.wake()
+  }
+
+  saver = window.__avk_screensaver = {
+    dialog,
+    isAwake: false,
+    report () {
+      // A message box or full-screen part that the page opened meanwhile would be above it
+      if (!saver.isAwake && document.elementFromPoint(innerWidth / 2, innerHeight / 2) !== host && document.elementFromPoint(innerWidth / 2, innerHeight / 2) !== dialog) {
+        dialog.close()
+        dialog.showModal()
+      }
+      return JSON.stringify({ isAwake: saver.isAwake, ...keys })
+    },
+    async set (kind, key, type, data) {
+      keys[kind] = key
+      if (kind === 'background') {
+        if (data) draw(spare, await toBitmap(type, data), Math.round(innerWidth * devicePixelRatio), Math.round(innerHeight * devicePixelRatio))
+        style(spare, { opacity: data ? '1' : '0' })
+        style(shown, { opacity: '0' })
+        ;[shown, spare] = [spare, shown]
+        style(clock, { 'text-shadow': data ? '0 0 .15em rgba(0,0,0,.8)' : 'none' })
+        return
+      }
+      const isDrawing = type === 'image/svg+xml'
+      const next = isDrawing ? toDrawing(data) : document.createElement('canvas')
+      style(next, { display: data ? 'block' : 'none', 'margin-top': '1.2vw', 'max-width': clock.offsetWidth + 'px', 'max-height': '30vh', 'object-fit': 'contain' })
+      if (isDrawing) style(next, { width: clock.offsetWidth + 'px', height: 'auto' })
+      else if (data) {
+        const bitmap = await toBitmap(type, data)
+        draw(next, bitmap, bitmap.width, bitmap.height)
+      }
+      logo.replaceWith(next)
+      logo = next
+      move()
+    },
+    /** The page is visible at once. It gets no input until the touch that did this is over. */
+    wake (isNow) {
+      if (isNow) return saver.remove()
+      if (saver.isAwake) return
+      saver.isAwake = true
+      timers.forEach(clearInterval)
+      style(dialog, { opacity: '0', cursor: 'auto' })
+      removeSoon()
+    },
+    remove () {
+      saver.isAwake = true
+      timers.forEach(clearInterval)
+      clearTimeout(wakeTimer)
+      for (const type of SWALLOWED) window.removeEventListener(type, onInput, true)
+      if (dialog.open) dialog.close()
+      dialog.remove()
+    }
+  }
+  for (const type of SWALLOWED) window.addEventListener(type, onInput, { capture: true, passive: false })
+  dialog.addEventListener('cancel', event => event.preventDefault())
+  root.append(dialog)
+  dialog.showModal()   // above everything
+  updateClock()
+  move()
+  return saver.report()
+})"""
+
+
+def read_drawing(element):
+    """[tag, attributes, children] of an SVG file"""
+    return [element.tag.split('}')[-1], {k: v for k, v in element.attrib.items() if '}' not in k},
+            [read_drawing(child) for child in element]]
+
+
+def read_picture(path):
+    """(type, base64), or None. A drawing comes as its elements."""
+    if path == STANDARD_LOGO:
+        return 'image/svg+xml', read_drawing(ElementTree.parse(path).getroot())
+    try:
+        with open(path, 'rb') as f:
+            data = f.read()
+    except OSError:
+        return None
+    kind = nodeapps.picture_type(data)
+    return (kind, base64.b64encode(data).decode()) if kind else None
+
+
+def screensaver_logo():
+    """Its file, or '' for none"""
+    try:
+        return nodeapps.SCREENSAVER_LOGO if os.path.getsize(nodeapps.SCREENSAVER_LOGO) else ''
+    except OSError:
+        return STANDARD_LOGO
+
+
+def screensaver_background():
+    """The file whose turn it is, or ''"""
+    names = nodeapps.screensaver_backgrounds()
+    seconds = max(state['config'].get('screensaver_interval') or 60, 5)
+    return os.path.join(nodeapps.SCREENSAVER_DIR, names[int(time.time() // seconds) % len(names)]) if names else ''
+
+
+def screensaver_url():
+    query = {'logo': screensaver_logo(), 'interval': state['config'].get('screensaver_interval') or 60,
+             'background': [os.path.join(nodeapps.SCREENSAVER_DIR, name) for name in nodeapps.screensaver_backgrounds()]}
+    return f"file://{SCREENSAVER_PAGE}?{urlencode(query, doseq=True)}"
+
+
+def lay_screensaver(is_fresh=False):
+    """Over the page shown now and every later one, until wake_screensaver(). Also brings back what is missing, such as
+    after a reload. Returns its state, or None when this page cannot have it."""
+    with state['browser_lock']:
+        script = f"window.__avk_show={SCREENSAVER_SCRIPT};__avk_show"
+        if not state['screensaver_script_id']:
+            r = tab_call('Page.addScriptToEvaluateOnNewDocument', source=script + '()')
+            state['screensaver_script_id'] = (r or {}).get('identifier')
+        r = tab_call('Runtime.evaluate', returnByValue=True, expression=f"{script}({json.dumps(is_fresh)})")
+        try:
+            shown = json.loads((r or {}).get('result', {}).get('value') or 'null')
+        except (TypeError, ValueError):
+            return None
+        if not shown or shown['isAwake']:
+            return shown
+        for kind, path in (('logo', screensaver_logo()), ('background', screensaver_background())):
+            key = f'{path}:{os.path.getmtime(path)}' if path and os.path.exists(path) else ''
+            if shown[kind] != key:
+                picture = (read_picture(path) if key else None) or ('', '')
+                tab_call('Runtime.evaluate', expression=f"__avk_screensaver.set({', '.join(map(json.dumps, (kind, key, *picture)))})")
+        return shown
+
+
+def lift_screensaver(is_now=False):
+    """is_now: for another page. Otherwise the page gets no input until the finger is up again."""
+    with state['browser_lock']:
+        if state['screensaver_script_id']:
+            tab_call('Page.removeScriptToEvaluateOnNewDocument', identifier=state['screensaver_script_id'])
+            state['screensaver_script_id'] = None
+        return tab_command('Runtime.evaluate', expression=f"window.__avk_screensaver&&__avk_screensaver.wake({json.dumps(is_now)})")
+
+
 def activate_screensaver():
-    """Show the burn-in protection screensaver"""
-    if not state['screensaver_active'] and not state['config'].get('test_mode') and goto_url(SCREENSAVER_URL):
+    """Protects the screen from burn-in while nobody is there"""
+    with state['browser_lock']:
+        if state['screensaver_active'] or state['config'].get('test_mode'):
+            return
+        if browser_engine() == 'wpe':
+            if not state['screensaver_at']:
+                if goto_url(home_url()):
+                    state['screensaver_at'] = time.monotonic() + WPE_PAGE_SECONDS
+                return
+            if time.monotonic() < state['screensaver_at'] or not goto_url(screensaver_url()):
+                return
+        elif lay_screensaver(is_fresh=True):
+            state['on_screensaver'] = state['screensaver_overlay'] = True
+            goto_url(home_url(), below_screensaver=True)
+        elif not goto_url(screensaver_url()):
+            return
         state['screensaver_active'] = True
+        state['screensaver_since'] = time.monotonic()
+        state['screensaver_at'] = None
         logger.info("Screensaver activated")
 
 
 def deactivate_screensaver():
-    """Return to the configured start URL after input resumes"""
-    # stays active when this fails, so that it is tried again
-    if state['screensaver_active'] and goto_url(home_url()):
+    """Back to the start page after input"""
+    with state['browser_lock']:
+        if not state['screensaver_active']:
+            return
+        # stays active when this fails, so that it is tried again
+        if state['screensaver_overlay']:
+            if not lift_screensaver():
+                return
+            state['on_screensaver'] = state['screensaver_overlay'] = False
+            schedule_auto_reset()
+        elif state['on_screensaver'] and browser_engine() == 'wpe' and cogctl('previous'):
+            state['on_screensaver'] = False   # WPE has kept the start page, so it is there at once
+            state['wanted_url'] = home_url()
+            schedule_auto_reset()
+        elif state['on_screensaver'] and not goto_url(home_url()):   # a page that was opened remotely meanwhile stays
+            return
         state['screensaver_active'] = False
+        state['woken_at'] = time.monotonic()
         logger.info("Screensaver deactivated")
 
 
+def watch_screensaver():
+    """One look at the input; returns the seconds until the next"""
+    is_input = input_activity.is_new.is_set()
+    input_activity.is_new.clear()
+    if is_input and state['screensaver_active'] and has_x_idle():
+        time.sleep(0.05)   # the X server hears of it a moment later
+    timeout = state['config'].get('screensaver_timeout', 120)
+    idle = get_idle_seconds()
+    if idle is None or not browser_ready():
+        return 5
+    if not state['screensaver_active']:
+        idle = min(idle, time.monotonic() - state['woken_at'])
+        if idle >= timeout:
+            activate_screensaver()
+            return 0.2 if state['screensaver_active'] else 1
+        state['screensaver_at'] = None
+        return min(max(timeout - idle, 0.5), 5)
+    # Chromium itself sets the idle time of X back, such as when a video of the page starts
+    if idle < timeout and (not input_activity.fds or input_activity.last > state['screensaver_since']):
+        deactivate_screensaver()
+    elif state['screensaver_overlay'] and (lay_screensaver() or {}).get('isAwake'):
+        deactivate_screensaver()
+    return 1
+
+
 def init_screensaver_thread():
-    """Poll X11 idle time and toggle the screensaver when the configured timeout is reached"""
     if not state['config'].get('screensaver_enabled', True):
         return
-    if browser_engine() == 'wpe' or on_wayland():
-        input_activity.start()
+    input_activity.start()
 
     def loop():
         while state['running']:
+            pause = 5
             try:
-                timeout = state['config'].get('screensaver_timeout', 120)
-                idle = get_idle_seconds()
-                if idle is not None and browser_ready():
-                    if idle >= timeout and not state['screensaver_active']:
-                        activate_screensaver()
-                    elif idle < timeout and state['screensaver_active']:
-                        deactivate_screensaver()
+                pause = watch_screensaver()
             except Exception as e:
                 logger.error(f"Screensaver monitor error: {e}")
-            time.sleep(5)
+            if state['screensaver_active']:
+                input_activity.is_new.wait(pause)
+            else:
+                time.sleep(pause)
 
     threading.Thread(target=loop, daemon=True).start()
     logger.info(f"Screensaver monitor: timeout={state['config'].get('screensaver_timeout', 120)}s")
@@ -1008,7 +1302,7 @@ def init_scheduler_thread():
             try:
                 # not localtime() without a value: its clock can still be in the minute before
                 due = [entry for entry in read_schedules() if schedule_is_due(entry, time.localtime(minute * 60))]
-                if due and not state['on_screensaver']:
+                if due and (state['screensaver_overlay'] or not state['on_screensaver']):
                     logger.info(f"Reload, scheduled for {due[0].get('time')}")
                     refresh_page()
             except Exception as e:

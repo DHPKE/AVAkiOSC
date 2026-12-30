@@ -170,6 +170,86 @@ class Commands(unittest.TestCase):
             self.assertIs(bool(avk.schedule_is_due(entry, monday)), want, entry)
 
 
+class Screensaver(unittest.TestCase):
+    def setUp(self):
+        self.calls, self.idle, self.now = [], 0, 1000.0
+        avk.state['config'] = {**avk.DEFAULT_CONFIG, 'screensaver_timeout': 60}
+        avk.state.update(chrome_process=mock.MagicMock(), chrome_tab=mock.MagicMock(), on_test_picture=False, test_picture=None, wanted_url='http://home/', reset_timer=None,
+                         on_screensaver=False, screensaver_active=False, screensaver_overlay=False, screensaver_script_id=None, screensaver_at=None, woken_at=float('-inf'))
+        avk.state['chrome_process'].poll.return_value = None
+        for name, new in (('get_idle_seconds', lambda: self.idle), ('home_url', lambda: 'http://home/'), ('screensaver_logo', lambda: ''), ('screensaver_background', lambda: ''),
+                          ('tab_call', self.tab_call), ('cogctl', lambda *a: self.calls.append(a) or True), ('schedule_auto_reset', lambda: self.calls.append('reset timer')),
+                          ('screensaver_url', lambda: f'file://{avk.SCREENSAVER_PAGE}?')):
+            patch = mock.patch.object(avk, name, new)
+            patch.start()
+            self.addCleanup(patch.stop)
+        clock = mock.patch.object(avk.time, 'monotonic', lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.is_awake = False
+
+    def tab_call(self, method, **params):
+        self.calls.append((method, params.get('url')) if 'url' in params else method)
+        return {'identifier': '7', 'result': {'value': '{"isAwake": %s, "logo": "", "background": ""}' % str(self.is_awake).lower()}}
+
+    def watch(self, idle):
+        self.idle = idle
+        self.calls.clear()
+        return avk.watch_screensaver()
+
+    def test_start_page_is_loaded_before_the_wake_up_not_after(self):
+        self.watch(61)
+        self.assertIn(('Page.navigate', 'http://home/'), self.calls)
+        self.assertTrue(avk.state['on_screensaver'])
+        self.watch(62)
+        self.assertNotIn(('Page.navigate', 'http://home/'), self.calls)
+        self.watch(0)
+        self.assertEqual(self.calls, ['Page.removeScriptToEvaluateOnNewDocument', 'Runtime.evaluate', 'reset timer'])
+        self.assertFalse(avk.state['on_screensaver'] or avk.state['screensaver_active'])
+
+    def test_idle_time_that_chromium_set_back(self):
+        self.watch(61)
+        with mock.patch.object(avk.input_activity, 'fds', {'event0': 1}), mock.patch.object(avk.input_activity, 'last', self.now - 60):
+            self.watch(1)
+            self.assertTrue(avk.state['screensaver_active'])
+            avk.input_activity.last = self.now + 1
+            self.watch(0)
+            self.assertFalse(avk.state['screensaver_active'])
+
+    def test_ended_by_the_page_itself(self):
+        self.watch(61)
+        self.is_awake = True
+        self.watch(62)   # input that only the page has seen
+        self.assertFalse(avk.state['screensaver_active'])
+        self.is_awake = False
+        self.watch(63)
+        self.assertFalse(avk.state['screensaver_active'])   # not at once again
+        self.now += 60
+        self.watch(123)
+        self.assertTrue(avk.state['screensaver_active'])
+
+    def test_a_page_opened_remotely_stays(self):
+        self.watch(61)
+        avk.goto_url('http://other/')
+        self.assertFalse(avk.state['on_screensaver'])
+        self.watch(70)
+        self.watch(0)
+        self.assertEqual((self.calls, avk.state['wanted_url'], avk.state['screensaver_active']), ([], 'http://other/', False))
+
+    def test_wpe_goes_back_to_the_loaded_page(self):
+        avk.state['config']['browser_engine'] = 'wpe'
+        self.watch(61)
+        self.assertIn(('open', 'http://home/'), self.calls)
+        self.watch(62)
+        self.assertEqual(self.calls, [])
+        self.now += avk.WPE_PAGE_SECONDS
+        self.watch(72)
+        self.assertTrue(avk.state['on_screensaver'])
+        self.watch(0)
+        self.assertEqual(self.calls, [('previous',), 'reset timer'])
+        self.assertEqual(avk.state['wanted_url'], 'http://home/')
+
+
 class Watchdog(unittest.TestCase):
     def setUp(self):
         avk.state['config'] = dict(avk.DEFAULT_CONFIG)

@@ -37,6 +37,8 @@ BASE_DIR = os.environ.get('AVAKIOSC_BASE', '/opt/avakiosc')
 NODE_DIR = os.path.join(BASE_DIR, 'node')
 NODE_BIN = os.path.join(NODE_DIR, 'bin')
 APPS_DIR = os.path.join(BASE_DIR, 'apps')
+SCREENSAVER_DIR = os.path.join(BASE_DIR, 'screensaver')   # own pictures, uploaded in the WebAdmin
+SCREENSAVER_LOGO = os.path.join(SCREENSAVER_DIR, 'logo')   # an empty file: no logo; no file: the usual one
 STATE_DIR = os.path.join(APPS_DIR, '.state')
 RUNTIME_LOG = os.path.join(STATE_DIR, 'runtime-install.log')
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -128,6 +130,25 @@ def init():
             except (AppError, OSError):
                 pass  # a user manager that starts later reads the file anyway
     threading.Thread(target=_log_watcher, daemon=True).start()
+
+
+def picture_type(data):
+    """The kinds that every browser engine here can show; None for anything else"""
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'image/png'
+    if data.startswith(b'\xff\xd8\xff'):
+        return 'image/jpeg'
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return 'image/webp'
+    return None
+
+
+def screensaver_backgrounds():
+    """Names of the uploaded pictures, the oldest first"""
+    try:
+        return sorted(name for name in os.listdir(SCREENSAVER_DIR) if name.startswith('background-') and not name.endswith('.tmp'))
+    except OSError:
+        return []
 
 
 def upload_tmp_dir():
