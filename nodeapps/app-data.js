@@ -213,22 +213,42 @@ function changeInputs (saved, changes) {
   return list
 }
 
-function readJson (file, fallback) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch { return fallback }
+/** A virus scanner or a backup can lock a file for a moment. */
+function retry (action, attempts = 10) {
+  for (;;) {
+    try { return action() } catch (e) {
+      if (!['EBUSY', 'EPERM', 'EACCES'].includes(e.code) || --attempts <= 0) throw e
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
+    }
+  }
 }
 
-const readInputs = (file) => (readJson(file, {}).inputs || [])
-
-/** The launcher may read at any moment, so it must never see half a file, also after a power cut. */
-function writeInputs (file, inputs) {
-  fs.writeFileSync(`${file}.tmp`, JSON.stringify({ inputs }), { mode: 0o600, flush: true })
-  fs.renameSync(`${file}.tmp`, file)
+/** The fallback is for a file that is not there, or damaged. isNeeded: also throw when it is there but cannot be read. */
+function readJson (file, fallback, isNeeded = false) {
+  let text
+  try {
+    text = retry(() => fs.readFileSync(file, 'utf8'))
+  } catch (e) {
+    if (isNeeded && e.code !== 'ENOENT') throw e
+    return fallback
+  }
+  try { return JSON.parse(text) } catch { return fallback }
 }
+
+/** Others may read at any moment, and must never see half a file, also after a power cut. */
+function writeFile (file, text, options) {
+  fs.writeFileSync(`${file}.tmp`, text, { ...options, flush: true })
+  retry(() => fs.renameSync(`${file}.tmp`, file))
+}
+
+const readInputs = (file, isNeeded) => (readJson(file, {}, isNeeded).inputs || [])
+
+const writeInputs = (file, inputs) => writeFile(file, JSON.stringify({ inputs }), { mode: 0o600 })
 
 if (require.main === module) {
   const [action, spec, inputs, run, app] = process.argv.slice(2)
   try {
-    if (action === 'set') writeInputs(inputs, changeInputs(readInputs(inputs), JSON.parse(fs.readFileSync(0, 'utf8'))))
+    if (action === 'set') writeInputs(inputs, changeInputs(readInputs(inputs, true), JSON.parse(fs.readFileSync(0, 'utf8'))))
     console.log(JSON.stringify(action === 'set' ? { ok: true } : describeData(readSpec(spec, app), readInputs(inputs), readJson(run, {}))))
   } catch (e) {
     console.log(JSON.stringify({ error: e.message }))
@@ -236,4 +256,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { readAppData, linkOpenVariables, findUsed, readSpec, describeData, changeInputs, readJson, readInputs, writeInputs }
+module.exports = { readAppData, linkOpenVariables, findUsed, readSpec, describeData, changeInputs, readJson, readInputs, writeInputs, writeFile, retry }

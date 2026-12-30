@@ -63,8 +63,8 @@ PREV_PREFIX = '.prev-'               # previous version of an app while its upda
 # give up (e.g. while a server that the app needs is down).
 # AVK_BEAT is a file in memory (%t is /run/user/<uid>) that changes as long as the app does not hang.
 # AVK_LAUNCH (set in the app's .env) is the launch file. The launcher ends with 75 after a change of the App
-# data, and starts again at once. Apps from before App data have none, and start as
-# they did then: with node <AVK_MAIN> or npm start.
+# data, and starts again at once. setsid, because it ends its process group. Apps from before App data have
+# none, and start as they did then: with node <AVK_MAIN> or npm start.
 UNIT_TEMPLATE = f"""# Managed by AVAkiOSC WebAdmin (nodeapps.py) - changes are overwritten.
 [Unit]
 Description=AVAkiOSC Node.js app %i
@@ -79,7 +79,8 @@ Environment=AVK_BEAT=%t/avakiosc-%i.beat
 EnvironmentFile={STATE_DIR}/%i.env
 ExecStartPre=-/bin/rm -f %t/avakiosc-%i.beat {STATE_DIR}/%i.run.json
 ExecStartPre=-/bin/mv -f {STATE_DIR}/%i.log {STATE_DIR}/%i.log.1
-ExecStart=/bin/sh -c 'if [ -n "$$AVK_LAUNCH" ]; then while node {TOOLS}/app-launcher.js "$$AVK_LAUNCH"; code=$$?; [ $$code = 75 ]; do :; done; exit $$code; elif [ -n "$$AVK_MAIN" ]; then exec node -- "$$AVK_MAIN"; else exec npm start; fi'
+ExecStart=/bin/sh -c 'if [ -n "$$AVK_LAUNCH" ]; then while setsid node {TOOLS}/app-launcher.js "$$AVK_LAUNCH"; code=$$?; [ $$code = 75 ]; do :; done; exit $$code; elif [ -n "$$AVK_MAIN" ]; then exec node -- "$$AVK_MAIN"; else exec npm start; fi'
+ExecStopPost=-/bin/rm -f %t/avakiosc-%i.beat %t/avakiosc-%i.run.json
 StandardOutput=append:{STATE_DIR}/%i.log
 StandardError=inherit
 Restart=always
@@ -122,6 +123,8 @@ def init():
                     os.rename(os.path.join(APPS_DIR, entry), os.path.join(APPS_DIR, name))
                     if os.path.isdir(_prev_work_dir(name)) and not os.path.isdir(_work_dir(name)):
                         os.rename(_prev_work_dir(name), _work_dir(name))
+                    if _read_meta(name).get('prev_meta'):
+                        _write_meta(name, dict(_read_meta(name)['prev_meta'], error='The update was interrupted'))
         for name in _app_names():
             meta = _read_meta(name)
             if meta.get('status') == 'installing':
@@ -168,6 +171,13 @@ def upload_tmp_dir():
 
 def _runtime_dir():
     return os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+
+
+def _run_file(name):
+    """What a running app reports. In memory, because outputs can change all the time. Apps that were started
+    before an update still have it on the disk."""
+    path = os.path.join(_runtime_dir(), f'avakiosc-{name}.run.json')
+    return path if os.path.exists(path) else _state_file(name, '.run.json')
 
 
 def _user_env():
@@ -321,6 +331,8 @@ def _write_meta(name, meta):
     path = _state_file(name, '.json')
     with open(path + '.tmp', 'w') as f:
         json.dump(meta, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(path + '.tmp', path)
 
 
@@ -341,8 +353,14 @@ def _prev_env_file(name):
     return os.path.join(STATE_DIR, f'{PREV_PREFIX}{name}.env')
 
 
+def _prev_modules(name):
+    """node_modules of an app while Reinstall gets them again"""
+    return os.path.join(STATE_DIR, f'{PREV_PREFIX}{name}.modules')
+
+
 def _drop_previous(name):
     shutil.rmtree(_prev_dir(name), ignore_errors=True)
+    shutil.rmtree(_prev_modules(name), ignore_errors=True)
     shutil.rmtree(_prev_work_dir(name), ignore_errors=True)
     _remove_file(_prev_env_file(name))
 
@@ -404,7 +422,7 @@ def _describe_project(app_dir):
 
 def _describe_rooms(name, state):
     """Also has the state of the connection to the Core, which app-roomwire.js finds out"""
-    outputs = _read_json(_state_file(name, '.run.json')).get('outputs') if state == 'active' else None
+    outputs = _read_json(_run_file(name)).get('outputs') if state == 'active' else None
     return dict(_describe_project(os.path.join(APPS_DIR, name)), core=(outputs or {}).get('core'))
 
 
@@ -675,21 +693,28 @@ def install_upload(fileobj, filename, name=None, port=None, is_roomwire=False):
                 meta.pop('prev_meta', None)
                 if meta.get('status', 'ready') == 'ready':
                     # a working version is kept until the new one installed; a failed update puts it back
+                    meta['prev_meta'] = dict(meta)
                     os.rename(dest, _prev_dir(name))
                     if os.path.isdir(_work_dir(name)):
                         os.rename(_work_dir(name), _prev_work_dir(name))
                     if os.path.isfile(_state_file(name, '.env')):
                         shutil.copyfile(_state_file(name, '.env'), _prev_env_file(name))
-                    meta['prev_meta'] = dict(meta)
                 else:
                     os.rename(dest, os.path.join(staging, 'old'))
-            os.rename(os.path.join(staging, 'app'), dest)
-            _store_spec(name, staging)
             meta.update(port=port, autostart=meta.get('autostart', True), status='installing', error=None,
                         npm_install=not spec.get('prebuilt'),
                         uploaded=time.strftime('%Y-%m-%d %H:%M:%S'))
-            _write_meta(name, meta)
-            _write_env(name, port)
+            try:
+                _write_meta(name, meta)   # first, so that init() knows about it after a power cut
+                os.rename(os.path.join(staging, 'app'), dest)
+                _store_spec(name, staging)
+                _write_env(name, port)
+            except OSError as e:   # such as a full disk
+                shutil.rmtree(staging, ignore_errors=True)
+                if not _restore_previous(name, f'Update failed: {e}') and os.path.isdir(dest):
+                    meta.update(status='failed', error=str(e))
+                    _write_meta(name, meta)
+                raise AppError(str(e))
             _start_install(name)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -727,7 +752,7 @@ def _install_worker(name):
             _systemctl('enable', _unit(name))
             _restart_unit(name)
     except Exception as e:
-        if _restore_previous(name, f'Update failed: {e}'):
+        if _restore_previous(name, f'Installation failed: {e}'):
             return
         meta = _read_meta(name)
         if meta.get('status') == 'installing':
@@ -740,14 +765,15 @@ def _install_worker(name):
 def _restore_previous(name, why):
     """Put back the version an update replaced. False if there is none."""
     prev = _prev_dir(name)
-    if not os.path.isdir(prev):
-        return False
     dest = os.path.join(APPS_DIR, name)
+    if not os.path.isdir(prev):
+        return _restore_modules(name, why)
     with _lock:
         shutil.rmtree(dest, ignore_errors=True)
         os.rename(prev, dest)
         shutil.rmtree(_work_dir(name), ignore_errors=True)
-        meta = dict(_read_meta(name).get('prev_meta') or {})
+        meta = _read_meta(name)
+        meta = dict(meta.get('prev_meta') or meta)
         meta.update(status='ready', error=f'{why} - the previous version was put back')
         _write_meta(name, meta)
         if os.path.isdir(_prev_work_dir(name)):
@@ -759,13 +785,32 @@ def _restore_previous(name, why):
             if os.path.isfile(_prev_env_file(name)):
                 os.replace(_prev_env_file(name), _state_file(name, '.env'))
         _drop_previous(name)
+    _start_restored(name, meta)
+    return True
+
+
+def _restore_modules(name, why):
+    """The same after Reinstall, which only replaces the modules"""
+    if not os.path.isdir(_prev_modules(name)):
+        return False
+    modules = os.path.join(APPS_DIR, name, 'node_modules')
+    with _lock:
+        shutil.rmtree(modules, ignore_errors=True)
+        os.rename(_prev_modules(name), modules)
+        meta = _read_meta(name)
+        meta.update(status='ready', error=f'{why} - the previous modules were put back')
+        _write_meta(name, meta)
+    _start_restored(name, meta)
+    return True
+
+
+def _start_restored(name, meta):
     if may_run(name) and meta.get('autostart', True):
         try:
             _ensure_unit()
             _restart_unit(name)
         except AppError:
             pass
-    return True
 
 
 def _describe_old_app(name, meta):
@@ -834,7 +879,11 @@ def reinstall(name):
             _describe_old_app(name, meta)  # first, because it can fail
         _systemctl('stop', _unit(name), check=False)
         if meta.get('npm_install', True):
-            shutil.rmtree(os.path.join(APPS_DIR, name, 'node_modules'), ignore_errors=True)
+            modules = os.path.join(APPS_DIR, name, 'node_modules')
+            if meta.get('status', 'ready') == 'ready' and os.path.isdir(modules):
+                shutil.rmtree(_prev_modules(name), ignore_errors=True)
+                os.rename(modules, _prev_modules(name))   # they come back when it fails, such as without internet
+            shutil.rmtree(modules, ignore_errors=True)
         meta.update(status='installing', error=None)
         _write_meta(name, meta)
         _start_install(name)
@@ -976,7 +1025,7 @@ def _app_data(action, name, text='', run_file=''):
 def app_data(name):
     """Inputs and outputs of the app, for the WebAdmin."""
     is_running = _active_states([name]).get(name) == 'active'
-    data = _app_data('get', name, run_file=_state_file(name, '.run.json') if is_running else '')
+    data = _app_data('get', name, run_file=_run_file(name) if is_running else '')
     return dict(data, page=_read_meta(name).get('page', ''), found_page=_read_spec(name).get('page', ''))
 
 

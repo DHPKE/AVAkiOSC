@@ -5,7 +5,7 @@ const crypto = require('crypto')
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
-const { after, describe, test } = require('node:test')
+const { after, describe, mock, test } = require('node:test')
 const { DEFAULTS, checkSignature, checkUrl, cleanConfig, isSame, loadConfig, saveConfig } = require('../electron/config.js')
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'avakiosc-config-'))
@@ -57,6 +57,25 @@ describe('config', () => {
     saveConfig(link, cleanConfig({ kiosk: false }))
     assert.ok(fs.lstatSync(link).isSymbolicLink())
     assert.equal(loadConfig([file]).config.kiosk, false)
+  })
+
+  test('waits for a locked file, and never overwrites one that it could not read', () => {
+    const file = write('web_pass: own')
+    const { readFileSync } = fs
+    let locked = 3
+    const locks = mock.method(fs, 'readFileSync', (name, ...options) => {
+      if (name === file && locked-- > 0) throw Object.assign(new Error('EBUSY: locked'), { code: 'EBUSY' })
+      return readFileSync(name, ...options)
+    })
+    try {
+      assert.equal(loadConfig([file]).config.web_pass, 'own')
+      locked = Infinity
+      assert.equal(loadConfig([file]).path, null)
+    } finally {
+      locks.mock.restore()
+    }
+    assert.throws(() => saveConfig(file, cleanConfig({})), /not overwritten/)
+    assert.equal(fs.readFileSync(file, 'utf8'), 'web_pass: own')
   })
 
   test('keeps a damaged file and uses the next one', () => {

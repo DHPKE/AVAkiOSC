@@ -8,7 +8,7 @@ const dgram = require('dgram')
 const http = require('http')
 const os = require('os')
 const path = require('path')
-const { after, describe, test } = require('node:test')
+const { after, describe, mock, test } = require('node:test')
 const { crc32, deflateRawSync } = require('zlib')
 const { AppManager } = require('../electron/apps/manager.js')
 const { PageLoader, probe } = require('../electron/apps/page-loader.js')
@@ -436,8 +436,44 @@ describe('apps', { concurrency: 6 }, () => {
     })
   })
 
-  test('finds the page of an app that ignores PORT', async () => {
+  test('waits for the own port of an app that opens another one first', async () => {
     const manager = createManager()
+    const { name, port } = await install(manager, Buffer.from(`const http = require('http')
+      http.createServer((q, r) => r.end('metrics')).listen(39418)
+      setTimeout(() => http.createServer((q, r) => r.end('page')).listen(process.env.PORT), 3000)`), { fileName: 'two.js' })
+    await until(async () => await get('http://127.0.0.1:39418') === 'metrics', 'other port')
+    await new Promise((resolve) => setTimeout(resolve, 1200)) // the launcher has noticed it
+    assert.equal(manager.getUrl(name), `http://localhost:${port}/`)
+    await until(async () => await get(manager.getUrl(name)) === 'page', 'own port')
+    assert.equal(manager.readMeta(name).pagePort, undefined)
+  })
+
+  test('keeps the state of an app when its file cannot be read for a moment', async () => {
+    const manager = createManager()
+    const { name } = await install(manager, { 'server.js': SERVER })
+    manager.setInputs(name, [{ name: 'A', value: '1' }])
+    const before = manager.readMeta(name)
+    const { readFileSync } = fs
+    let locked = Infinity
+    const locks = mock.method(fs, 'readFileSync', (file, ...options) => {
+      if (/\.json$/.test(file) && locked-- > 0) throw Object.assign(new Error('EBUSY: locked'), { code: 'EBUSY' })
+      return readFileSync(file, ...options)
+    })
+    try {
+      assert.throws(() => manager.changeMeta(name, { autostart: false }), /EBUSY/)
+      locked = 3
+      manager.changeMeta(name, { autostart: false })
+      locked = 3
+      manager.setInputs(name, [{ name: 'B', value: '2' }])
+    } finally {
+      locks.mock.restore()
+    }
+    assert.deepEqual(manager.readMeta(name), { ...before, autostart: false })
+    assert.deepEqual(manager.getData(name).inputs.filter((i) => i.is_entered).map((i) => i.name), ['A', 'B'])
+  })
+
+  test('finds the page of an app that ignores PORT', async () => {
+    const manager = createManager(undefined, { portGrace: 0 })
     const { name, port } = await install(manager, Buffer.from("require('http').createServer((q, r) => r.end('own')).listen(39417)"), { fileName: 'own.js' })
     const url = await until(() => { const u = manager.getUrl(name); return u.includes('39417') && u }, 'port')
     assert.equal(await get(url), 'own')

@@ -5,9 +5,11 @@ import os, sys, time, base64, glob, hmac, hashlib, html, json, select, shlex, sh
 from http.client import HTTPConnection, HTTPException
 from logging.handlers import RotatingFileHandler
 from xml.etree import ElementTree
+from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlparse
+from urllib.request import Request, urlopen
 from pythonosc.dispatcher import Dispatcher
-from pythonosc.osc_server import ThreadingOSCUDPServer
+from pythonosc.osc_server import BlockingOSCUDPServer
 import pychrome
 import websocket
 import nodeapps
@@ -58,9 +60,11 @@ state = {
     'on_screensaver': False,      # the screensaver is the page shown (a remote goto can leave it)
     'alive': time.monotonic(),    # the last time the browser monitor, or a start of the browser, got on
     'page_hangs': 0,              # so many times in a row the page did not answer
+    'was_connected': False,       # this browser has already answered through DevTools
     'gpu_process': None,          # (browser, its graphics process), to notice when that one crashed
     'gpu_restart': float('-inf'), # the last start of the browser because of it
     'cache_check': 0,
+    'memory_restart': float('-inf'),
     'browser_lock': threading.RLock(),   # launch / terminate / crash restart, one at a time
 }
 
@@ -113,6 +117,8 @@ def is_on(value):
 HANG_SECONDS = 90   # together with WatchdogSec= of the unit two minutes
 PAGE_HANGS = 6      # checks in a row, each of which waits 5 s for an answer and comes 5 s after the last
 GPU_RETRY = 60 * 60
+MEMORY_MIN = 0.07
+MEMORY_RETRY = 6 * 60 * 60
 CHROMIUM_CACHES = ('~/.cache/chromium', '~/.cache/google-chrome')
 CACHE_INTERVAL = 10 * 60
 CACHE_MAX = 500 * 1024 * 1024
@@ -344,6 +350,7 @@ def _launch_browser(target_url=None):
     state['on_test_picture'] = url == state['test_picture']
     state['wanted_url'] = url
     if browser_engine() == 'wpe':
+        state['page_pending'] = state['page_pending'] or not can_connect(url)
         launch_wpe(url)
         return
     env = None
@@ -471,6 +478,7 @@ def _connect_devtools():
     except Exception as e:
         logger.warning(f"Pointer and message box settings: {e}")
     state['chrome_tab'] = tabs[0]
+    state['was_connected'] = True
 
 
 def tab_command(method, **params):
@@ -533,7 +541,7 @@ def wpe_command(url):
     rotation = WPE_ROTATION.get(cfg.get('screen_rotation', 'normal'), 0)
     if rotation and 'rotation=' not in params:
         params += f',rotation={rotation}'
-    return ['cog', '--platform=drm', f'--platform-params={params}', *cfg.get('wpe_extra_args', []), url]
+    return ['cog', '--platform=drm', f'--platform-params={params}', '--webprocess-failure=restart', *cfg.get('wpe_extra_args', []), url]
 
 
 def wait_for_session_bus(timeout=60):
@@ -611,7 +619,21 @@ def can_connect(url):
         return False
 
 
+# A page with which the server reports an error, such as while it starts again, counts as one of the browser
+PAGE_STATE = "(performance.getEntriesByType('navigation')[0]||{}).responseStatus>=500?'chrome-error:':location.protocol"
 BLACK_PAGE = "document.documentElement.replaceChildren(...document.querySelectorAll('#avk-screensaver'));document.documentElement.style.background='#000'"
+
+
+def has_server_error(url):
+    if not url.startswith('http'):
+        return False
+    try:
+        with urlopen(Request(url, headers={'User-Agent': 'Mozilla/5.0', 'Accept': 'text/html,*/*;q=0.8'}), timeout=5):
+            return False
+    except HTTPError as e:
+        return e.code >= 500
+    except (OSError, HTTPException, ValueError):
+        return False   # the browser may do better
 
 
 def recover_error_page():
@@ -621,7 +643,7 @@ def recover_error_page():
         tab, url = state['chrome_tab'], state['wanted_url']
         if not tab or not url:
             return
-        r = tab.call_method('Runtime.evaluate', _timeout=5, expression='location.protocol', returnByValue=True)
+        r = tab.call_method('Runtime.evaluate', _timeout=5, expression=PAGE_STATE, returnByValue=True)
         if r.get('result', {}).get('value') != 'chrome-error:' and not state['page_pending']:
             state['page_error'] = False
             return
@@ -630,11 +652,21 @@ def recover_error_page():
             logger.warning(f"{url} cannot be reached, trying until it works")
             state['page_error'] = True
     # Node-RED accepts connections before it has its pages, and "Cannot GET" would stay
-    if can_connect(url) and wait_for_local_url(url, 1):
+    if can_connect(url) and wait_for_local_url(url, 1) and not has_server_error(url):
         with state['browser_lock']:
             if state['chrome_tab'] is tab and state['wanted_url'] == url:
                 state['page_pending'] = False
                 tab.call_method('Page.navigate', _timeout=5, url=url)
+
+
+def recover_wpe_page():
+    """WPE cannot say whether it shows an error page. It does when the server could not be reached."""
+    url = state['wanted_url']
+    if state['page_pending'] and browser_ready() and can_connect(url) and wait_for_local_url(url, 1):
+        with state['browser_lock']:
+            if state['wanted_url'] == url and cogctl('open', url):
+                logger.info(f"{short(url)} can be reached now")
+                state['page_pending'] = False
 
 
 def restart_browser():
@@ -647,13 +679,14 @@ def restart_browser():
 def restart_hung_page():
     """A page that hangs answers nothing any more, and one that crashed never comes back by itself"""
     with state['browser_lock']:
-        tab = state['chrome_tab']
-        if not tab or not state['config'].get('watchdog', True):
+        if not state['was_connected'] or not state['config'].get('watchdog', True):
             state['page_hangs'] = 0
             return
         if state['page_hangs'] < PAGE_HANGS:
             try:
-                tab.call_method('Runtime.evaluate', _timeout=5, expression='1')
+                if not state['chrome_tab']:   # and check_browser() cannot connect to it again
+                    raise RuntimeError('no connection')
+                state['chrome_tab'].call_method('Runtime.evaluate', _timeout=5, expression='1')
                 state['page_hangs'] = 0
             except Exception:
                 state['page_hangs'] += 1
@@ -662,6 +695,14 @@ def restart_hung_page():
         state['page_hangs'] = 0
         logger.warning("The page does not respond, starting the browser again")
         restart_browser()
+
+
+def is_graphics_process(pid):
+    try:
+        with open(f'/proc/{pid}/cmdline', 'rb') as f:
+            return b'--type=gpu-process' in f.read()
+    except OSError:
+        return False
 
 
 def graphics_process(browser):
@@ -674,9 +715,8 @@ def graphics_process(browser):
         try:
             with open(f'/proc/{entry}/stat') as f:
                 parents[int(entry)] = int(f.read().rpartition(')')[2].split()[1])
-            with open(f'/proc/{entry}/cmdline', 'rb') as f:
-                if b'--type=gpu-process' in f.read():
-                    found.append(int(entry))
+            if is_graphics_process(entry):
+                found.append(int(entry))
         except (OSError, ValueError, IndexError):
             pass   # ended just now
     for pid in found:
@@ -695,10 +735,12 @@ def recover_graphics():
         proc = state['chrome_process']
         if not proc or not state['chrome_tab']:
             return
+        browser, before = state['gpu_process'] or (None, None)
+        if browser == proc.pid and is_graphics_process(before):
+            return
         gpu = graphics_process(proc.pid)
         if not gpu:
             return   # being started
-        browser, before = state['gpu_process'] or (None, None)
         state['gpu_process'] = (proc.pid, gpu)
         if browser != proc.pid or before == gpu:
             return
@@ -730,6 +772,24 @@ def limit_cache():
     state['cache_check'] = time.monotonic()
     if sum(cache_size(os.path.expanduser(folder)) for folder in CHROMIUM_CACHES) > CACHE_MAX and tab_command('Network.clearBrowserCache'):
         logger.info("The cache was full and is empty again")   # no logins or data of the pages
+
+
+def available_memory():
+    """The part of the memory that is free, from 0 to 1"""
+    with open('/proc/meminfo') as f:
+        values = {line.split(':')[0]: int(line.split()[1]) for line in f}
+    return values['MemAvailable'] / values['MemTotal']
+
+
+def limit_memory():
+    """Some pages slowly need more and more. Better a short start of the browser than a system without memory."""
+    now = time.monotonic()
+    if now - state['memory_restart'] < MEMORY_RETRY or not state['chrome_process'] or available_memory() > MEMORY_MIN:
+        return
+    logger.warning("The memory is nearly full, starting the browser again")
+    state['memory_restart'] = now
+    with state['browser_lock']:
+        restart_browser()
 
 
 # ── Always on top ─────────────────────────────────────────────────────────────
@@ -779,9 +839,15 @@ def init_browser_monitor_thread():
                 if browser_engine() == 'wpe':
                     cap_wpe_log()
                 apply_input_blocks()
-                check_browser()
-                if browser_engine() != 'wpe':
-                    restart_hung_page()
+                limit_memory()
+                if browser_engine() == 'wpe':
+                    check_browser()
+                    recover_wpe_page()
+                else:
+                    try:
+                        check_browser()
+                    finally:   # a browser that hangs cannot be connected to
+                        restart_hung_page()
                     recover_graphics()
                     limit_cache()
                     keep_on_top()
@@ -816,6 +882,7 @@ def _terminate_browser():
     
     _close_tab()
     state['chrome_browser'] = None
+    state['was_connected'] = False
     
     if state['chrome_process']:
         try:
@@ -841,7 +908,7 @@ def goto_url(url, below_screensaver=False):
         state['on_screensaver'] = below_screensaver or url.startswith(f'file://{SCREENSAVER_PAGE}')
         state['on_test_picture'] = url == state['test_picture']
         state['wanted_url'] = url
-        state['page_pending'] = False
+        state['page_pending'] = browser_engine() == 'wpe' and not can_connect(url)
         logger.info(f"Navigated: {short(url)}")
         schedule_auto_reset()
     return ok
@@ -1469,9 +1536,27 @@ def dispatch_command(cmd_name, cmd_params):
         schedule_auto_reset()
 
 
-class KioskOSCServer(ThreadingOSCUDPServer):
-    """OSC server that only takes commands from allowed_ips and from this device (the WebAdmin)"""
-    daemon_threads = True
+def keep_trying(name, listen):
+    """The port can be in use, or its address not there yet. The screen must not wait for that."""
+    def loop(error):
+        while state['running']:
+            time.sleep(10)
+            try:
+                return listen()
+            except OSError as e:
+                if str(e) != error:
+                    logger.error(f"{name}: {e}")
+                    error = str(e)
+    try:
+        listen()
+    except OSError as e:
+        logger.error(f"{name}: {e}, trying until it works")
+        threading.Thread(target=loop, args=(str(e),), daemon=True).start()
+
+
+class KioskOSCServer(BlockingOSCUDPServer):
+    """OSC server that only takes commands from allowed_ips and from this device (the WebAdmin). One after the
+    other, because a flood of them would otherwise need a thread for each."""
 
     def verify_request(self, request, client_address):
         ip = client_address[0]
@@ -1511,12 +1596,13 @@ def init_osc_protocol():
 
 def init_udp_protocol():
     """Initialize UDP plaintext server"""
-    state['udp_socket'] = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    state['udp_socket'].setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    state['udp_socket'].bind((
-        state['config'].get('udp_text_bind', '0.0.0.0'),
-        state['config'].get('udp_text_port', 9100)
-    ))
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        server.bind((state['config'].get('udp_text_bind', '0.0.0.0'), state['config'].get('udp_text_port', 9100)))
+    except OSError:
+        server.close()
+        raise
+    state['udp_socket'] = server
     
     def udp_receiver_loop():
         while state['running']:
@@ -1573,8 +1659,8 @@ def main():
     init_watchdog_thread()
     
     apply_input_blocks()
-    init_osc_protocol()
-    init_udp_protocol()
+    keep_trying('OSC', init_osc_protocol)
+    keep_trying('UDP', init_udp_protocol)
     init_screensaver_thread()
     init_browser_monitor_thread()
     init_scheduler_thread()

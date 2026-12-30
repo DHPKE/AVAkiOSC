@@ -580,7 +580,10 @@ setup_console() {  # nothing but the page on the screen, and the right to silenc
   home="$(getent passwd "${KIOSK_USER}" | cut -d: -f6)"
   tmkdir /etc/systemd/system/getty@tty1.service.d
   put /etc/systemd/system/getty@tty1.service.d/override.conf 0644 <<GETTY
+[Unit]
+StartLimitIntervalSec=0
 [Service]
+RestartSec=2
 ExecStart=
 ExecStart=-/sbin/agetty --skip-login --nonewline --noissue --autologin ${KIOSK_USER} %I \$TERM
 Type=simple
@@ -1005,12 +1008,15 @@ do_update() {
     fetch "$f" "$tmp/${f##*/}"
   done
   for f in ${APP_FILES}; do
-    install -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0644 "$tmp/${f##*/}" "/opt/avakiosc/app/${f##*/}"
+    install -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0644 "$tmp/${f##*/}" "/opt/avakiosc/app/${f##*/}.new"
   done
+  sync   # a full disk or a power cut must not leave half of a file, or of the version
+  for f in ${APP_FILES}; do mv -f "/opt/avakiosc/app/${f##*/}.new" "/opt/avakiosc/app/${f##*/}"; done
   chmod 755 /opt/avakiosc/app/avakiosc.py /opt/avakiosc/app/webadmin.py /opt/avakiosc/app/install-node.sh
   mkdir -p /opt/avakiosc/apps
   chown "${SERVICE_USER}:${SERVICE_USER}" /opt/avakiosc/apps
   install -m 0644 "$tmp/avakiosc.service" "$tmp/avakiosc-webadmin.service" /etc/systemd/system/
+  sync
   # new with LogsDirectory= in the unit: ours to remove on uninstall, even if it is there already
   if [ -d "$STATE_DIR" ] && ! tracked /var/log/avakiosc; then echo /var/log/avakiosc >> "$STATE_DIR/created"; fi
   if [ ! -x "${VENV_DIR}/bin/python" ]; then

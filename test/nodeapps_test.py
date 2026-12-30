@@ -111,6 +111,88 @@ class Apps(unittest.TestCase):
             with self.assertRaisesRegex(nodeapps.AppError, 'once more'):
                 self.install(name='house')
 
+    def test_outputs_in_memory(self):
+        self.install(name='house')
+        self.state = 'active'
+        path = os.path.join(os.environ['XDG_RUNTIME_DIR'], 'avakiosc-house.run.json')
+        with open(path, 'w') as f:
+            json.dump({'outputs': {'core': 'From memory'}}, f)
+        self.addCleanup(os.remove, path)
+        self.assertEqual(nodeapps.list_apps()[0]['roomwire']['core'], 'From memory')
+
+    def version(self):
+        [app] = nodeapps.list_apps()
+        with open(os.path.join(nodeapps.APPS_DIR, 'house', 'server', 'index.js')) as f:
+            return app['status'], app['error'], f.read()
+
+    def restart_webadmin(self):
+        with mock.patch.object(nodeapps.threading, 'Thread'):
+            nodeapps.init()
+
+    def test_update_cut_off_at_every_step(self):
+        class PowerCut(BaseException):
+            pass
+        steps = 0
+        while True:
+            self.setUp()
+            self.install({**PROJECT, 'server/index.js': '// old'}, 'house')
+            left = [steps]
+            def cut(real):
+                def call(*args, **kwargs):
+                    if left[0] == 0:
+                        raise PowerCut
+                    left[0] -= 1
+                    return real(*args, **kwargs)
+                return call
+            staging = []
+            keep = lambda path, **kwargs: staging.append(path) if '.upload-' in path else real_rmtree(path, **kwargs)
+            real_rmtree = shutil.rmtree
+            try:
+                with mock.patch.object(nodeapps.os, 'rename', cut(os.rename)), mock.patch.object(nodeapps.os, 'replace', cut(os.replace)), \
+                        mock.patch.object(nodeapps.shutil, 'rmtree', keep), mock.patch.object(nodeapps, '_start_install'):
+                    nodeapps.install_upload(package({**PROJECT, 'server/index.js': '// new'}), 'x.zip', 'house', is_roomwire=True)
+                is_done = True
+            except PowerCut:
+                is_done = False
+            self.restart_webadmin()
+            status, error, code = self.version()
+            self.assertEqual((status, code), ('ready', '// old'), f'step {steps}: {error}')
+            self.assertTrue(os.path.isfile(os.path.join(nodeapps._work_dir('house'), 'spec.json')), steps)
+            self.assertFalse([e for e in os.listdir(nodeapps.APPS_DIR) if e.startswith(('.prev-', '.upload-'))], steps)
+            if is_done:
+                break
+            steps += 1
+        self.assertGreater(steps, 4)
+
+    def test_update_with_a_full_disk(self):
+        self.install({**PROJECT, 'server/index.js': '// old'}, 'house')
+        with mock.patch.object(nodeapps, '_store_spec', side_effect=OSError(28, 'No space left on device')), \
+                self.assertRaisesRegex(nodeapps.AppError, 'No space left'):
+            self.install({**PROJECT, 'server/index.js': '// new'}, 'house')
+        status, error, code = self.version()
+        self.assertEqual((status, code), ('ready', '// old'))
+        self.assertIn('previous version was put back', error)
+
+    def test_reinstall_without_internet(self):
+        self.is_enabled = True
+        self.install({'index.js': '', 'package.json': '{}', 'node_modules/a/index.js': '// good'}, 'demo', is_roomwire=False)
+        module = os.path.join(nodeapps.APPS_DIR, 'demo', 'node_modules', 'a', 'index.js')
+        nodeapps._write_meta('demo', dict(nodeapps._read_meta('demo'), npm_install=True))
+        for is_cut_off in (False, True):
+            with mock.patch.object(nodeapps, '_run_tool', side_effect=nodeapps.AppError('no internet')), \
+                    mock.patch.object(nodeapps, '_start_install', (lambda name: None) if is_cut_off else nodeapps._start_install):
+                nodeapps.reinstall('demo')
+                if not is_cut_off:
+                    nodeapps._install_threads['demo'].join()
+            if is_cut_off:
+                self.assertFalse(os.path.exists(module))
+                self.restart_webadmin()
+            [app] = nodeapps.list_apps()
+            self.assertEqual(app['status'], 'ready')
+            self.assertIn('previous modules were put back', app['error'])
+            self.assertTrue(os.path.exists(module))
+            self.assertFalse(os.path.exists(nodeapps._prev_modules('demo')))
+
     def test_pages(self):
         self.install(name='house')
         self.assertEqual(nodeapps.url('house'), 'http://localhost:3900/')

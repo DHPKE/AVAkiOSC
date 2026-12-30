@@ -4,7 +4,7 @@ from unittest import mock
 
 for name in ('pythonosc', 'pythonosc.dispatcher', 'pythonosc.osc_server', 'pychrome', 'websocket', 'nodeapps'):
     sys.modules.setdefault(name, mock.MagicMock())
-sys.modules['pythonosc.osc_server'].ThreadingOSCUDPServer = type('Server', (), {})
+sys.modules['pythonosc.osc_server'].BlockingOSCUDPServer = type('Server', (), {})
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'app'))
 os.environ['LOGS_DIRECTORY'] = tempfile.mkdtemp()
 import avakiosc as avk
@@ -83,11 +83,11 @@ class ErrorPage(unittest.TestCase):
         return [c.kwargs.get('url') or c.kwargs.get('expression')[:12] for c in tab.call_method.call_args_list]
 
     def test_good_page_is_left_alone(self):
-        self.assertEqual(self.run_with('http:', True), ['location.pro'])
+        self.assertEqual(self.run_with('http:', True), ['(performance'])
 
     def test_black_until_the_server_answers(self):
-        self.assertEqual(self.run_with('chrome-error:', False), ['location.pro', 'document.doc'])
-        self.assertEqual(self.run_with('chrome-error:', True), ['location.pro', 'document.doc', 'http://localhost:3001/x'])
+        self.assertEqual(self.run_with('chrome-error:', False), ['(performance', 'document.doc'])
+        self.assertEqual(self.run_with('chrome-error:', True), ['(performance', 'document.doc', 'http://localhost:3001/x'])
 
     def test_node_red_before_its_page_exists(self):
         import http.server, threading
@@ -99,6 +99,10 @@ class ErrorPage(unittest.TestCase):
         server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url = f'http://127.0.0.1:{server.server_port}/dashboard'
+        Handler.status = 503
+        self.assertTrue(avk.has_server_error(url))
+        Handler.status = 200
+        self.assertFalse(avk.has_server_error(url))
         for protocol, pending in (('chrome-error:', False), ('http:', True)):   # after an error; opened too early
             tab = mock.MagicMock()
             tab.call_method.return_value = {'result': {'value': protocol}}
@@ -112,6 +116,18 @@ class ErrorPage(unittest.TestCase):
             self.assertTrue(navigated(), protocol)
             self.assertFalse(avk.state['page_pending'])
         server.shutdown()
+
+
+class WpePage(unittest.TestCase):
+    def test_opened_again_when_the_server_answers(self):
+        avk.state.update(wanted_url='http://a/', page_pending=True)
+        with mock.patch.object(avk, 'browser_ready', return_value=True), mock.patch.object(avk, 'wait_for_local_url', return_value=True), \
+                mock.patch.object(avk, 'cogctl', return_value=True) as cogctl:
+            for is_there, calls in ((False, 0), (True, 1), (True, 1)):
+                with mock.patch.object(avk, 'can_connect', return_value=is_there):
+                    avk.recover_wpe_page()
+                self.assertEqual(cogctl.call_count, calls)
+        cogctl.assert_called_with('open', 'http://a/')
 
 
 class Commands(unittest.TestCase):
@@ -253,7 +269,7 @@ class Screensaver(unittest.TestCase):
 class Watchdog(unittest.TestCase):
     def setUp(self):
         avk.state['config'] = dict(avk.DEFAULT_CONFIG)
-        avk.state.update(running=True, page_hangs=0, wanted_url='http://a/', on_test_picture=False, on_screensaver=False, chrome_tab=mock.MagicMock())
+        avk.state.update(running=True, page_hangs=0, was_connected=True, wanted_url='http://a/', on_test_picture=False, on_screensaver=False, chrome_tab=mock.MagicMock())
 
     def pings(self, stalled, **config):
         avk.state['config'].update(config)
@@ -284,6 +300,34 @@ class Watchdog(unittest.TestCase):
         avk.state['config']['watchdog'] = False
         self.assertEqual(self.check(20), (0, []))
 
+    def test_browser_that_cannot_be_connected_to(self):
+        avk.state['chrome_tab'] = None   # a command found out before the watchdog
+        self.assertEqual(self.check(avk.PAGE_HANGS), (1, ['http://a/']))
+        avk.state['was_connected'] = False   # still starting, or without DevTools
+        self.assertEqual(self.check(20), (0, []))
+
+    def test_memory(self):
+        avk.state.update(chrome_process=mock.MagicMock(), memory_restart=float('-inf'))
+        with mock.patch.object(avk, 'restart_browser') as restart:
+            for free, now, count in ((0.5, 0, 0), (0.05, 1, 1), (0.05, 60, 1), (0.05, avk.MEMORY_RETRY + 2, 2)):
+                with mock.patch.object(avk, 'available_memory', return_value=free), mock.patch.object(avk.time, 'monotonic', return_value=now):
+                    avk.limit_memory()
+                self.assertEqual(restart.call_count, count)
+        if os.path.exists('/proc/meminfo'):
+            self.assertTrue(0 < avk.available_memory() < 1)
+
+    def test_port_that_is_taken(self):
+        tries, done = [], threading.Event()
+        def listen():
+            tries.append(1)
+            if len(tries) < 3:
+                raise OSError('Address already in use')
+            done.set()
+        with mock.patch.object(avk.time, 'sleep'):
+            avk.keep_trying('OSC', listen)   # returns at once, so that the browser starts
+            self.assertTrue(done.wait(5))
+        self.assertEqual(len(tries), 3)
+
     def test_page_that_crashed(self):
         avk.on_page_crash()
         self.assertEqual(self.check(1), (1, ['http://a/']))
@@ -293,7 +337,7 @@ class Watchdog(unittest.TestCase):
         tab = avk.state['chrome_tab']
         avk.state.update(chrome_process=mock.MagicMock(pid=10), gpu_process=None, gpu_restart=float('-inf'), screensaver_overlay=False)
         def look(gpu):
-            with mock.patch.object(avk, 'graphics_process', return_value=gpu), mock.patch.object(avk, '_terminate_browser'), \
+            with mock.patch.object(avk, 'graphics_process', return_value=gpu), mock.patch.object(avk, 'is_graphics_process', side_effect=lambda pid: pid == gpu), mock.patch.object(avk, '_terminate_browser'), \
                     mock.patch.object(avk, '_launch_browser') as start:
                 avk.recover_graphics()
             return [c.args[0] for c in start.call_args_list], [c.args[0] for c in tab.call_method.call_args_list]

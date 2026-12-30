@@ -56,6 +56,21 @@ describe('websites', () => {
     mock.timers.reset()
   })
 
+  test('are loaded again when the server accepts the connection but never answers', () => {
+    mock.timers.enable({ apis: ['setTimeout'] })
+    pages.show(SITE)
+    mock.timers.tick(120000)
+    mock.timers.tick(2000)
+    assert.deepEqual(loaded.splice(0), [SITE, SITE])
+    answer(200)
+    mock.timers.tick(300000)
+    pages.show(SITE)
+    pages.cancel()
+    mock.timers.tick(300000)
+    assert.deepEqual(loaded, [SITE])
+    mock.timers.reset()
+  })
+
   test('come back after an error on a page they link to', () => {
     mock.timers.enable({ apis: ['setTimeout'] })
     answer(404, 'https://example.org/gone')

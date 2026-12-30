@@ -6,6 +6,7 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const yaml = require('js-yaml')
+const { retry } = require('../nodeapps/app-data.js')
 
 const DEFAULTS = {
   start_mode:     'website', // or 'app'
@@ -91,14 +92,19 @@ function cleanConfig (config) {
   return clean
 }
 
+const unreadable = new Set()
+
 /** Reads the first file that has settings. path is null when there is none. */
 function loadConfig (files) {
   for (const file of files) {
     let text
     try {
-      text = fs.readFileSync(file, 'utf8')
+      text = retry(() => fs.readFileSync(file, 'utf8'), 100) // rather a late start than one without the settings
     } catch (e) {
-      if (e.code !== 'ENOENT') console.error(`[config] ${file}: ${e.message}`)
+      if (e.code !== 'ENOENT') {
+        console.error(`[config] ${file}: ${e.message}`)
+        unreadable.add(file)
+      }
       continue
     }
     try {
@@ -125,6 +131,7 @@ function keepDamaged (file) {
 
 /** Writes the settings so that a power cut leaves either the old or the new file. Returns whether they had changed. */
 function saveConfig (file, config) {
+  if (unreadable.has(file)) throw new Error(`${file} could not be read at the start, so it is not overwritten. Restart AVAkiOSC`)
   const text = yaml.dump(config)
   const target = fs.existsSync(file) ? fs.realpathSync(file) : file
   if (fs.existsSync(target) && fs.readFileSync(target, 'utf8') === text) return false
@@ -132,12 +139,12 @@ function saveConfig (file, config) {
   const temporary = `${target}.tmp`
   try {
     fs.writeFileSync(temporary, text, { mode: 0o600, flush: true })
-    fs.renameSync(temporary, target)
+    retry(() => fs.renameSync(temporary, target))
   } catch (e) {
     fs.rmSync(temporary, { force: true })
     // In /etc, AVAkiOSC may be allowed to change the file but not the folder
     if (!['EACCES', 'EPERM', 'EBUSY'].includes(e.code)) throw e
-    fs.writeFileSync(target, text)
+    fs.writeFileSync(target, text, { flush: true })
   }
   return true
 }

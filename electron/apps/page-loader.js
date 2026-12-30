@@ -8,6 +8,7 @@ const INTERVAL = 1000
 const TIMEOUT = 10000
 const MAX_REDIRECTS = 5
 const MAX_DELAY = 30000
+const LOAD_TIMEOUT = 2 * 60000
 
 /** Some servers only have the page for browsers. */
 const HEADERS = { Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' }
@@ -49,6 +50,7 @@ class PageLoader {
   /** Follows errors of the pages. Call it for every new window. */
   attach (window) {
     window.webContents.on('did-navigate', (_e, url, status) => {
+      clearTimeout(this.loadTimer)
       if (isError(status)) this.recover(url)
       else if (this.url && /^(http|file)/.test(url)) {
         this.failures = 0
@@ -56,7 +58,9 @@ class PageLoader {
       }
     })
     window.webContents.on('did-fail-load', (_e, code, _text, url, isMainFrame) => {
-      if (isMainFrame && code !== -3) this.recover(url) // -3: another page was loaded instead
+      if (!isMainFrame || code === -3) return // -3: another page was loaded instead
+      clearTimeout(this.loadTimer)
+      this.recover(url)
     })
   }
 
@@ -83,6 +87,7 @@ class PageLoader {
   /** Something else is on screen now. */
   cancel () {
     this.stopWaiting()
+    clearTimeout(this.loadTimer)
     this.url = null
   }
 
@@ -102,7 +107,12 @@ class PageLoader {
 
   load (url) {
     const window = this.getWindow()
-    if (window && !window.isDestroyed()) window.loadURL(url).catch(() => {}) // attach() follows the errors, and Electron logs them
+    if (!window || window.isDestroyed()) return
+    window.loadURL(url).catch(() => {}) // attach() follows the errors, and Electron logs them
+    // Chromium waits for good for a server that accepts the connection and does not answer
+    clearTimeout(this.loadTimer)
+    this.loadTimer = setTimeout(() => { if (!window.isDestroyed()) this.recover(url) }, LOAD_TIMEOUT)
+    this.loadTimer.unref()
   }
 
   waitFor (name, url, delay = 0) {

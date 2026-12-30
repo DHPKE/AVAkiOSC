@@ -19,6 +19,8 @@ const RESTART = 75 // the exit code that asks for a new start
 
 const launch = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
 const { spec } = launch
+// The Debian kiosk has a folder in memory for it, as outputs can change all the time
+if (process.env.AVK_BEAT) launch.runFile = process.env.AVK_BEAT.replace(/beat$/, 'run.json')
 const run = { pid: process.pid, listening: [], outputs: {} }
 let child = null
 

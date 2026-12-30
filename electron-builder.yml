@@ -9,6 +9,8 @@ files:
   - "electron/**"
   - "nodeapps/**"
   - "package.json"
+  - "!electron/webadmin/pke-logo.svg" # for the Debian kiosk
+  - "!node_modules/js-yaml/dist"
 
 # The Node.js of the apps runs these files, and cannot read inside app.asar
 asarUnpack:
@@ -16,10 +18,6 @@ asarUnpack:
 
 # Adds that Node.js to the package
 afterPack: build/after-pack.js
-
-extraResources:
-  - from: "config/config.yaml.example"
-    to: "config.yaml.example"
 
 linux:
   target:

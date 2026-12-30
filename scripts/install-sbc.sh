@@ -167,8 +167,10 @@ limit_browser() {  # for a kiosk that was installed with an earlier version; use
   sudo -u "${KIOSK_USER:-kiosk}" /opt/avakiosc/venv/bin/python - <<'PY'
 import sys
 sys.path.insert(0, '/opt/avakiosc/app')
-import webadmin
-cfg = webadmin.read_config()
+import nodeapps, yaml
+config = '/etc/avakiosc/config.yaml'
+with open(config) as f:
+    cfg = yaml.safe_load(f) or {}
 old = cfg.get('chrome_cmd_template') or ''
 new = old
 if not cfg.get('virtual_keyboard'):   # only the on-screen keyboard needs it
@@ -176,8 +178,7 @@ if not cfg.get('virtual_keyboard'):   # only the on-screen keyboard needs it
 if '--disk-cache-size' not in new and "'{url}'" in new:
     new = new.replace("'{url}'", "--disk-cache-size=104857600 '{url}'")
 if new != old:
-    cfg['chrome_cmd_template'] = new
-    webadmin.write_config(cfg)
+    nodeapps.change_config(config, {'chrome_cmd_template': new})
     print('Browser: cache limited to 100 MB')
 PY
 }

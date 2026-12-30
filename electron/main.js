@@ -22,6 +22,10 @@ const HANG_TIMEOUT = 30 * 1000
 const GPU_RETRY = 60 * 60 * 1000
 const CACHE_INTERVAL = 10 * 60 * 1000
 const MAX_CACHE = 500 * 1024 * 1024
+const MAX_MEMORY = Math.min(os.totalmem() / 2, 4 * 1024 ** 3)
+const DAY = 24 * 60 * 60
+const NETWORK_INTERVAL = 60 * 1000
+const UPLOAD_TIMEOUT = 60 * 60 * 1000 // a large package over a slow network
 const MAX_TIMEOUT = 2 ** 31 - 1 // setTimeout fires at once if it is longer
 const MAX_BODY = 1024 * 1024
 
@@ -278,6 +282,14 @@ async function limitCache () {
   }
 }
 
+/** Some pages, and the graphics process, slowly need more memory. Not more than once a day, as a page may need that much. */
+function limitMemory () {
+  const used = app.getAppMetrics().reduce((sum, { memory }) => sum + memory.workingSetSize * 1024, 0)
+  if (used < MAX_MEMORY || process.uptime() < DAY) return
+  console.warn(`[app] uses ${Math.round(used / 1024 ** 2)} MB, starting again`)
+  restartApp()
+}
+
 /** Shows an app on the kiosk, for the commands "/app name" (OSC) and "app name" (UDP). */
 function showApp (name) {
   const url = apps.names().includes(name) && apps.getUrl(name)
@@ -303,6 +315,8 @@ function scheduleReset () {
  * On Windows: uses `w32tm /resync`.
  * A non-zero exit is logged but does not throw.
  */
+let isSyncing = false
+
 function syncNtp (server) {
   const host = server.trim()
   if (!host) return
@@ -326,7 +340,10 @@ function syncNtp (server) {
       args = ['-sS', host]
     }
   }
-  execFile(cmd, args, { timeout: 10000 }, (err, stdout, stderr) => {
+  if (isSyncing) return // not one program for every command
+  isSyncing = true
+  execFile(cmd, args, { timeout: 10000 }, (err) => {
+    isSyncing = false
     if (err) console.warn(`[ntp] sync failed: ${err.message}`)
     else     console.log(`[ntp] synced OK`)
   })
@@ -498,7 +515,8 @@ async function restartApp () {
   app.quit()
 }
 
-function applyLoginItem () {
+/** isAsked: somebody has switched it, and it is not only the start */
+function applyLoginItem (isAsked = false) {
   if (process.platform === 'linux') {
     const desktopDir  = path.join(os.homedir(), '.config', 'autostart')
     const desktopFile = path.join(desktopDir, 'avakiosc.desktop')
@@ -519,8 +537,12 @@ function applyLoginItem () {
         console.error('[autostart]', e.message)
       }
     } else {
-      try { fs.unlinkSync(desktopFile) } catch (_) {}
-      console.log('[autostart] desktop entry removed')
+      try {
+        // At the start only what was written above. Somebody may have copied the entry of the .deb there, to start AVAkiOSC
+        if (!isAsked && !/^\[Desktop Entry\]\nType=Application\nName=AVAkiOSC\nExec=/.test(fs.readFileSync(desktopFile, 'utf8'))) return
+        fs.unlinkSync(desktopFile)
+        console.log('[autostart] desktop entry removed')
+      } catch { /* there is none */ }
     }
   } else {
     try {
@@ -650,7 +672,7 @@ function dispatch (cmd, params = {}) {
       break
     case 'launch_at_login':
       cfg.launch_at_login = parseBool(params.value)
-      applyLoginItem()
+      applyLoginItem(true)
       saveConfig()
       console.log(`[autostart] launch_at_login=${cfg.launch_at_login}`)
       break
@@ -739,6 +761,8 @@ function startUdp () {
 //  From a browser: http://<hostname>.local:<web_port>
 // ──────────────────────────────────────────────────────────────────────────
 
+let announcedIPs = ''
+
 function startMdns () {
   try {
     // The default is to throw
@@ -780,6 +804,15 @@ function startMdns () {
   } catch (e) {
     console.error('[mdns] error:', e.message)
   }
+  announcedIPs = getLocalIPs().join()
+}
+
+/** The addresses are announced as they were at the start, and the network may come up later or change. */
+function followNetwork () {
+  if (isQuitting || getLocalIPs().join() === announcedIPs) return
+  if (bonjour) bonjour.destroy()
+  bonjour = null
+  startMdns()
 }
 
 // ── Node.js apps and Node-RED flows ────────────────────────────────────────
@@ -904,7 +937,7 @@ function startWebAdmin () {
         applyInputSettings()
         applyWindowBehavior()
         applyWatchdog()
-        if (cfg.launch_at_login !== previous.launch_at_login) applyLoginItem()
+        if (cfg.launch_at_login !== previous.launch_at_login) applyLoginItem(true)
         if (cfg.ntp_server !== previous.ntp_server) startNtpSync()
         if (JSON.stringify(cfg.reload_schedules) !== JSON.stringify(previous.reload_schedules)) startScheduler()
         if (cfg.test_mode !== previous.test_mode) {
@@ -951,6 +984,7 @@ function startWebAdmin () {
       if (!res.headersSent) sendJson(res, 500, { error: e.message })
     }
   })
+  server.requestTimeout = UPLOAD_TIMEOUT
   const listen = () => server.listen(cfg.web_port, cfg.web_bind)
   keepListening('webadmin', server, `http://${cfg.web_bind}:${cfg.web_port}`, listen)
   listen()
@@ -1104,7 +1138,8 @@ function start () {
     e.preventDefault()
     warnOnce(`[window] download refused: ${item.getURL()}`)
   })
-  setInterval(limitCache, CACHE_INTERVAL)
+  setInterval(() => { limitCache(); limitMemory() }, CACHE_INTERVAL)
+  setInterval(followNetwork, NETWORK_INTERVAL)
   if (isKiosk()) {
     // The standard menu has shortcuts to quit, close and reload. macOS needs one to copy and paste
     const menu = [{ label: app.name, submenu: [{ role: 'about' }] }, { role: 'editMenu' }]

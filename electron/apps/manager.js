@@ -24,12 +24,14 @@ const MAX_DELAY = 60 * 1000
 const CRASHES = 3 // so many in a row are shown as crashed
 const BEAT = 10 * 1000
 const MISSED_BEATS = 12 // so an app that hangs is ended after two minutes
+const PORT_GRACE = 30 * 1000 // for an app to open its own port, after others
+const RUNTIME_RETRY = 60 * 1000
 const RESTART = 75 // exit code of app-launcher.js after a change of the App data
 
 // Node.js outside of Electron cannot read inside app.asar
 const TOOLS = path.join(__dirname, '..', '..', 'nodeapps').replace(/app\.asar(?=[\\/])/, 'app.asar.unpacked')
 const { describeProject } = require('../../nodeapps/app-roomwire.js')
-const { describeData, changeInputs, readSpec, readInputs, writeInputs, readJson } = require('../../nodeapps/app-data.js')
+const { describeData, changeInputs, readSpec, readInputs, writeInputs, writeFile, readJson } = require('../../nodeapps/app-data.js')
 
 const remove = (target) => {
   try {
@@ -48,11 +50,11 @@ function killTree (child, signal = 'SIGTERM') {
 class AppManager extends EventEmitter {
   /**
    * Emits 'started' (name) whenever the process of an app starts, and 'port' (old, new) when its page moves.
-   * @param {{ dir: string, bundledNode?: string, isEnabled: () => boolean, getReservedPorts: () => number[], beat?: number }} options
+   * @param {{ dir: string, bundledNode?: string, isEnabled: () => boolean, getReservedPorts: () => number[], beat?: number, portGrace?: number }} options
    */
-  constructor ({ dir, bundledNode, isEnabled, getReservedPorts, beat = BEAT }) {
+  constructor ({ dir, bundledNode, isEnabled, getReservedPorts, beat = BEAT, portGrace = PORT_GRACE }) {
     super()
-    Object.assign(this, { dir, isEnabled, getReservedPorts, beat })
+    Object.assign(this, { dir, isEnabled, getReservedPorts, beat, portGrace })
     this.versions = path.join(dir, 'versions')
     this.state = path.join(dir, 'state')
     this.nodeDirs = [bundledNode, path.join(dir, 'node')].filter(Boolean)
@@ -83,8 +85,14 @@ class AppManager extends EventEmitter {
       used.add(meta.current).add(meta.candidate)
     }
     if (!isDamaged) for (const id of fs.readdirSync(this.versions)) if (!used.has(id)) remove(path.join(this.versions, id))
+    this.findRuntime()
+  }
+
+  /** A computer that has just started can be too busy to run the Node.js that is there. */
+  findRuntime () {
     this.runtime = findRuntime(this.nodeDirs)
-    this.startAll()
+    if (this.runtime) return this.startAll()
+    if (this.nodeDirs.some((dir) => fs.existsSync(dir))) this.runtimeTimer = setTimeout(() => { if (!this.runtime) this.findRuntime() }, RUNTIME_RETRY)
   }
 
   // ── State ────────────────────────────────────────────────────────────────
@@ -97,14 +105,10 @@ class AppManager extends EventEmitter {
 
   readMeta (name) { return readJson(this.file(name, '.json'), {}) }
 
-  writeMeta (name, meta) {
-    const file = this.file(name, '.json')
-    fs.writeFileSync(`${file}.tmp`, JSON.stringify(meta, null, 2), { flush: true }) // or a power cut could leave it empty
-    fs.renameSync(`${file}.tmp`, file)
-  }
+  writeMeta (name, meta) { writeFile(this.file(name, '.json'), JSON.stringify(meta, null, 2)) }
 
   changeMeta (name, change) {
-    const meta = { ...this.readMeta(name), ...change }
+    const meta = { ...readJson(this.file(name, '.json'), {}, true), ...change }
     this.writeMeta(name, meta)
     return meta
   }
@@ -445,6 +449,7 @@ class AppManager extends EventEmitter {
 
   /** Ends everything, so that the ports are free for the next start of AVAkiOSC. */
   async close () {
+    clearTimeout(this.runtimeTimer)
     for (const child of this.installs.values()) killTree(child)
     await Promise.all([...this.processes.keys()].map((name) => this.stop(name)))
   }
@@ -495,6 +500,8 @@ class AppManager extends EventEmitter {
   getPagePort (name, meta) {
     const ports = (readJson(this.file(name, '.run.json'), {}).listening || []).filter((l) => l.http).map((l) => l.port)
     if (!ports.length) return meta.pagePort || meta.port
+    const { startedAt } = this.processes.get(name) || {}
+    if (!ports.includes(meta.port) && Date.now() - startedAt < this.portGrace) return meta.pagePort || meta.port
     const port = ports.includes(meta.port) ? meta.port : ports[0]
     const pagePort = port === meta.port ? undefined : port
     if (pagePort !== meta.pagePort) {
@@ -571,7 +578,7 @@ class AppManager extends EventEmitter {
   setInputs (name, changes) {
     this.check(name)
     const file = this.file(name, '.inputs.json')
-    writeInputs(file, changeInputs(readInputs(file), changes))
+    writeInputs(file, changeInputs(readInputs(file, true), changes))
   }
 
   getLog (name) {
