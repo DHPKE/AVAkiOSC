@@ -30,8 +30,9 @@ const INPUTS = [
     name: 'HOST',
     label: 'Who can open the rooms',
     type: 'select',
-    options: { '': 'All devices that the rooms allow', '127.0.0.1': 'Only this kiosk' },
-    hint: 'Roomwire Studio on another computer needs the first one'
+    options: { '127.0.0.1': 'Only this kiosk', '': 'Also other panels and Roomwire Studio' },
+    default: '127.0.0.1',
+    hint: 'Other devices still need to be allowed by the access rules of the rooms'
   }
 ]
 const OUTPUTS = [{ name: 'core', label: 'Q-SYS Core' }, { name: 'rooms', label: 'Rooms' }]
@@ -49,6 +50,23 @@ const readProject = (dir) => {
 function findRoomwire (dir) {
   const isServer = fs.existsSync(path.join(dir, ENTRY)) && fs.existsSync(path.join(dir, 'server', 'live.js')) && fs.existsSync(path.join(dir, 'rooms'))
   return isServer ? readProject(dir) : null
+}
+
+const titles = new Map() // file → { stamp, title }, because rooms can be large
+
+/** What the WebAdmin shows of a project: { title, rooms: [{ id, title }] }. The Studio may change it at any time. */
+function describeProject (dir) {
+  const project = readProject(dir)
+  if (!project) return { title: '', rooms: [] }
+  const rooms = project.rooms.map((id) => {
+    const file = path.join(dir, 'rooms', `${id}.json`)
+    try {
+      const stamp = fs.statSync(file).mtimeMs
+      if ((titles.get(file) || {}).stamp !== stamp) titles.set(file, { stamp, title: JSON.parse(fs.readFileSync(file, 'utf8')).title })
+      return { id: `${id}`, title: `${titles.get(file).title || id}` }
+    } catch { return { id: `${id}`, title: `${id} (not readable)` } }
+  })
+  return { title: `${project.title || ''}`, rooms }
 }
 
 /** What differs from other Node.js projects. manifest: package.json, which may describe inputs of its own */
@@ -140,4 +158,4 @@ function followStatus (getPort) {
   }, INTERVAL).unref()
 }
 
-module.exports = { findRoomwire, describeRoomwire, changeCore, connectSettings, followProject, followStatus, describeStatus }
+module.exports = { findRoomwire, describeProject, describeRoomwire, changeCore, connectSettings, followProject, followStatus, describeStatus }

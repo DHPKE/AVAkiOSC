@@ -231,7 +231,7 @@ function setHome (changes, isForced = false) {
       throw new Error(`${name} has no page. Enter one, such as /dashboard`)
     }
     apps.setAutostart(name, true)
-    if (current && cfg.node_apps_enabled && apps.getState(name) === 'inactive') apps.start(name)
+    if (current && apps.mayRun(name) && apps.getState(name) === 'inactive') apps.start(name)
   }
   Object.assign(cfg, { start_mode: mode, start_app: name, start_url: url })
 }
@@ -811,8 +811,8 @@ function startApps () {
 
 const appKiosk = {
   show: navigate,
-  setHome (name) {
-    setHome({ start_mode: 'app', start_app: name }, true) // starts it, also if it is the home page already
+  setHome (name, page) {
+    setHome({ start_mode: 'app', start_app: name, start_page: page }, true) // starts it, also if it is the home page already
     saveConfig()
     navigate(getHomeUrl())
   },

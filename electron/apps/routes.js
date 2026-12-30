@@ -40,15 +40,17 @@ async function saveUpload (req, file) {
 
 /**
  * @param {import('./manager.js').AppManager} manager
- * @param {{ setEnabled: (on: boolean) => void, show: (url: string) => void, setHome: (name: string) => void }} kiosk
+ * @param {{ setEnabled: (on: boolean) => void, show: (url: string) => void, setHome: (name: string, page?: string) => void }} kiosk
  * @returns {(req, res, url: URL) => Promise<void>}
  */
 function createAppRoutes (manager, kiosk) {
-  const getUrl = (name) => {
+  const getUrl = (name, page) => {
     manager.check(name)
     const url = manager.getUrl(name)
     if (!url) throw new Error('This app has no page. Enter one under Data')
-    return url
+    if (page === undefined) return url
+    if (typeof page !== 'string' || !/^\/(?![\/\\])/.test(page)) throw new Error('The page has to start with /')
+    return new URL(page, url).href
   }
   const actions = {
     start: (name) => manager.start(name),
@@ -58,8 +60,8 @@ function createAppRoutes (manager, kiosk) {
     autostart: (name, body) => manager.setAutostart(name, body.enabled),
     inputs: (name, body) => manager.setInputs(name, body.inputs),
     page: (name, body) => manager.setPage(name, body.page),
-    show: (name) => kiosk.show(getUrl(name)),
-    home: (name) => getUrl(name) && kiosk.setHome(name)
+    show: (name, body) => kiosk.show(getUrl(name, body.page)),
+    home: (name, body) => getUrl(name, body.page) && kiosk.setHome(name, body.page)
   }
 
   async function handle (req, url) {
@@ -79,7 +81,8 @@ function createAppRoutes (manager, kiosk) {
     }
     if (req.method !== 'POST') return null
     if (!name) {
-      if (!manager.isEnabled()) throw new Error('Apps are switched off')
+      const isRoomwire = url.searchParams.get('kind') === 'roomwire'
+      if (!isRoomwire && !manager.isEnabled()) throw new Error('Apps are switched off')
       const file = path.join(manager.dir, `upload-${Date.now()}-${Math.random().toString(36).slice(2)}`)
       const port = url.searchParams.get('port')
       try {
@@ -87,7 +90,8 @@ function createAppRoutes (manager, kiosk) {
         const result = await manager.upload(file, {
           fileName: path.basename(url.searchParams.get('filename') || ''),
           name: (url.searchParams.get('name') || '').trim().toLowerCase(),
-          port: port ? Number(port) : undefined
+          port: port ? Number(port) : undefined,
+          isRoomwire
         })
         return { ok: true, ...result }
       } finally {

@@ -429,6 +429,8 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     summary { padding: 11px 16px; font-weight: 500; }
     details > .part { border-top: 1px solid var(--separator); }
     .app { padding: 12px 16px; }
+    .project { margin-top: 20px; }
+    .project .row { padding-inline: 0; }
     .app-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 8px; }
     .app-head strong { font-size: 13px; font-weight: 600; }
     .pill { padding: 0 8px; border-radius: 10px; background: var(--fill-secondary); color: var(--label-secondary); font-size: 11px; }

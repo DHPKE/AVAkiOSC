@@ -115,6 +115,8 @@
     summary { padding: 11px 16px; font-weight: 500; }
     details > .part { border-top: 1px solid var(--separator); }
     .app { padding: 12px 16px; }
+    .project { margin-top: 20px; }
+    .project .row { padding-inline: 0; }
     .app-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 8px; }
     .app-head strong { font-size: 13px; font-weight: 600; }
     .pill { padding: 0 8px; border-radius: 10px; background: var(--fill-secondary); color: var(--label-secondary); font-size: 11px; }
@@ -189,6 +191,7 @@
     <h2>Show</h2>
     <a href="#kiosk"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>Kiosk</a>
     <a href="#apps"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg>Apps</a>
+    <a href="#roomwire"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V5l9-2v18M13 6h6v15M2 21h20M9.5 12v1"/></svg>Roomwire</a>
     <a href="#startup"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9M6.3 7a8 8 0 1 0 11.4 0"/></svg>Startup</a>
     <a href="#schedule"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Schedule</a>
     <h2>Device</h2>
@@ -237,7 +240,7 @@
     <div class="group">
       <details id="app-add"><summary>Add or replace an app</summary>
         <div class="part">
-          <div class="row"><label for="app-file">File<small>Flows (.json), project, Node-RED folder, Roomwire project or BrightSign Pack package (.zip, .tgz), script (.js)</small></label><div class="control"><input type="file" id="app-file" accept=".json,.zip,.tgz,.gz,.tar,.txz,.xz,.tbz2,.bz2,.js,.cjs,.mjs" onchange="clearOther('app-folder')"></div></div>
+          <div class="row"><label for="app-file">File<small>Flows (.json), project, Node-RED folder or BrightSign Pack package (.zip, .tgz), script (.js)</small></label><div class="control"><input type="file" id="app-file" accept=".json,.zip,.tgz,.gz,.tar,.txz,.xz,.tbz2,.bz2,.js,.cjs,.mjs" onchange="clearOther('app-folder')"></div></div>
           <div class="row"><label for="app-folder">or a whole folder</label><div class="control"><input type="file" id="app-folder" webkitdirectory onchange="clearOther('app-file')"></div></div>
           <div class="row"><label for="app-paste">or paste flows<small>Node-RED: Menu → Export → Copy to clipboard</small></label><div class="control"><textarea id="app-paste" spellcheck="false"></textarea></div></div>
           <div class="row"><label for="app-name">Name<small>Optional. An app with the same name is replaced and keeps its port and data</small></label><div class="control"><input type="text" id="app-name" placeholder="from the file" autocomplete="off"></div></div>
@@ -250,6 +253,19 @@
       <div class="group" id="apps-list"></div>
       <p class="note" id="apps-empty" hidden>No apps yet. Add one above.</p>
     </div>
+  </section>
+
+  <section data-page="roomwire" hidden>
+    <div class="group">
+      <details id="room-add"><summary>Import a project</summary>
+        <div class="part">
+          <div class="row"><label for="room-file">Package from Roomwire Studio<small>The .zip for the web server, as it is. It replaces a project with the same name, and the connection to the Core stays</small></label><div class="control"><input type="file" id="room-file" accept=".zip,.tgz,.gz,.tar"></div></div>
+          <div class="row"><small>The package contains programs, which can do everything that AVAkiOSC may do on this computer. Only import what you trust.</small><button class="btn btn-primary" id="room-import" onclick="importProject()">Import</button></div>
+        </div>
+      </details>
+    </div>
+    <div id="rooms-list"></div>
+    <p class="note" id="rooms-empty" hidden>No project yet. Import one above. Its rooms then run on this kiosk, with their own connection to the Q-SYS Core.</p>
   </section>
 
   <section data-page="startup" hidden>
@@ -575,12 +591,14 @@
 
   // ── What loads at the start ────────────────────────────────────────────
   let startApp = ''      // the saved choice, which may be an app that was deleted
+  let savedMode = ''
   let startPageOf = null // the app that the page field belongs to
 
   const getStartMode = () => document.querySelector('[name=start-mode]:checked').value
 
   function loadStart (c) {
     startApp = c.start_app || ''
+    savedMode = c.start_mode
     startPageOf = null
     $('cfg-start-url').value = c.start_url || ''
     document.querySelector(`[name=start-mode][value=${c.start_mode === 'app' ? 'app' : 'website'}]`).checked = true
@@ -600,13 +618,14 @@
     const select = $('cfg-start-app')
     const chosen = select.value || startApp
     const names = appsState.apps.map(a => a.name)
+    const isThere = (n) => appsState.apps.find(a => a.name === n)
     if (chosen && !names.includes(chosen)) names.unshift(chosen)
-    const html = names.map(n => `<option value="${esc(n)}">${esc(n)}${appsState.apps.some(a => a.name === n) ? '' : ' (deleted)'}</option>`).join('')
+    const html = names.map(n => `<option value="${esc(n)}">${esc(n)}${!isThere(n) ? ' (deleted)' : isThere(n).roomwire ? ' (Roomwire)' : ''}</option>`).join('')
     if (select.dataset.html !== html || !select.options.length) {
       select.innerHTML = select.dataset.html = html
       if (chosen) select.value = chosen
     }
-    $('start-app-hint').textContent = !appsState.enabled ? 'Apps are switched off. Switch them on under Apps.'
+    $('start-app-hint').textContent = (isThere(select.value) || {}).roomwire ? 'A room, such as /office. / shows the list of rooms.' : !appsState.enabled ? 'Apps are switched off. Switch them on under Apps.'
       : !names.length ? 'Add an app under Apps first.'
         : 'The page is found automatically if the app has a dashboard. Otherwise enter it, such as /hello.'
     showStartPage()
@@ -918,13 +937,21 @@
     $('apps-toggle').checked = enabled
     $('apps-body').hidden = !enabled
     $('app-upload').disabled = !runtime.installed || uploading
-    if (!appsShown) $('app-add').open = !apps.length // later it stays as the user left it
+    if (!appsShown) { // later they stay as the user left them
+      $('app-add').open = !apps.some(a => !a.roomwire)
+      $('room-add').open = !apps.some(a => a.roomwire)
+    }
     appsShown = true
-    $('apps-empty').hidden = !!apps.length
-    $('apps-list').hidden = !apps.length
+    const projects = apps.filter(a => a.roomwire)
+    const others = apps.filter(a => !a.roomwire)
+    $('apps-empty').hidden = !!others.length
+    $('apps-list').hidden = !others.length
+    $('rooms-empty').hidden = !!projects.length
+    $('room-import').disabled = !runtime.installed || uploading
     $('app-names').innerHTML = apps.map(a => `<option value="${esc(a.name)}">`).join('')
     if (!$('sample-app').value && document.activeElement !== $('sample-app') && apps.length) $('sample-app').value = apps[0].name
-    renderApps(apps)
+    renderApps($('apps-list'), others, 'app', appHead)
+    renderApps($('rooms-list'), projects, 'app group project', projectHead)
     renderStartApps()
     renderCommands()
     if (openPanel && openPanel.kind === 'log') await loadLog()
@@ -934,19 +961,18 @@
   const APP_STATES = { active: ['running', 'ok'], activating: ['starting…', 'warn'], failed: ['crashed', 'bad'], inactive: ['stopped', ''] }
 
   /** Only the head of each app is drawn again, so that a form stays as it is while somebody types. */
-  function renderApps (apps) {
-    const list = $('apps-list')
+  function renderApps (list, apps, look, head) {
     for (const el of [...list.children]) if (!apps.some(a => 'approw-' + a.name === el.id)) el.remove()
     for (const a of apps) {
       let el = $('approw-' + a.name)
       if (!el) {
         el = document.createElement('div')
-        el.className = 'app'
+        el.className = look
         el.id = 'approw-' + a.name
         el.innerHTML = '<div class="app-top"></div><div class="app-panel" hidden></div>'
         list.append(el)
       }
-      const html = appHead(a)
+      const html = head(a)
       const top = el.firstElementChild
       if (top.dataset.html !== html) top.innerHTML = top.dataset.html = html
     }
@@ -975,6 +1001,46 @@
         <label class="actions muted end">Start with AVAkiOSC <input type="checkbox" role="switch" class="switch" ${a.autostart ? 'checked' : ''} onchange="appsCall('POST', '/${a.name}/autostart', { enabled: this.checked })"></label>
         <button class="btn btn-danger" onclick="deleteApp('${a.name}')">Delete…</button>
       </div>`
+  }
+
+  // ── Roomwire ───────────────────────────────────────────────────────────
+  function projectHead (a) {
+    const [text, look] = a.status === 'installing' ? ['importing…', 'warn'] : a.status === 'failed' ? ['not imported', 'bad'] : APP_STATES[a.state]
+    const { title, rooms, core } = a.roomwire
+    const isOn = a.state !== 'inactive'
+    const isReady = a.status !== 'failed' && !!a.url
+    const button = (code, label, on = true, look = '') => `<button class="btn ${look}" ${on ? '' : 'disabled'} onclick="${esc(code)}">${label}</button>`
+    const act = (action, label, on) => button(`appAction('${a.name}', '${action}')`, label, on)
+    const isStart = (page) => savedMode === 'app' && startApp === a.name && pageOf(a) === page
+    const row = (page, name, note) => `<div class="row"><span>${esc(name)}${note ? `<small>${esc(note)}</small>` : ''}</span><span class="control">
+        ${button(`showRoom('${a.name}', ${JSON.stringify(page)})`, 'Show on kiosk', isReady, 'btn-primary')}
+        ${isStart(page) ? '<span class="pill ok">loads at start</span>' : button(`showRoom('${a.name}', ${JSON.stringify(page)}, true)`, 'Load at start', isReady)}</span></div>`
+    return `<div class="app-head"><strong>${esc(title || a.name)}</strong><span class="pill ${look}">${text}</span></div>
+      ${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}
+      <div class="row"><span>Q-SYS Core</span><span class="value">${esc(core || (isOn ? 'connecting…' : '—'))}</span></div>
+      ${rooms.map(r => row('/' + encodeURIComponent(r.id), r.title === r.id ? 'Room ' + r.id : r.title)).join('')}
+      ${rooms.length > 1 ? row('/', 'List of rooms', 'To choose a room on the screen') : ''}
+      <div class="actions">
+        ${button(`togglePanel('${a.name}', 'data')`, 'Connection')}
+        ${button(`togglePanel('${a.name}', 'log')`, 'Log')}
+        ${a.status === 'failed' ? act('retry', 'Try again') : isOn ? act('stop', 'Stop') + act('restart', 'Restart', isReady) : act('start', 'Start')}
+        <button class="btn btn-danger end" onclick="deleteApp('${a.name}')">Delete…</button>
+      </div>`
+  }
+
+  async function showRoom (name, page, isStart) {
+    if (await appsCall('POST', `/${name}/${isStart ? 'home' : 'show'}`, { page }, isStart ? 'Loads at the start now' : 'Shown on the kiosk') && isStart) await loadSettings()
+    loadApps()
+  }
+
+  function importProject () {
+    const file = $('room-file').files[0]
+    if (!file) return fail('Choose the package from Roomwire Studio')
+    upload(file, { kind: 'roomwire', filename: file.name }, $('room-import'), 'Import', () => {
+      $('room-file').value = ''
+      $('room-add').open = false
+      return 'Imported. Enter the address of the Q-SYS Core under Connection'
+    }, 'data')
   }
 
   async function appAction (name, action) {
@@ -1044,19 +1110,26 @@
     const folder = [...$('app-folder').files]
     const file = $('app-file').files[0] || (folder.length && packFolder(folder)) || (pasted && new File([pasted], 'flows.json'))
     if (!file) return fail('Choose a file or a folder, or paste flows')
-    const query = new URLSearchParams({ filename: file.name, name: $('app-name').value.trim(), port: $('app-port').value.trim() })
+    upload(file, { filename: file.name, name: $('app-name').value.trim(), port: $('app-port').value.trim() }, $('app-upload'), 'Upload', (r) => {
+      for (const id of ['app-file', 'app-folder', 'app-name', 'app-port', 'app-paste']) $(id).value = ''
+      $('app-add').open = false
+      return `${r.name} is being installed`
+    }, 'log')
+  }
+
+  /** onDone returns what to say, and then the panel of the app opens. */
+  function upload (file, query, button, label, onDone, panel) {
     const xhr = new XMLHttpRequest()
-    const button = $('app-upload')
     const finish = (message, isError) => {
       uploading = false
       button.disabled = false
-      button.textContent = 'Upload'
+      button.textContent = label
       toast(message, isError)
       loadApps()
     }
     uploading = true
     button.disabled = true
-    xhr.open('POST', '/api/apps?' + query)
+    xhr.open('POST', '/api/apps?' + new URLSearchParams(query))
     xhr.setRequestHeader('X-AVAkiOSC', '1')
     xhr.upload.onprogress = e => { button.textContent = e.loaded < e.total ? Math.floor(100 * e.loaded / e.total) + ' %' : 'Unpacking…' }
     xhr.onerror = () => finish('Upload failed: no connection, or a file could not be read', true)
@@ -1064,11 +1137,9 @@
       let r = {}
       try { r = JSON.parse(xhr.responseText) } catch { /* shown as status */ }
       if (!r.ok) return finish('Upload failed: ' + (r.error || `HTTP ${xhr.status}`), true)
-      for (const id of ['app-file', 'app-folder', 'app-name', 'app-port', 'app-paste']) $(id).value = ''
-      $('app-add').open = false
-      finish(`${r.name} is being installed`)
+      finish(onDone(r))
       await loadApps()
-      if (!openPanel || openPanel.name !== r.name || openPanel.kind !== 'log') togglePanel(r.name, 'log')
+      if (!openPanel || openPanel.name !== r.name || openPanel.kind !== panel) togglePanel(r.name, panel)
     }
     xhr.send(file)
   }
@@ -1118,7 +1189,8 @@
     let d
     try { d = await appsApi('GET', `/${name}/data`) } catch (e) { return fail(e.message) }
     const panel = $('approw-' + name).lastElementChild
-    panel.innerHTML = `<form onsubmit="saveData();return false">
+    const { roomwire } = appsState.apps.find(a => a.name === name) || {}
+    panel.innerHTML = roomwire ? projectForm(d) : `<form onsubmit="saveData();return false">
       <h3>Inputs</h3>
       <div class="data-grid">${d.inputs.map(inputField).join('') || '<span class="muted">This app does not ask for any.</span>'}</div>
       <h3>Add a variable (process.env)</h3>
@@ -1129,6 +1201,11 @@
     </form><h3>Outputs</h3><table class="outputs"><tbody id="app-outputs"></tbody></table>`
     renderOutputs(d.outputs)
   }
+
+  const projectForm = (d) => `<form onsubmit="saveData();return false">
+      <div class="data-grid">${d.inputs.map(inputField).join('')}</div>
+      <div class="actions save"><button class="btn btn-primary">Save</button></div>
+    </form><h3>State</h3><table class="outputs"><tbody id="app-outputs"></tbody></table>`
 
   function renderOutputs (outputs) {
     const text = (v) => v === undefined ? '—' : typeof v === 'string' ? v : JSON.stringify(v)
@@ -1147,9 +1224,9 @@
     const fields = [...$('approw-' + name).querySelectorAll('[data-input]')].filter(f => f.value !== f.dataset.old)
     // Empty means "the default of the app" for a variable that was only found in it, and that is not an empty text
     const inputs = fields.map(f => f.dataset.found && !f.value ? { name: f.dataset.input, remove: true } : { name: f.dataset.input, value: f.value, type: f.dataset.type })
-    if ($('new-name').value.trim()) inputs.push({ name: $('new-name').value.trim(), value: $('new-value').value })
+    if ($('new-name') && $('new-name').value.trim()) inputs.push({ name: $('new-name').value.trim(), value: $('new-value').value })
     const page = $('app-page')
-    if (page.value !== page.dataset.old && !await appsCall('POST', `/${name}/page`, { page: page.value })) return
+    if (page && page.value !== page.dataset.old && !await appsCall('POST', `/${name}/page`, { page: page.value })) return
     if (inputs.length && !await appsCall('POST', `/${name}/inputs`, { inputs })) return
     toast('Saved')
     loadData()

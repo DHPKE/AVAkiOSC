@@ -134,7 +134,7 @@ class PageLoader {
   }
 
   describe (name, problem) {
-    if (!this.getApps().isEnabled()) return 'Apps are switched off in the WebAdmin'
+    if (!this.getApps().mayRun(name)) return 'Apps are switched off in the WebAdmin'
     return { inactive: 'The app is stopped', failed: 'The app keeps crashing. Its log is in the WebAdmin' }[this.getApps().getState(name)] || problem
   }
 

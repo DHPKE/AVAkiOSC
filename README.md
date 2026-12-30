@@ -146,7 +146,7 @@ AVAkiOSC runs your own apps on the kiosk and shows their pages, on macOS, Window
 | Node-RED user folder (`.zip`, `.tgz`) | The same, with its settings, modules and credentials. Include hidden files such as `.config.runtime.json`, which has the key of the credentials |
 | Node.js project (`.zip`, `.tgz`, `.tar`...) | `npm ci` or `npm install` (or pnpm, yarn), `npm run build` if there is one, then the `start` script, `main`, `index.js`, `server.js` or `app.js` |
 | Package or backup of BrightSign Pack (`.zip`) | Runs as it is, also without internet. Projects in BrightScript and packages that only show a website are refused |
-| Project of Roomwire Studio (`.zip`) | Runs as it is, also without internet. See [Roomwire](#roomwire) |
+| Project of Roomwire Studio (`.zip`) | Has a page of its own, see [Roomwire](#roomwire) |
 | Script (`.js`) | Runs it |
 
 Good to know:
@@ -165,18 +165,17 @@ Apps are stored in the folder `apps` of [userData](#where-is-userdata).
 
 ### Roomwire
 
-A project of Roomwire Studio runs inside AVAkiOSC, with its own connection to the Q-SYS Core. It needs no other web server.
+Projects of Roomwire Studio are a part of AVAkiOSC, with their own connection to the Q-SYS Core. They need no other web server, and no switch on the **Apps** page.
 
-1. In Roomwire Studio, download the package for the web server. Upload the `.zip` on the **Apps** page as it is.
-2. Open **Data** of the app and enter the IP address of the Core. Everything that stays empty is as in the Studio. A project without a Core runs as a simulation.
-3. Press **Show on kiosk** or **Load at start**. A project with several rooms shows a list of them. For a certain room, enter its page under **Data**, such as `/office`.
+1. In Roomwire Studio, download the package for the web server. Open the **Roomwire** page of the web admin and import the `.zip` as it is.
+2. Under **Connection**, enter the IP address of the Core. Everything that stays empty is as in the Studio. A project without a Core runs as a simulation.
+3. Press **Show on kiosk** or **Load at start** next to a room.
 
-- **Connection:** the Roomwire plugin (UDP, port 1720 for room 1, 1721 for room 2...), or QRC with a Text Controller (TCP 1710, with user and PIN if the Core asks for them). **Data** shows whether the Core and every room are connected.
-- **Logic** of the rooms also runs while no page is open.
-- **Changes in the Studio:** to send them directly, enter the address of the kiosk and the port of the app in the Studio. Rooms change at once. After a change of the Core, the app starts again by itself. What was entered under **Data** has priority.
-- **Port:** the app keeps the port of the project if it is free, so that other panels and the Studio find it.
-- **Update:** upload a new package with the same name. It replaces the rooms with those in the package, and what was entered under **Data** stays.
-- **Other devices** in the network can open the rooms too, as far as the access rules of the rooms allow. Under **Data**, you can limit it to the kiosk.
+- **Connection:** the Roomwire plugin (UDP, port 1720 for room 1, 1721 for room 2...), or QRC with a Text Controller (TCP 1710, with user and PIN if the Core asks for them). The page shows whether the Core and every room are connected.
+- **Logic** of the rooms also runs while another page is on the screen.
+- **Other devices:** at first only the kiosk itself can open the rooms. For other panels, and for changes directly from Roomwire Studio, choose **Also other panels and Roomwire Studio** under **Connection**. They need the port of the project, which AVAkiOSC keeps if it is free. Rooms change at once, and after a change of the Core the project starts again by itself. What was entered under **Connection** has priority.
+- **Update:** import a new package with the same name. It replaces the rooms with those in the package. The connection stays.
+- **Linux kiosk with the Debian web admin:** has no **Roomwire** page yet. Upload the package under **Apps**, the connection is under **Data**.
 
 ---
 

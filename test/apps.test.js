@@ -334,6 +334,38 @@ describe('apps', { concurrency: 6 }, () => {
       'tower/node_modules/express/package.json': '{}',
       'tower/ui/.output/public/index.html': '<html>'
     }
+    test('need no switch for apps, and show their rooms', async () => {
+      let isEnabled = false
+      const dir = createDir()
+      const manager = createManager(dir, { isEnabled: () => isEnabled })
+      await assert.rejects(manager.upload(save(zip(files), 'tower.zip'), { fileName: 'tower.zip' }), /switched off/)
+      await assert.rejects(manager.upload(save('[{"id":"1","type":"tab"}]', 'flows.json'), { fileName: 'flows.json', isRoomwire: true }), /not a project of Roomwire/)
+      const { name } = await install(manager, { ...files, 'tower/rooms/1.json': '{"title":"Office"}' }, { fileName: 'tower.zip', isRoomwire: true })
+      await until(() => manager.getState(name) === 'active', 'start')
+      assert.deepEqual({ ...manager.list()[0].roomwire, core: undefined }, { title: 'Tower', rooms: [{ id: '1', title: 'Office' }], core: undefined })
+      isEnabled = true
+      const { name: other } = await install(manager, { 'server.js': SERVER })
+      await until(() => manager.getState(other) === 'active', 'start of an app')
+      isEnabled = false
+      await manager.setEnabled(false)
+      assert.deepEqual([manager.getState(name), manager.getState(other)], ['active', 'inactive'])
+      await manager.close()
+      const next = createManager(dir, { isEnabled: () => false })
+      await until(() => next.getState(name) === 'active', 'start with AVAkiOSC')
+      assert.equal(next.getState(other), 'inactive')
+
+      const shown = []
+      const routes = createAppRoutes(next, { show: (url) => shown.push(url), setHome: (...args) => shown.push(args) })
+      const server = http.createServer((q, r) => routes(q, r, new URL(q.url, 'http://localhost'))).listen(0)
+      await once(server, 'listening')
+      const post = (action, body) => fetch(`http://127.0.0.1:${server.address().port}/api/apps/${name}/${action}`, { method: 'POST', headers: { 'X-AVAkiOSC': '1' }, body: JSON.stringify(body) }).then((r) => r.status)
+      assert.equal(await post('show', { page: '/1' }), 200)
+      assert.equal(await post('home', { page: '/1' }), 200)
+      assert.equal(await post('show', { page: '//example.com' }), 400)
+      server.close()
+      assert.deepEqual(shown, [`http://localhost:${next.readMeta(name).port}/1`, [name, '/1']])
+    })
+
     const read = async (manager, name) => { try { return JSON.parse(await get(manager.getUrl(name))) } catch { return {} } }
 
     test('are recognized, with the port of the project', () => {
@@ -673,7 +705,7 @@ describe('apps', { concurrency: 6 }, () => {
       webContents: { on: (name, f) => { listeners[name] = f }, executeJavaScript: async () => {} },
       loadURL: async (u) => { loaded.push(u); if (u === url) setTimeout(() => listeners['did-navigate'](null, u, 500)) }
     }
-    const pages = new PageLoader(() => window, () => ({ find: () => 'demo', isEnabled: () => true, getState: () => 'active', getUrl: () => url }))
+    const pages = new PageLoader(() => window, () => ({ find: () => 'demo', isEnabled: () => true, getState: () => 'active', getUrl: () => url, mayRun: () => true }))
     pages.attach(window)
     pages.show(url)
     await new Promise((resolve) => setTimeout(resolve, 3000))

@@ -28,6 +28,7 @@ const RESTART = 75 // exit code of app-launcher.js after a change of the App dat
 
 // Node.js outside of Electron cannot read inside app.asar
 const TOOLS = path.join(__dirname, '..', '..', 'nodeapps').replace(/app\.asar(?=[\\/])/, 'app.asar.unpacked')
+const { describeProject } = require('../../nodeapps/app-roomwire.js')
 const { describeData, changeInputs, readSpec, readInputs, writeInputs, readJson } = require('../../nodeapps/app-data.js')
 
 const remove = (target) => {
@@ -83,7 +84,7 @@ class AppManager extends EventEmitter {
     }
     if (!isDamaged) for (const id of fs.readdirSync(this.versions)) if (!used.has(id)) remove(path.join(this.versions, id))
     this.runtime = findRuntime(this.nodeDirs)
-    if (this.isEnabled()) this.setEnabled(true)
+    this.startAll()
   }
 
   // ── State ────────────────────────────────────────────────────────────────
@@ -108,6 +109,14 @@ class AppManager extends EventEmitter {
     return meta
   }
 
+  /** Projects of Roomwire are a part of AVAkiOSC, and do not need the switch for apps. */
+  isRoomwire (name) {
+    const { current, candidate } = this.readMeta(name)
+    return !!this.readSpec(current || candidate).roomwire
+  }
+
+  mayRun (name) { return this.isEnabled() || this.isRoomwire(name) }
+
   readSpec (id) { return id ? readJson(path.join(this.versions, id, 'spec.json'), {}) : {} }
 
   check (name) {
@@ -117,7 +126,7 @@ class AppManager extends EventEmitter {
 
   checkReady (name) {
     const meta = this.check(name)
-    if (!this.isEnabled()) throw new Error('Apps are switched off')
+    if (!this.mayRun(name)) throw new Error('Apps are switched off')
     if (!meta.current) throw new Error(`${name} is not installed`)
     if (!this.runtime) throw new Error('Node.js is not installed')
     return meta
@@ -133,7 +142,7 @@ class AppManager extends EventEmitter {
       .then(() => {
         this.runtime = findRuntime(this.nodeDirs)
         if (!this.runtime) throw new Error('The downloaded Node.js does not run on this computer')
-        if (this.isEnabled()) this.setEnabled(true)
+        this.startAll()
       })
       .catch((e) => {
         install.isFailed = true
@@ -179,8 +188,8 @@ class AppManager extends EventEmitter {
   }
 
   /** Unpacks an uploaded file and starts the installation, which goes on in the background. */
-  async upload (file, { fileName, name, port }) {
-    if (!this.isEnabled()) throw new Error('Apps are switched off')
+  async upload (file, { fileName, name, port, isRoomwire = false }) {
+    if (!isRoomwire && !this.isEnabled()) throw new Error('Apps are switched off')
     if (!this.runtime) throw new Error('Node.js is not installed')
     if (name && !NAME.test(name)) throw new Error('Name: only lowercase letters, digits, - and _ (up to 40 characters)')
     const id = crypto.randomBytes(6).toString('hex')
@@ -188,6 +197,7 @@ class AppManager extends EventEmitter {
     fs.mkdirSync(work)
     try {
       await this.runTool(['open', file, fileName, work], work)
+      if (isRoomwire && !this.readSpec(id).roomwire) throw new Error('This is not a project of Roomwire Studio. Download the package for the web server there')
       const result = this.queue.then(() => this.accept(id, name, port))
       this.queue = result.catch(() => {})
       return await result
@@ -254,7 +264,7 @@ class AppManager extends EventEmitter {
     const wasWanted = this.isWanted(name)
     await this.stop(name)
     if (!fs.existsSync(this.file(name, '.json'))) return // deleted while it stopped
-    const startAgain = () => { if (this.isEnabled() && (current ? wasWanted : autostart)) this.start(name) }
+    const startAgain = () => { if (this.mayRun(name) && (current ? wasWanted : autostart)) this.start(name) }
     try {
       this.changeMeta(name, { installing: false, current: candidate, candidate: null, port: newPort, newPort: undefined, error: null })
     } catch (e) {
@@ -273,7 +283,7 @@ class AppManager extends EventEmitter {
   /** Tries a failed first installation again, for example when the internet is back. */
   retry (name) {
     const meta = this.check(name)
-    if (!this.isEnabled()) throw new Error('Apps are switched off')
+    if (!this.mayRun(name)) throw new Error('Apps are switched off')
     if (!this.runtime) throw new Error('Node.js is not installed')
     if (meta.installing) throw new Error(`${name} is still being installed`)
     if (!meta.candidate) throw new Error('There is nothing to install. Upload the app again')
@@ -440,10 +450,16 @@ class AppManager extends EventEmitter {
   }
 
   setEnabled (isEnabled) {
-    if (!isEnabled) return Promise.all([...this.processes.keys()].map((name) => this.stop(name)))
+    if (!isEnabled) return Promise.all([...this.processes.keys()].filter((name) => !this.isRoomwire(name)).map((name) => this.stop(name)))
+    this.startAll()
+  }
+
+  /** Starts what is allowed to run and starts by itself. */
+  startAll () {
     if (!this.runtime) return
     for (const name of this.names()) {
       try {
+        if (!this.mayRun(name)) continue
         const { current, autostart } = this.readMeta(name)
         if (current && autostart) this.start(name)
       } catch (e) { // the others start nevertheless
@@ -519,6 +535,7 @@ class AppManager extends EventEmitter {
       return {
         name,
         kind: spec.kind,
+        roomwire: spec.roomwire && this.describeRooms(name, meta),
         version: spec.version,
         description: spec.description,
         port: meta.port,
@@ -530,6 +547,13 @@ class AppManager extends EventEmitter {
         url: meta.current ? url : null
       }
     })
+  }
+
+  /** Title and rooms of a project of Roomwire, and the state of its connection to the Core. */
+  describeRooms (name, { current, candidate }) {
+    const isRunning = !!(this.processes.get(name) || {}).child
+    const { core } = (isRunning && readJson(this.file(name, '.run.json'), {}).outputs) || {}
+    return { ...describeProject(path.join(this.versions, `${current || candidate}`, 'app')), core }
   }
 
   getData (name) {
