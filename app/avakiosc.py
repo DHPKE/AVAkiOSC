@@ -58,6 +58,9 @@ state = {
     'on_screensaver': False,      # the screensaver is the page shown (a remote goto can leave it)
     'alive': time.monotonic(),    # the last time the browser monitor, or a start of the browser, got on
     'page_hangs': 0,              # so many times in a row the page did not answer
+    'gpu_process': None,          # (browser, its graphics process), to notice when that one crashed
+    'gpu_restart': float('-inf'), # the last start of the browser because of it
+    'cache_check': 0,
     'browser_lock': threading.RLock(),   # launch / terminate / crash restart, one at a time
 }
 
@@ -109,6 +112,10 @@ def is_on(value):
 
 HANG_SECONDS = 90   # together with WatchdogSec= of the unit two minutes
 PAGE_HANGS = 6      # checks in a row, each of which waits 5 s for an answer and comes 5 s after the last
+GPU_RETRY = 60 * 60
+CHROMIUM_CACHES = ('~/.cache/chromium', '~/.cache/google-chrome')
+CACHE_INTERVAL = 10 * 60
+CACHE_MAX = 500 * 1024 * 1024
 
 
 def alive():
@@ -356,6 +363,7 @@ def _launch_browser(target_url=None):
     cmd = [part.replace(url_token, url or '') for part in shlex.split(template)]
     if 'chrom' in os.path.basename(cmd[0]) and '--hide-scrollbars' not in cmd:
         cmd.insert(1, '--hide-scrollbars')  # would be a grey bar on the kiosk; pages still scroll by touch, wheel and keys
+        cmd.insert(1, '--disable-domain-blocking-for-3d-apis')  # or no WebGL for a while after a crash of the graphics process
     if env and not any(part.startswith('--ozone-platform=') for part in cmd):
         cmd.insert(1, '--ozone-platform=wayland')
     
@@ -629,6 +637,13 @@ def recover_error_page():
                 tab.call_method('Page.navigate', _timeout=5, url=url)
 
 
+def restart_browser():
+    """With the page that it shows now"""
+    url = None if state['on_test_picture'] or state['on_screensaver'] else state['wanted_url']
+    _terminate_browser()
+    _launch_browser(url)
+
+
 def restart_hung_page():
     """A page that hangs answers nothing any more, and one that crashed never comes back by itself"""
     with state['browser_lock']:
@@ -645,10 +660,76 @@ def restart_hung_page():
         if state['page_hangs'] < PAGE_HANGS:
             return
         state['page_hangs'] = 0
-        url = None if state['on_test_picture'] or state['on_screensaver'] else state['wanted_url']
         logger.warning("The page does not respond, starting the browser again")
-        _terminate_browser()
-        _launch_browser(url)
+        restart_browser()
+
+
+def graphics_process(browser):
+    """The process id of Chromium's graphics process, None if there is none. Its parent is not the browser
+    itself, but a helper process of it."""
+    parents, found = {}, []
+    for entry in os.listdir('/proc'):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f'/proc/{entry}/stat') as f:
+                parents[int(entry)] = int(f.read().rpartition(')')[2].split()[1])
+            with open(f'/proc/{entry}/cmdline', 'rb') as f:
+                if b'--type=gpu-process' in f.read():
+                    found.append(int(entry))
+        except (OSError, ValueError, IndexError):
+            pass   # ended just now
+    for pid in found:
+        parent = parents.get(pid)
+        while parent and parent != browser:
+            parent = parents.get(parent)
+        if parent:
+            return pid
+    return None
+
+
+def recover_graphics():
+    """Chromium starts its graphics process again after a crash, but WebGL pages stay black until they are
+    loaded again, and after three crashes it goes on without the graphics card. A new browser has it back."""
+    with state['browser_lock']:
+        proc = state['chrome_process']
+        if not proc or not state['chrome_tab']:
+            return
+        gpu = graphics_process(proc.pid)
+        if not gpu:
+            return   # being started
+        browser, before = state['gpu_process'] or (None, None)
+        state['gpu_process'] = (proc.pid, gpu)
+        if browser != proc.pid or before == gpu:
+            return
+        # Not more than once an hour, as the graphics card may be broken
+        if time.monotonic() - state['gpu_restart'] > GPU_RETRY:
+            state['gpu_restart'] = time.monotonic()
+            logger.warning("The graphics process of the browser crashed, starting the browser again")
+            restart_browser()
+        elif not state['screensaver_overlay']:
+            logger.warning("The graphics process of the browser crashed, loading the page again")
+            tab_command('Page.reload')
+
+
+def cache_size(folder):
+    size = 0
+    for path, _, names in os.walk(folder):
+        for name in names:
+            try:
+                size += os.lstat(os.path.join(path, name)).st_size
+            except OSError:
+                pass
+    return size
+
+
+def limit_cache():
+    """The cache of Chromium grows for years, and would fill the small disk of a kiosk"""
+    if time.monotonic() - state['cache_check'] < CACHE_INTERVAL:
+        return
+    state['cache_check'] = time.monotonic()
+    if sum(cache_size(os.path.expanduser(folder)) for folder in CHROMIUM_CACHES) > CACHE_MAX and tab_command('Network.clearBrowserCache'):
+        logger.info("The cache was full and is empty again")   # no logins or data of the pages
 
 
 # ── Always on top ─────────────────────────────────────────────────────────────
@@ -701,6 +782,8 @@ def init_browser_monitor_thread():
                 check_browser()
                 if browser_engine() != 'wpe':
                     restart_hung_page()
+                    recover_graphics()
+                    limit_cache()
                     keep_on_top()
                     recover_error_page()
                 refresh_test_picture()

@@ -13,6 +13,7 @@ const { spawn, spawnSync } = require('child_process')
 const { connectSettings, followProject, followStatus } = require('./app-roomwire.js')
 
 const INPUTS_INTERVAL = 1000
+const BEAT_INTERVAL = 10 * 1000
 const MAX_OUTPUTS = 50
 const MAX_OUTPUT_LENGTH = 2000
 const RESTART = 75 // the exit code that asks for a new start
@@ -57,6 +58,17 @@ function followParent () {
   const send = () => process.send({ avakiosc: 'beat' }, () => {}) // it may be gone just now
   send() // the app may already hang while it starts
   setInterval(send, launch.beat).unref()
+}
+
+/** On the Debian kiosk, systemd starts the app. There nodeapps.py ends it when this file stops changing. */
+function writeBeats () {
+  const file = process.env.AVK_BEAT
+  delete process.env.AVK_BEAT
+  if (!file || spec.useNpm) return // the app is another process
+  let count = 0
+  const write = () => { try { fs.writeFileSync(file, `${++count}`) } catch { /* the next one */ } }
+  write()
+  setInterval(write, BEAT_INTERVAL).unref()
 }
 
 /** Keeps the environment the same as the inputs in the WebAdmin. */
@@ -149,6 +161,7 @@ process.chdir(launch.dir)
 Object.assign(process.env, spec.defaults, spec.env, { PORT: String(launch.port) })
 writeRun()
 followParent()
+writeBeats()
 followInputs()
 if (spec.useNpm) {
   startNpm()

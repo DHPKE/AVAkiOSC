@@ -289,6 +289,35 @@ class Watchdog(unittest.TestCase):
         self.assertEqual(self.check(1), (1, ['http://a/']))
 
 
+    def test_graphics_process_that_crashed(self):
+        tab = avk.state['chrome_tab']
+        avk.state.update(chrome_process=mock.MagicMock(pid=10), gpu_process=None, gpu_restart=float('-inf'), screensaver_overlay=False)
+        def look(gpu):
+            with mock.patch.object(avk, 'graphics_process', return_value=gpu), mock.patch.object(avk, '_terminate_browser'), \
+                    mock.patch.object(avk, '_launch_browser') as start:
+                avk.recover_graphics()
+            return [c.args[0] for c in start.call_args_list], [c.args[0] for c in tab.call_method.call_args_list]
+        self.assertEqual(look(20), ([], []))
+        self.assertEqual(look(20), ([], []))
+        self.assertEqual(look(None), ([], []))   # being started
+        self.assertEqual(look(21), (['http://a/'], []))
+        self.assertEqual(look(22), ([], ['Page.reload']))   # only one new browser an hour
+        avk.state['chrome_process'].pid = 11
+        self.assertEqual(look(30), ([], ['Page.reload']))   # another browser: no crash
+
+    def test_cache_is_emptied_when_it_is_full(self):
+        folder = tempfile.mkdtemp()
+        with open(os.path.join(folder, 'f_000001'), 'wb') as f:
+            f.write(bytes(1000))
+        avk.state.update(chrome_process=mock.MagicMock())
+        for limit, want in ((1000, []), (999, ['Network.clearBrowserCache'])):
+            avk.state['cache_check'] = float('-inf')
+            with mock.patch.object(avk, 'CHROMIUM_CACHES', (folder, '/not/there')), mock.patch.object(avk, 'CACHE_MAX', limit):
+                avk.limit_cache()
+                avk.limit_cache()   # too soon
+            self.assertEqual([c.args[0] for c in avk.state['chrome_tab'].call_method.call_args_list], want)
+
+
 class OnTop(unittest.TestCase):
     def activated(self, *classes, on=True):
         """classes: from the back to the front"""

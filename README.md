@@ -128,7 +128,7 @@ Protected by HTTP Basic Auth — default credentials: `admin` / `changeme`.
 
 The desktop app starts a small second process, which starts AVAkiOSC again when it crashes, or when it does not respond for two minutes. If it keeps crashing, the pause before the next start grows up to a minute. To end AVAkiOSC, use **Quit** on the **System** page: a program that is ended in the task manager comes back. Switch the watchdog off there, or with `watchdog: false` in the configuration. It does not run with `--no-kiosk`. On the Debian kiosk, systemd does the same, and a page that crashes, or hangs for more than a minute, is loaded in a new browser.
 
-The desktop app also looks after what it shows: a page that crashes, or does not respond for two minutes, is loaded again. After a crash of the graphics process, such as during the update of a driver, the page is loaded again too, and after several of them AVAkiOSC starts again. When the cache on the disk is larger than 500 MB, it is emptied. What websites store themselves, such as offline data, is not: **Clear browser data** deletes it, and logins too.
+The desktop app also looks after what it shows: a page that crashes, or does not respond for two minutes, is loaded again. After a crash of the graphics process, such as during the update of a driver, the page is loaded again too, and after several of them AVAkiOSC starts again. When the cache on the disk is larger than 500 MB, it is emptied. What websites store themselves, such as offline data, is not: **Clear browser data** deletes it, and logins too. The Debian kiosk with Chromium does the same: after a crash of the graphics process it starts the browser again, at most once an hour, and otherwise only loads the page again.
 
 ---
 
@@ -156,7 +156,7 @@ Good to know:
 - **Port:** the app gets a free one as `PORT`, a package keeps its own if it is free. If an app ignores `PORT`, AVAkiOSC finds out where it listens.
 - **Page:** a Node-RED dashboard is found automatically. Enter another page under **Data**. While the app starts, the kiosk says so, and loads the page as soon as it is there.
 - **Updates:** upload an app with the same name. The old version runs until the new one is installed, and stays if that fails. Files that the app wrote into its own folder are lost.
-- **Crashes:** an app that ends is started again, after a longer pause each time (up to a minute). In the desktop app, one that does not respond for two minutes too, unless it needs a start script.
+- **Crashes:** an app that ends is started again, after a longer pause each time (up to a minute). One that does not respond for two minutes too, unless it needs a start script.
 - **Data:** shows every variable that the app describes or uses (`process.env.NAME`, `env.get('NAME')` in function nodes, `${NAME}` in the fields of other nodes, `.env`). The inputs and outputs work as in [App data of BrightSign Pack](https://github.com/DHPKE/BrightsignApp/blob/main/docs/app-data.md): `brightsign` in `package.json`, empty variables in flow tabs, `process.on('brightsign-inputs')`, `process.emit('brightsign-output')` and `setOutput` in function nodes. You can add any other environment variable. They are stored as plain text.
 - **Differences to a player:** modules with compiled code work here. What needs a BrightSign player, such as `@brightsign/...` modules, does not.
 - **Security:** apps can do everything that AVAkiOSC may do on the computer, and whoever has the password of the web admin panel can upload them. Change the default password first.
@@ -175,7 +175,7 @@ Projects of Roomwire Studio are a part of AVAkiOSC, with their own connection to
 - **Logic** of the rooms also runs while another page is on the screen.
 - **Other devices:** at first only the kiosk itself can open the rooms. For other panels, and for changes directly from Roomwire Studio, choose **Also other panels and Roomwire Studio** under **Connection**. They need the port of the project, which AVAkiOSC keeps if it is free. Rooms change at once, and after a change of the Core the project starts again by itself. What was entered under **Connection** has priority.
 - **Update:** import a new package with the same name. It replaces the rooms with those in the package. The connection stays.
-- **Linux kiosk with the Debian web admin:** has no **Roomwire** page yet. Upload the package under **Apps**, the connection is under **Data**.
+- **Linux kiosk with the Debian web admin:** the same. If Node.js is not installed yet, the page offers to download it.
 
 ---
 

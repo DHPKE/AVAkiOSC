@@ -53,12 +53,15 @@ LOG_TAIL_BYTES = 64 * 1024
 LOG_MAX_BYTES = 2 * 1024 * 1024      # an app log above this is cut down to its last LOG_KEEP_BYTES
 LOG_KEEP_BYTES = 256 * 1024
 LOG_CHECK_SECONDS = 60
+BEAT_SECONDS = 10                    # app-launcher.js writes a beat this often
+MISSED_BEATS = 12                    # so an app that hangs is ended after two minutes
 NPM_TIMEOUT = 30 * 60
 TAR_SUFFIXES = ('.tar.gz', '.tar.xz', '.tar.bz2', '.tgz', '.txz', '.tbz2', '.tar')
 PREV_PREFIX = '.prev-'               # previous version of an app while its update installs
 
 # An app that exits is always started again, however often: the kiosk runs unattended and must not
 # give up (e.g. while a server that the app needs is down).
+# AVK_BEAT is a file in memory (%t is /run/user/<uid>) that changes as long as the app does not hang.
 # AVK_LAUNCH (set in the app's .env) is the launch file. Apps from before App data have none, and start as
 # they did then: with node <AVK_MAIN> or npm start.
 UNIT_TEMPLATE = f"""# Managed by AVAkiOSC WebAdmin (nodeapps.py) - changes are overwritten.
@@ -71,7 +74,9 @@ Type=simple
 WorkingDirectory={APPS_DIR}/%i
 Environment=PATH={NODE_BIN}:/usr/local/bin:/usr/bin:/bin
 Environment=NODE_ENV=production
+Environment=AVK_BEAT=%t/avakiosc-%i.beat
 EnvironmentFile={STATE_DIR}/%i.env
+ExecStartPre=-/bin/rm -f %t/avakiosc-%i.beat {STATE_DIR}/%i.run.json
 ExecStartPre=-/bin/mv -f {STATE_DIR}/%i.log {STATE_DIR}/%i.log.1
 ExecStart=/bin/sh -c 'if [ -n "$$AVK_LAUNCH" ]; then exec node {TOOLS}/app-launcher.js "$$AVK_LAUNCH"; elif [ -n "$$AVK_MAIN" ]; then exec node -- "$$AVK_MAIN"; else exec npm start; fi'
 StandardOutput=append:{STATE_DIR}/%i.log
@@ -130,6 +135,7 @@ def init():
             except (AppError, OSError):
                 pass  # a user manager that starts later reads the file anyway
     threading.Thread(target=_log_watcher, daemon=True).start()
+    threading.Thread(target=_hang_watcher, daemon=True).start()
 
 
 def picture_type(data):
@@ -159,9 +165,13 @@ def upload_tmp_dir():
 
 # ── systemd --user ─────────────────────────────────────────────────────────────
 
+def _runtime_dir():
+    return os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+
+
 def _user_env():
     env = os.environ.copy()
-    runtime_dir = env.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+    runtime_dir = _runtime_dir()
     env['XDG_RUNTIME_DIR'] = runtime_dir
     env['DBUS_SESSION_BUS_ADDRESS'] = f'unix:path={runtime_dir}/bus'
     return env
@@ -355,6 +365,48 @@ def _read_spec(name):
     return _read_json(os.path.join(_work_dir(name), 'spec.json'))
 
 
+def _is_roomwire(name):
+    """Projects of Roomwire are a part of AVAkiOSC, and do not need the switch for apps."""
+    return bool(_read_spec(name).get('roomwire'))
+
+
+def may_run(name):
+    return _is_enabled() or _is_roomwire(name)
+
+
+_room_titles = {}   # file -> (time of the change, title), because rooms can be large
+
+
+def _describe_project(app_dir):
+    """Title and rooms of a project of Roomwire. The Studio may change them at any time."""
+    def read(path):
+        with open(path, encoding='utf-8-sig') as f:
+            return json.load(f)
+    try:
+        project = read(os.path.join(app_dir, 'project.json'))
+        ids = [str(room) for room in project['rooms']]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {'title': '', 'rooms': []}
+    rooms = []
+    for room in ids:
+        path = os.path.join(app_dir, 'rooms', f'{room}.json')
+        try:
+            changed = os.stat(path).st_mtime_ns
+            if _room_titles.get(path, (None,))[0] != changed:
+                _room_titles[path] = (changed, str(read(path).get('title') or room))
+            title = _room_titles[path][1]
+        except (OSError, ValueError, AttributeError):
+            title = f'{room} (not readable)'
+        rooms.append({'id': room, 'title': title})
+    return {'title': str(project.get('title') or ''), 'rooms': rooms}
+
+
+def _describe_rooms(name, state):
+    """Also has the state of the connection to the Core, which app-roomwire.js finds out"""
+    outputs = _read_json(_state_file(name, '.run.json')).get('outputs') if state == 'active' else None
+    return dict(_describe_project(os.path.join(APPS_DIR, name)), core=(outputs or {}).get('core'))
+
+
 def _write_env(name, port):
     """What the service needs to start the app."""
     launch = _state_file(name, '.launch.json')
@@ -480,6 +532,7 @@ def list_apps():
         note = ' '.join(filter(None, [spec.get('warning'), note])) or None
         apps.append({
             'kind': spec.get('kind', 'node'),
+            'roomwire': _describe_rooms(name, state) if spec.get('roomwire') else None,
             'name': name,
             'package': pkg.get('name'),
             'version': pkg.get('version'),
@@ -583,10 +636,10 @@ def _pick_port(name, requested, meta, packaged=None):
     return port
 
 
-def install_upload(fileobj, filename, name=None, port=None):
+def install_upload(fileobj, filename, name=None, port=None, is_roomwire=False):
     """Unpack an upload (project, flows, BrightSign Pack package) and install it in the background.
     Uploading under an existing name replaces that app's code but keeps its settings."""
-    if not _is_enabled():
+    if not is_roomwire and not _is_enabled():
         raise AppError('Node.js apps are disabled')
     if not runtime_installed():
         raise AppError('The Node.js runtime is not installed')
@@ -602,6 +655,8 @@ def install_upload(fileobj, filename, name=None, port=None):
             with open(source, 'wb') as f:
                 shutil.copyfileobj(fileobj, f)
         spec = _open_upload(source, filename, staging)
+        if is_roomwire and not spec.get('roomwire'):
+            raise AppError('This is not a project of Roomwire Studio. Download the package for the web server there')
         name = _pick_name(name, spec.get('name'))
         with _lock:
             if _busy(name):
@@ -663,7 +718,7 @@ def _install_worker(name):
         _write_env(name, meta['port'])
         _write_meta(name, meta)
         _drop_previous(name)
-        if _is_enabled() and meta.get('autostart', True):
+        if may_run(name) and meta.get('autostart', True):
             _ensure_unit()
             _systemctl('enable', _unit(name))
             _restart_unit(name)
@@ -700,7 +755,7 @@ def _restore_previous(name, why):
             if os.path.isfile(_prev_env_file(name)):
                 os.replace(_prev_env_file(name), _state_file(name, '.env'))
         _drop_previous(name)
-    if _is_enabled() and meta.get('autostart', True):
+    if may_run(name) and meta.get('autostart', True):
         try:
             _ensure_unit()
             _restart_unit(name)
@@ -726,7 +781,7 @@ def _restart_unit(name, action='restart'):
 
 def _require_ready(name):
     _check_name(name)
-    if not _is_enabled():
+    if not may_run(name):
         raise AppError('Node.js apps are disabled')
     if _busy(name):
         raise AppError(f'{name} is still installing')
@@ -756,14 +811,14 @@ def set_autostart(name, enabled):
     meta = _read_meta(name)
     meta['autostart'] = bool(enabled)
     _write_meta(name, meta)
-    if _is_enabled():
+    if may_run(name):
         _ensure_unit()
         _systemctl('enable' if enabled else 'disable', _unit(name))
 
 
 def reinstall(name):
     _check_name(name)
-    if not _is_enabled():
+    if not may_run(name):
         raise AppError('Node.js apps are disabled')
     if not runtime_installed():
         raise AppError('The Node.js runtime is not installed')
@@ -798,10 +853,15 @@ def delete(name):
                 pass
 
 
-def url(name):
-    """The app's address for the kiosk: its PORT, or the port it really listens on."""
+def url(name, page=None):
+    """The app's address for the kiosk: its PORT, or the port it really listens on. page: another one than
+    its own, such as a room of Roomwire."""
     _check_name(name)
     meta = _read_meta(name)
+    if page is not None:
+        if not isinstance(page, str) or not re.match(r'/(?![/\\])', page):
+            raise AppError('The page has to start with /')
+        meta['page'] = page
     if not meta.get('port'):
         raise AppError(f'{name} has no port')
     state = _active_states([name]).get(name, 'unknown')
@@ -934,7 +994,7 @@ def log(name):
 
 
 def apply_enabled(enabled):
-    """Feature switch: start autostart apps when turned on, stop everything when turned off."""
+    """Feature switch: start autostart apps when turned on, stop them all when turned off. Not for Roomwire."""
     names = _app_names()
     if enabled:
         if not names:
@@ -947,7 +1007,41 @@ def apply_enabled(enabled):
                 _systemctl('enable', '--now', _unit(name), check=False)
     else:
         for name in names:
-            _systemctl('disable', '--now', _unit(name), check=False)
+            if not _is_roomwire(name):
+                _systemctl('disable', '--now', _unit(name), check=False)
+
+
+# ── Apps that hang ─────────────────────────────────────────────────────────────
+
+def _end_hung_apps(beats):
+    """Ends apps whose beat has not changed for a while: systemd starts them again. Called every BEAT_SECONDS
+    with the same dict. Counts the calls, because the clock of a small computer can jump."""
+    for name in _app_names():
+        try:
+            with open(os.path.join(_runtime_dir(), f'avakiosc-{name}.beat')) as f:
+                beat = f.read()
+        except OSError:
+            beats.pop(name, None)   # not started yet, or without beats
+            continue
+        last, missed = beats.get(name, (None, 0))
+        missed = missed + 1 if beat == last else 0
+        if missed > MISSED_BEATS and _active_states([name]).get(name) == 'active':
+            missed = 0
+            print(f'{name} does not respond, starting it again', flush=True)
+            with open(_state_file(name, '.log'), 'a') as log:
+                log.write('── does not respond, starting again ──\n')
+            _systemctl('kill', '--signal=SIGKILL', _unit(name))
+        beats[name] = (beat, missed)
+
+
+def _hang_watcher():
+    beats = {}
+    while True:
+        time.sleep(BEAT_SECONDS)
+        try:
+            _end_hung_apps(beats)
+        except (AppError, OSError) as e:
+            print(f'Apps that hang: {e}', flush=True)
 
 
 # ── Log size ───────────────────────────────────────────────────────────────────

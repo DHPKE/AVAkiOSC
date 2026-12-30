@@ -506,6 +506,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     <h2>Show</h2>
     <a href="#kiosk"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>Kiosk</a>
     <a href="#apps"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg>Apps</a>
+    <a href="#roomwire"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V5l9-2v18M13 6h6v15M2 21h20M9.5 12v1"/></svg>Roomwire</a>
     <a href="#startup"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9M6.3 7a8 8 0 1 0 11.4 0"/></svg>Startup</a>
     <a href="#schedule"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Schedule</a>
     <h2>Device</h2>
@@ -573,6 +574,22 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       <p class="note" id="apps-empty" hidden>No apps yet. Add one above.</p>
 
     </div>
+  </section>
+
+  <section data-page="roomwire" hidden>
+    <div class="group" id="room-runtime" style="margin-bottom:20px" hidden>
+      <div class="row"><span>Node.js<small id="room-runtime-text"></small></span><button class="btn btn-primary" id="room-runtime-btn" onclick="installRuntime()">Install Node.js</button></div>
+    </div>
+    <div class="group">
+      <details id="room-add"><summary>Import a project</summary>
+        <div class="part">
+          <div class="row"><label for="room-file">Package from Roomwire Studio<small>The .zip for the web server, as it is. It replaces a project with the same name, and the connection to the Core stays</small></label><div class="control"><input type="file" id="room-file" accept=".zip,.tgz,.gz,.tar"></div></div>
+          <div class="row"><small>The package contains programs, which can do everything that AVAkiOSC may do on this computer. Only import what you trust.</small><button class="btn btn-primary" id="room-import" onclick="importProject()">Import</button></div>
+        </div>
+      </details>
+    </div>
+    <div id="rooms-list"></div>
+    <p class="note" id="rooms-empty" hidden>No project yet. Import one above. Its rooms then run on this kiosk, with their own connection to the Q-SYS Core.</p>
   </section>
 
   <section data-page="startup" hidden>
@@ -912,12 +929,14 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 
   // ── What loads at the start ────────────────────────────────────────────
   let startApp = ''      // the saved choice, which may be an app that was deleted
+  let savedMode = ''
   let startPageOf = null // the app that the page field belongs to
 
   const getStartMode = () => document.querySelector('[name=start-mode]:checked').value
 
   function loadStart (c) {
     startApp = c.start_app || ''
+    savedMode = c.start_mode
     startPageOf = null
     $('cfg-start-url').value = c.start_url || ''
     document.querySelector(`[name=start-mode][value=${c.start_mode === 'app' ? 'app' : 'website'}]`).checked = true
@@ -937,13 +956,14 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     const select = $('cfg-start-app')
     const chosen = select.value || startApp
     const names = appsState.apps.map(a => a.name)
+    const isThere = (n) => appsState.apps.find(a => a.name === n)
     if (chosen && !names.includes(chosen)) names.unshift(chosen)
-    const html = names.map(n => `<option value="${esc(n)}">${esc(n)}${appsState.apps.some(a => a.name === n) ? '' : ' (deleted)'}</option>`).join('')
+    const html = names.map(n => `<option value="${esc(n)}">${esc(n)}${!isThere(n) ? ' (deleted)' : isThere(n).roomwire ? ' (Roomwire)' : ''}</option>`).join('')
     if (select.dataset.html !== html || !select.options.length) {
       select.innerHTML = select.dataset.html = html
       if (chosen) select.value = chosen
     }
-    $('start-app-hint').textContent = !appsState.enabled ? 'Apps are switched off. Switch them on under Apps.'
+    $('start-app-hint').textContent = (isThere(select.value) || {}).roomwire ? 'A room, such as /office. / shows the list of rooms.' : !appsState.enabled ? 'Apps are switched off. Switch them on under Apps.'
       : !names.length ? 'Add an app under Apps first.'
         : 'The page is found automatically if the app has a dashboard. Otherwise enter it, such as /hello.'
     showStartPage()
@@ -1264,7 +1284,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     return '<span class="pill">stopped</span>'
   }
 
-  function renderApps() {
+  function renderAppsPages() {
     const d = appsState
     if (!d) return
     const rt = d.runtime
@@ -1279,28 +1299,42 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     rtLog.textContent = rt.log || ''
     $('apps-toggle').checked = d.enabled
     $('apps-body').hidden = !d.enabled
-    if (!appsShown) $('app-add').open = !d.apps.length // later it stays as the user left it
+    const projects = d.apps.filter(a => a.roomwire)
+    const others = d.apps.filter(a => !a.roomwire)
+    if (!appsShown) { // later they stay as the user left them
+      $('app-add').open = !others.length
+      $('room-add').open = !projects.length
+    }
     appsShown = true
-    $('apps-empty').hidden = !!d.apps.length
-    $('apps-rows').hidden = !d.apps.length
+    $('apps-empty').hidden = !!others.length
+    $('apps-rows').hidden = !others.length
+    $('rooms-empty').hidden = !!projects.length
+    $('room-import').disabled = !rt.installed || uploading
+    $('room-runtime').hidden = rt.installed && !rt.installing
+    $('room-runtime-text').textContent = rt.installing ? 'Is being downloaded…' : rt.install_failed ? 'The download failed. Its log is on the Apps page' : 'Rooms need it. It is downloaded from nodejs.org'
+    $('room-runtime-btn').hidden = rt.installing
     $('app-upload-btn').disabled = !rt.installed || uploading
 
     $('app-names').innerHTML = d.apps.map(a => `<option value="${esc(a.name)}">`).join('')
     if (!$('sample-app').value && document.activeElement !== $('sample-app') && d.apps.length) $('sample-app').value = d.apps[0].name
 
-    // Only the head of each app is drawn again, so that a form stays as it is while somebody types
-    const list = $('apps-rows')
-    for (const el of [...list.children]) if (!d.apps.some(a => 'approw-' + a.name === el.id)) el.remove()
-    for (const a of d.apps) {
+    renderApps($('apps-rows'), others, 'app', appHead)
+    renderApps($('rooms-list'), projects, 'app group project', projectHead)
+  }
+
+  /** Only the head of each app is drawn again, so that a form stays as it is while somebody types. */
+  function renderApps (list, apps, look, head) {
+    for (const el of [...list.children]) if (!apps.some(a => 'approw-' + a.name === el.id)) el.remove()
+    for (const a of apps) {
       let el = $('approw-' + a.name)
       if (!el) {
         el = document.createElement('div')
-        el.className = 'app'
+        el.className = look
         el.id = 'approw-' + a.name
         el.innerHTML = '<div class="app-top"></div><div class="app-panel" hidden></div>'
         list.append(el)
       }
-      const html = appHead(a)
+      const html = head(a)
       const top = el.firstElementChild
       if (top.dataset.html !== html) top.innerHTML = top.dataset.html = html // keeps the focus while nothing changes
     }
@@ -1329,10 +1363,51 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       </div>`
   }
 
+  // ── Roomwire ───────────────────────────────────────────────────────────
+  function projectHead (a) {
+    const { title, rooms, core } = a.roomwire
+    const isOn = ['active', 'activating', 'auto-restart'].includes(a.state)
+    const isReady = a.status === 'ready' && !!a.url
+    const button = (code, label, on = true, look = '') => `<button class="btn ${look}" ${on ? '' : 'disabled'} onclick="${esc(code)}">${label}</button>`
+    const act = (action, label, on) => button(`appAction('${a.name}', '${action}')`, label, on)
+    const isStart = (page) => savedMode === 'app' && startApp === a.name && pageOf(a) === page
+    const row = (page, name, note) => `<div class="row"><span>${esc(name)}${note ? `<small>${esc(note)}</small>` : ''}</span><span class="control">
+        ${button(`showRoom('${a.name}', ${JSON.stringify(page)})`, 'Show on kiosk', isReady, 'btn-primary')}
+        ${isStart(page) ? '<span class="pill ok">loads at start</span>' : button(`showRoom('${a.name}', ${JSON.stringify(page)}, true)`, 'Load at start', isReady)}</span></div>`
+    return `<div class="app-head"><strong>${esc(title || a.name)}</strong>${appStatePill(a)}</div>
+      ${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}
+      <div class="row"><span>Q-SYS Core</span><span class="value">${esc(core || (isOn ? 'connecting…' : '—'))}</span></div>
+      ${rooms.map(r => row('/' + encodeURIComponent(r.id), r.title === r.id ? 'Room ' + r.id : r.title)).join('')}
+      ${rooms.length > 1 ? row('/', 'List of rooms', 'To choose a room on the screen') : ''}
+      <div class="actions">
+        ${button(`togglePanel('${a.name}', 'data')`, 'Connection')}
+        ${button(`togglePanel('${a.name}', 'log')`, 'Log')}
+        ${a.status === 'failed' ? act('reinstall', 'Try again') : isOn ? act('stop', 'Stop') + act('restart', 'Restart', isReady) : act('start', 'Start', isReady)}
+        <button class="btn btn-danger end" onclick="deleteApp('${a.name}')">Delete…</button>
+      </div>`
+  }
+
+  async function showRoom (name, page, isStart) {
+    if (isStart && !confirm('Load this at every start, and restart the kiosk now?')) return
+    if (await appsCall(`${name}/${isStart ? 'home' : 'show'}`, { page })) toast(isStart ? 'Loads at the start now' : 'Shown on the kiosk')
+    if (isStart) await loadSettings()
+    loadApps()
+  }
+
+  function importProject () {
+    const file = $('room-file').files[0]
+    if (!file) return fail('Choose the package from Roomwire Studio')
+    upload(file, { kind: 'roomwire' }, $('room-import'), 'Import', () => {
+      $('room-file').value = ''
+      $('room-add').open = false
+      return 'Imported. Enter the address of the Q-SYS Core under Connection'
+    }, 'data')
+  }
+
   async function loadApps() {
     try {
       appsState = await apiFetch('GET', '/api/apps')
-      renderApps()
+      renderAppsPages()
       renderStartApps()
       renderCommands()
       if (openPanel && openPanel.kind === 'log') loadLog()
@@ -1437,31 +1512,34 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     const pasted = $('app-paste').value.trim()
     const file = $('app-file').files[0] || (folder.length && packFolder(folder)) || (pasted && new File([pasted], 'flows.json'))
     if (!file) return fail('Choose a file or a folder, or paste flows')
+    upload(file, { name: $('app-name').value.trim(), port: $('app-port').value.trim() }, $('app-upload-btn'), 'Upload', (r) => {
+      for (const id of ['app-file', 'app-folder', 'app-name', 'app-port', 'app-paste']) $(id).value = ''
+      $('app-add').open = false
+      return `${r.name} ${r.replaced ? 'replaced' : 'uploaded'} on port ${r.port}, installing…`
+    }, 'log')
+  }
+
+  /** onDone returns what to say, and then the panel of the app opens. */
+  function upload (file, fields, button, label, onDone, panel) {
     const form = new FormData()
+    for (const [name, value] of Object.entries(fields)) form.append(name, value)
     form.append('file', file)
-    form.append('name', $('app-name').value.trim())
-    form.append('port', $('app-port').value.trim())
-    const btn = $('app-upload-btn')
-    uploading = btn.disabled = true
+    uploading = button.disabled = true
     const xhr = new XMLHttpRequest()
     xhr.open('POST', '/api/apps')
-    xhr.upload.onprogress = e => { btn.textContent = e.loaded < e.total ? Math.floor(100 * e.loaded / e.total) + ' %' : 'Unpacking…' }
+    xhr.upload.onprogress = e => { button.textContent = e.loaded < e.total ? Math.floor(100 * e.loaded / e.total) + ' %' : 'Unpacking…' }
     xhr.onloadend = async () => {
-      uploading = btn.disabled = false
-      btn.textContent = 'Upload'
-      let data = {}
-      try { data = JSON.parse(xhr.responseText) } catch (e) { /* ignore */ }
-      if (xhr.status === 200 && data.ok) {
-        toast(`${data.name} ${data.replaced ? 'replaced' : 'uploaded'} on port ${data.port}, installing…`)
-        for (const id of ['app-file', 'app-folder', 'app-name', 'app-port', 'app-paste']) $(id).value = ''
-        $('app-add').open = false
-        await loadApps()
-        if (!openPanel || openPanel.name !== data.name || openPanel.kind !== 'log') togglePanel(data.name, 'log')
-        return
-      } else {
-        fail('Upload failed: ' + (data.error || `HTTP ${xhr.status || 'connection lost'}`))
+      uploading = button.disabled = false
+      button.textContent = label
+      let r = {}
+      try { r = JSON.parse(xhr.responseText) } catch (e) { /* ignore */ }
+      if (xhr.status !== 200 || !r.ok) {
+        fail('Upload failed: ' + (r.error || `HTTP ${xhr.status || 'connection lost'}`))
+        return loadApps()
       }
-      loadApps()
+      toast(onDone(r))
+      await loadApps()
+      if (!openPanel || openPanel.name !== r.name || openPanel.kind !== panel) togglePanel(r.name, panel)
     }
     xhr.send(form)
   }
@@ -1521,7 +1599,8 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     let d
     try { d = await apiFetch('GET', `/api/apps/${name}/data`) } catch (e) { return fail(e.message) }
     const panel = $('approw-' + name).lastElementChild
-    panel.innerHTML = `<form onsubmit="saveData();return false">
+    const { roomwire } = appsState.apps.find(a => a.name === name) || {}
+    panel.innerHTML = roomwire ? projectForm(d) : `<form onsubmit="saveData();return false">
       <h3>Inputs</h3>
       <div class="data-grid">${d.inputs.map(inputField).join('') || '<span class="muted">This app does not ask for any.</span>'}</div>
       <h3>Add a variable (process.env)</h3>
@@ -1532,6 +1611,11 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     </form><h3>Outputs</h3><table class="outputs"><tbody id="app-outputs"></tbody></table>`
     renderOutputs(d.outputs)
   }
+
+  const projectForm = (d) => `<form onsubmit="saveData();return false">
+      <div class="data-grid">${d.inputs.map(inputField).join('')}</div>
+      <div class="actions save"><button class="btn btn-primary">Save</button></div>
+    </form><h3>State</h3><table class="outputs"><tbody id="app-outputs"></tbody></table>`
 
   function renderOutputs (outputs) {
     const text = (v) => v === undefined ? '—' : typeof v === 'string' ? v : JSON.stringify(v)
@@ -1550,9 +1634,9 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     const fields = [...$('approw-' + name).querySelectorAll('[data-input]')].filter(f => f.value !== f.dataset.old)
     // Empty means "the default of the app" for a variable that was only found in it, and that is not an empty text
     const inputs = fields.map(f => f.dataset.found && !f.value ? { name: f.dataset.input, remove: true } : { name: f.dataset.input, value: f.value, type: f.dataset.type })
-    if ($('new-name').value.trim()) inputs.push({ name: $('new-name').value.trim(), value: $('new-value').value })
+    if ($('new-name') && $('new-name').value.trim()) inputs.push({ name: $('new-name').value.trim(), value: $('new-value').value })
     const page = $('app-page')
-    if (page.value !== page.dataset.old && !await appsCall(`${name}/page`, { page: page.value })) return
+    if (page && page.value !== page.dataset.old && !await appsCall(`${name}/page`, { page: page.value })) return
     if (inputs.length && !await appsCall(`${name}/inputs`, { inputs })) return
     toast('Saved')
     loadData()
@@ -1778,7 +1862,7 @@ def set_home(cfg, body, force=False):
             nodeapps.set_page(name, old_page)
             raise
         nodeapps.set_autostart(name, True)
-        if node_apps_enabled():
+        if nodeapps.may_run(name):
             try:
                 nodeapps.start(name)
             except nodeapps.AppError:
@@ -2094,7 +2178,8 @@ def apps_upload():
         return jsonify({'error': 'Port must be a number'}), 400
     result = nodeapps.install_upload(upload.stream, upload.filename,
                                      name=request.form.get('name', '').strip() or None,
-                                     port=int(port) if port else None)
+                                     port=int(port) if port else None,
+                                     is_roomwire=request.form.get('kind') == 'roomwire')
     return jsonify(dict(result, ok=True))
 
 
@@ -2117,9 +2202,13 @@ def apps_action(name, action):
     elif action == 'page':
         nodeapps.set_page(name, body.get('page'))
     elif action == 'show':
-        send_osc('goto', nodeapps.url(name))
+        send_osc('goto', nodeapps.url(name, body.get('page')))
     elif action == 'home':
-        change_config(set_home(read_config(), {'start_mode': 'app', 'start_app': name}, force=True))
+        home = {'start_mode': 'app', 'start_app': name}
+        if body.get('page') is not None:
+            nodeapps.url(name, body['page'])   # refuses what is not a page of the app
+            home['start_page'] = body['page']
+        change_config(set_home(read_config(), home, force=True))
         restart_avakiosc_service()
     else:
         return jsonify({'error': f'Unknown action: {action}'}), 400
