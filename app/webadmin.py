@@ -29,6 +29,7 @@ NETWORK_TOOL = '/usr/local/sbin/avakiosc-network'
 # from setup-avakiosc.sh, for avahi-daemon; the service user may write into them
 MDNS_FILES = {'osc': '/etc/avahi/services/avakiosc-osc.service', 'http': '/etc/avahi/services/avakiosc-admin.service'}
 CONFIG_FILE = os.environ.get('AVAKIOSC_CONFIG', '/etc/avakiosc/config.yaml')
+MAX_PICTURE_BYTES = 20 * 1024 * 1024
 MAX_UPLOAD_BYTES = 1024 * 1024 * 1024  # Node.js app tarballs may ship node_modules
 
 
@@ -621,8 +622,23 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     <div class="group">
       <div class="row"><label for="cfg-screensaver-enabled">Show a clock when nobody uses the kiosk</label><input type="checkbox" role="switch" class="switch" id="cfg-screensaver-enabled"></div>
       <div class="row"><label for="cfg-screensaver-timeout">After<small>Seconds, at least 10</small></label><input type="number" class="short" id="cfg-screensaver-timeout" min="10" step="10"></div>
+      <div class="row"><label for="cfg-screensaver-interval">Next background after<small>Seconds, when there are several</small></label><input type="number" class="short" id="cfg-screensaver-interval" min="5" step="5"></div>
     </div>
     <div class="actions save"><span class="muted">The screen goes dark for a moment</span><button class="btn btn-primary" onclick="saveScreensaver()">Save and restart the kiosk</button></div>
+    <h3>Pictures of the screensaver</h3>
+    <div class="group">
+      <div class="row"><span>Logo<small id="saver-logo-text"></small></span><div class="control">
+        <img id="saver-logo" alt="Logo of the screensaver" style="max-width:120px;max-height:36px;background:#000;border-radius:4px" hidden>
+        <button class="btn" onclick="$('saver-logo-file').click()">Upload…</button>
+        <button class="btn" id="saver-logo-standard" onclick="saverCall('POST', 'logo/standard', 'The usual logo is back')">Standard</button>
+        <button class="btn" id="saver-logo-none" onclick="saverCall('POST', 'logo/none', 'No logo')">None</button>
+      </div></div>
+      <div class="row"><span>Backgrounds<small>Fill the whole screen behind the clock. Several take turns</small></span><div class="control"><button class="btn" id="saver-add" onclick="$('saver-files').click()">Add pictures…</button></div></div>
+      <div class="row" id="saver-backgrounds" style="flex-wrap:wrap;justify-content:flex-start;gap:12px" hidden></div>
+    </div>
+    <p class="note">Pictures are used at once, without a restart. This browser makes large ones smaller before it sends them.</p>
+    <input type="file" id="saver-logo-file" accept="image/*" aria-label="Logo of the screensaver" onchange="uploadLogo(this)" hidden>
+    <input type="file" id="saver-files" accept="image/*" aria-label="Backgrounds of the screensaver" onchange="uploadBackgrounds(this)" multiple hidden>
   </section>
 
   <section data-page="network" hidden>
@@ -890,6 +906,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       renderSchedules(c.reload_schedules || [])
       $('cfg-screensaver-enabled').checked = c.screensaver_enabled !== false
       $('cfg-screensaver-timeout').value = c.screensaver_timeout != null ? c.screensaver_timeout : 120
+      $('cfg-screensaver-interval').value = c.screensaver_interval || 60
     } catch (e) { /* ignore */ }
   }
 
@@ -993,8 +1010,84 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 
   async function saveScreensaver() {
     try {
-      await saveAndRestart({ screensaver_enabled: $('cfg-screensaver-enabled').checked, screensaver_timeout: parseInt($('cfg-screensaver-timeout').value, 10) || 120 })
+      await saveAndRestart({ screensaver_enabled: $('cfg-screensaver-enabled').checked, screensaver_timeout: parseInt($('cfg-screensaver-timeout').value, 10) || 120, screensaver_interval: parseInt($('cfg-screensaver-interval').value, 10) || 60 })
     } catch (e) { fail('Save failed: ' + e.message) }
+  }
+
+  // ── Pictures of the screensaver ────────────────────────────────────────
+  async function loadScreensaver () {
+    try {
+      const { logo, backgrounds } = await apiFetch('GET', '/api/screensaver')
+      $('saver-logo').hidden = logo !== 'own'
+      if (logo === 'own') $('saver-logo').src = '/api/screensaver/logo?' + Date.now()
+      $('saver-logo-text').textContent = { own: 'Your own', standard: 'The usual one', none: 'None, only the clock' }[logo]
+      $('saver-logo-standard').disabled = logo === 'standard'
+      $('saver-logo-none').disabled = logo === 'none'
+      $('saver-backgrounds').hidden = !backgrounds.length
+      $('saver-backgrounds').innerHTML = backgrounds.map((name, idx) => `<div style="position:relative;flex:none">
+        <img src="/api/screensaver/backgrounds/${name}" alt="Background ${idx + 1}" loading="lazy" style="display:block;width:160px;height:100px;object-fit:cover;border-radius:6px">
+        <button class="btn" style="position:absolute;top:6px;right:6px" aria-label="Delete background ${idx + 1}" onclick="deleteBackground('${name}')">Delete</button>
+      </div>`).join('')
+    } catch (e) { fail(e.message) }
+  }
+
+  async function saverCall (method, path, message) {
+    try {
+      await apiFetch(method, '/api/screensaver/' + path)
+      toast(message)
+    } catch (e) { fail(e.message) }
+    loadScreensaver()
+  }
+
+  function deleteBackground (name) {
+    if (confirm('Delete this background?')) saverCall('DELETE', 'backgrounds/' + name, 'Deleted')
+  }
+
+  /** Any picture that this browser can read, as one that the kiosk can. Drawings (SVG) become as large as allowed. */
+  async function toPicture (file, maxWidth, maxHeight, type) {
+    const url = URL.createObjectURL(file)
+    try {
+      const img = new Image()
+      img.src = url
+      await img.decode().catch(() => { throw new Error(`${file.name}: this browser cannot read the picture`) })
+      const fit = Math.min(maxWidth / img.naturalWidth, maxHeight / img.naturalHeight)
+      const scale = file.type === 'image/svg+xml' ? fit : Math.min(fit, 1)
+      const canvas = document.createElement('canvas')
+      canvas.width = Math.max(Math.round(img.naturalWidth * scale), 1)
+      canvas.height = Math.max(Math.round(img.naturalHeight * scale), 1)
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height)
+      return await new Promise(resolve => canvas.toBlob(resolve, type, 0.88))
+    } finally { URL.revokeObjectURL(url) }
+  }
+
+  async function sendPicture (path, picture) {
+    const r = await fetch('/api/screensaver/' + path, { method: 'POST', body: picture })
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`)
+  }
+
+  async function uploadLogo (input) {
+    try {
+      await sendPicture('logo', await toPicture(input.files[0], 1200, 600, 'image/png'))
+      toast('Logo saved')
+    } catch (e) { fail(e.message) }
+    input.value = ''
+    loadScreensaver()
+  }
+
+  async function uploadBackgrounds (input) {
+    const files = [...input.files]
+    const problems = []
+    $('saver-add').disabled = true
+    for (const [idx, file] of files.entries()) {
+      $('saver-add').textContent = `Sending ${idx + 1} of ${files.length}…`
+      try { await sendPicture('backgrounds', await toPicture(file, 3840, 3840, 'image/jpeg')) } catch (e) { problems.push(e.message) }
+    }
+    $('saver-add').disabled = false
+    $('saver-add').textContent = 'Add pictures…'
+    input.value = ''
+    if (problems.length) fail(problems.join('. '))
+    else toast(files.length === 1 ? 'Background added' : `${files.length} backgrounds added`)
+    loadScreensaver()
   }
 
   async function saveAndRestart(settings) {
@@ -1600,6 +1693,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   showSection()
   refresh()
   loadNetwork()
+  loadScreensaver()
   loadSettings()
   loadKeyboard()
   loadApps()
@@ -1709,14 +1803,14 @@ def check_schedules(entries):
 
 
 # Changes of these need a restart of the kiosk; the times and the time server do not
-RESTART_KEYS = ('start_mode', 'start_url', 'start_app', 'start_page', 'reset_time', 'screensaver_enabled', 'screensaver_timeout')
+RESTART_KEYS = ('start_mode', 'start_url', 'start_app', 'start_page', 'reset_time', 'screensaver_enabled', 'screensaver_timeout', 'screensaver_interval')
 
 
 @app.route('/api/config', methods=['POST'])
 @require_auth
 def update_config():
     body = request.get_json(force=True, silent=True) or {}
-    for key, minimum in (('reset_time', 0), ('screensaver_timeout', 10)):
+    for key, minimum in (('reset_time', 0), ('screensaver_timeout', 10), ('screensaver_interval', 5)):
         if key in body and (type(body[key]) is not int or body[key] < minimum):
             return jsonify({'error': f'{key} must be a whole number of at least {minimum}'}), 400
     if not isinstance(body.get('screensaver_enabled', True), bool):
@@ -1724,7 +1818,7 @@ def update_config():
     if not isinstance(body.get('watchdog', True), bool):
         return jsonify({'error': 'watchdog must be a boolean'}), 400
     cfg = read_config()
-    changes = {key: body[key] for key in ('reset_time', 'screensaver_enabled', 'screensaver_timeout') if key in body}
+    changes = {key: body[key] for key in ('reset_time', 'screensaver_enabled', 'screensaver_timeout', 'screensaver_interval') if key in body}
     if 'watchdog' in body:
         changes['watchdog'] = body['watchdog']
     if 'mdns_name' in body:
@@ -1773,6 +1867,83 @@ def try_network():
 @require_auth
 def end_network_trial(action):
     return jsonify(json.loads(run_root_tool(NETWORK_TOOL, action)))
+
+
+# ── Pictures of the screensaver ───────────────────────────────────────────────
+# Files of their own, which the kiosk service looks at while it shows them: no restart needed
+
+def save_picture(path):
+    if (request.content_length or 0) > MAX_PICTURE_BYTES:
+        raise nodeapps.AppError('The picture is too large, 20 MB at most')
+    data = request.get_data()
+    if not nodeapps.picture_type(data):
+        raise nodeapps.AppError('Only PNG, JPEG and WebP pictures')
+    os.makedirs(nodeapps.SCREENSAVER_DIR, exist_ok=True)
+    with open(path + '.tmp', 'wb') as f:
+        f.write(data)
+    os.replace(path + '.tmp', path)
+
+
+def find_background(name):
+    if name not in nodeapps.screensaver_backgrounds():
+        raise nodeapps.AppError('This picture is not there any more')
+    return os.path.join(nodeapps.SCREENSAVER_DIR, name)
+
+
+def send_picture(path):
+    with open(path, 'rb') as f:
+        data = f.read()
+    return Response(data, mimetype=nodeapps.picture_type(data) or 'application/octet-stream',
+                    headers={'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-cache'})
+
+
+@app.route('/api/screensaver', methods=['GET'])
+@require_auth
+def get_screensaver():
+    try:
+        logo = 'own' if os.path.getsize(nodeapps.SCREENSAVER_LOGO) else 'none'
+    except OSError:
+        logo = 'standard'
+    return jsonify({'logo': logo, 'backgrounds': nodeapps.screensaver_backgrounds()})
+
+
+@app.route('/api/screensaver/logo', methods=['GET', 'POST'])
+@require_auth
+def screensaver_logo():
+    if request.method == 'POST':
+        save_picture(nodeapps.SCREENSAVER_LOGO)
+        return jsonify({'ok': True})
+    if not os.path.isfile(nodeapps.SCREENSAVER_LOGO):
+        raise nodeapps.AppError('There is no logo of your own')
+    return send_picture(nodeapps.SCREENSAVER_LOGO)
+
+
+@app.route('/api/screensaver/logo/<any(standard, none):choice>', methods=['POST'])
+@require_auth
+def choose_screensaver_logo(choice):
+    if choice == 'none':
+        os.makedirs(nodeapps.SCREENSAVER_DIR, exist_ok=True)
+        open(nodeapps.SCREENSAVER_LOGO, 'wb').close()
+    elif os.path.exists(nodeapps.SCREENSAVER_LOGO):
+        os.remove(nodeapps.SCREENSAVER_LOGO)
+    return jsonify({'ok': True})
+
+
+@app.route('/api/screensaver/backgrounds', methods=['POST'])
+@require_auth
+def add_screensaver_background():
+    save_picture(os.path.join(nodeapps.SCREENSAVER_DIR, f'background-{time.time_ns()}'))
+    return jsonify({'ok': True})
+
+
+@app.route('/api/screensaver/backgrounds/<name>', methods=['GET', 'DELETE'])
+@require_auth
+def screensaver_background(name):
+    path = find_background(name)
+    if request.method == 'DELETE':
+        os.remove(path)
+        return jsonify({'ok': True})
+    return send_picture(path)
 
 
 @app.route('/api/screen', methods=['GET'])

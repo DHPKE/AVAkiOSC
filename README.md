@@ -119,7 +119,7 @@ Protected by HTTP Basic Auth — default credentials: `admin` / `changeme`.
 | **Apps** | Upload Node.js apps and Node-RED flows, show them on the kiosk, see their log and data |
 | **Startup** | What loads at the start (a website or an app), and when the kiosk returns to it |
 | **Schedule** | Times at which the page is loaded again, time server |
-| **Display and input** | Mouse pointer, touch, keyboard, test picture |
+| **Display and input** | Mouse pointer, touch, keyboard, test picture. On the Linux kiosk also the screensaver: a clock with your own logo and full-screen backgrounds |
 | **Network** | Name and addresses to copy, IP settings (Linux; the desktop app needs NetworkManager for them) |
 | **System** | Device name, watchdog, always on top, restart. In the desktop app also start with the computer and quit |
 | **Commands** | All OSC, UDP and HTTP commands with your own values, ready to copy into a control system |

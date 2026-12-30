@@ -236,6 +236,12 @@ sudo journalctl -u avakiosc -f
 
 The service also logs to `/var/log/avakiosc/avakiosc.log` (rotated at 1 MB, three old files kept).
 
+### Screensaver
+
+A moving clock, which appears when nobody has used the kiosk for a while (**Display and input** in the web admin). It ends with the first touch, click or key, and the start page is there at once, because it was loaded below the clock. That first touch does nothing on the page.
+
+Upload a logo of your own, or show none, and add full-screen backgrounds, which take turns. The pictures are in `/opt/avakiosc/screensaver`; `--update` keeps them, `--uninstall` removes them.
+
 ### IP settings
 
 The web admin changes them under **Network**: DHCP, or an address, gateway and DNS server of your own (IPv4). It works with systemd-networkd (also below netplan, as on Armbian), NetworkManager (Raspberry Pi OS) and `/etc/network/interfaces`.
