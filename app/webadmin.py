@@ -10,9 +10,12 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 from functools import wraps
 from urllib.parse import urlparse
+from urllib.error import HTTPError
 from urllib.request import urlopen
+from xml.sax.saxutils import escape
 
 import yaml
 from flask import Flask, Request, Response, jsonify, request
@@ -21,6 +24,8 @@ from pythonosc.udp_client import SimpleUDPClient
 import nodeapps
 
 NTP_TOOL = '/usr/local/sbin/avakiosc-ntp'   # from setup-avakiosc.sh, the sudo rule allows it
+# from setup-avakiosc.sh, for avahi-daemon; the service user may write into them
+MDNS_FILES = {'osc': '/etc/avahi/services/avakiosc-osc.service', 'http': '/etc/avahi/services/avakiosc-admin.service'}
 CONFIG_FILE = os.environ.get('AVAKIOSC_CONFIG', '/etc/avakiosc/config.yaml')
 MAX_UPLOAD_BYTES = 1024 * 1024 * 1024  # Node.js app tarballs may ship node_modules
 
@@ -41,8 +46,8 @@ def read_config():
         return yaml.safe_load(f) or {}
 
 
-def write_config(cfg):
-    nodeapps.write_config(CONFIG_FILE, cfg)
+def change_config(changes):
+    return nodeapps.change_config(CONFIG_FILE, changes)
 
 
 def send_osc(command, *args):
@@ -66,6 +71,56 @@ def run_ntp_tool(*args):
     r = subprocess.run(['sudo', '-n', NTP_TOOL, *args], capture_output=True, text=True, timeout=30)
     if r.returncode:
         raise nodeapps.AppError((r.stderr or r.stdout).strip() or 'The clock could not be set')
+
+
+def mdns_service(kind, name, cfg):
+    """What avahi-daemon tells the network: the same as the desktop app"""
+    if kind == 'osc':
+        title, transport, port = f'AVAkiOSC ({name})', '_osc._udp', cfg.get('osc_port', 9000)
+        texts = [f"udp_text_port={cfg.get('udp_text_port', 9100)}", 'app=avakiosc', 'version=2']
+    else:
+        title, transport, port = f'AVAkiOSC Admin ({name})', '_http._tcp', cfg.get('web_port', 8080)
+        texts = ['path=/', 'app=avakiosc']
+    records = ''.join(f'<txt-record>{escape(text)}</txt-record>' for text in texts)
+    return ('<?xml version="1.0" standalone="no"?>\n<!DOCTYPE service-group SYSTEM "avahi-service.dtd">\n'
+            f'<service-group><name>{escape(title)}</name>'
+            f'<service><type>{transport}</type><port>{int(port)}</port>{records}</service></service-group>\n')
+
+
+def announce(cfg):
+    """Writes the name and ports for mDNS. avahi-daemon notices a changed file by itself."""
+    for kind, path in MDNS_FILES.items():
+        text = mdns_service(kind, cfg.get('mdns_name') or socket.gethostname(), cfg)
+        try:
+            with open(path, 'r+') as f:
+                if f.read() != text:
+                    f.seek(0)
+                    f.write(text)
+                    f.truncate()
+        except OSError as e:
+            print(f'mDNS: {e}', flush=True)
+
+
+def is_announced():
+    return os.path.exists('/run/avahi-daemon/socket') and all(os.path.exists(path) for path in MDNS_FILES.values())
+
+
+def answer_watchdog(cfg):
+    """systemd starts the WebAdmin again when it does not answer its own requests"""
+    bind = cfg.get('web_bind', '0.0.0.0')
+    address = f"http://{'127.0.0.1' if bind in ('0.0.0.0', '', None) else bind}:{cfg.get('web_port', 8080)}/"
+    while True:
+        try:
+            with urlopen(address, timeout=10):
+                pass
+            answers = True
+        except HTTPError:
+            answers = True   # it asks for the password
+        except OSError:
+            answers = False
+        if answers:
+            nodeapps.sd_notify('WATCHDOG=1')
+        time.sleep(15)
 
 
 def is_clock_synchronized():
@@ -547,7 +602,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       <div class="row"><label for="tog-hide-cursor">Hide the mouse pointer<small>On the screen of the kiosk</small></label><input type="checkbox" role="switch" class="switch" id="tog-hide-cursor" onchange="setInput('hide_cursor', this.checked)"></div>
       <div class="row"><label for="tog-disable-touch">Block touch<small>The page does not react to the touchscreen</small></label><input type="checkbox" role="switch" class="switch" id="tog-disable-touch" onchange="setInput('disable_touch', this.checked)"></div>
       <div class="row"><label for="tog-disable-keyboard">Block the keyboard<small>The page does not react to keys</small></label><input type="checkbox" role="switch" class="switch" id="tog-disable-keyboard" onchange="setInput('disable_keyboard', this.checked)"></div>
-      <div class="row"><label for="tog-test-mode">Test picture<small>Shows the name and IP addresses instead of the page</small></label><input type="checkbox" role="switch" class="switch" id="tog-test-mode" onchange="setTestMode(this.checked)"></div>
+      <div class="row"><label for="tog-test-mode">Test picture<small>Shows the name and IP addresses instead of the page</small></label><input type="checkbox" role="switch" class="switch" id="tog-test-mode" onchange="setSwitch('test_mode', 'Test picture', this.checked)"></div>
       <div class="row"><label for="tog-keyboard">On-screen keyboard<small><span id="kbd-label">Appears when somebody taps a text field</span></small></label><input type="checkbox" role="switch" class="switch" id="tog-keyboard" onchange="setKeyboard(this.checked)"></div>
     </div>
     <h3>Screensaver</h3>
@@ -569,9 +624,13 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   </section>
 
   <section data-page="system" hidden>
+    <div class="group">
+      <div class="row"><label for="cfg-mdns-name">Device name<small id="mdns-state">Shown to OSC apps that search the network (mDNS)</small></label><form class="control" onsubmit="saveName();return false"><input type="text" id="cfg-mdns-name" autocomplete="off"><button class="btn">Save</button></form></div>
+    </div>
     <h3>Keep the kiosk running</h3>
     <div class="group">
-      <div class="row"><span>Watchdog<small>The system starts AVAkiOSC again when it ends, and the browser when it crashes</small></span><span class="value" id="service-restarts">—</span></div>
+      <div class="row"><label for="tog-watchdog">Watchdog<small id="watchdog-text">Starts AVAkiOSC or the browser again when it hangs</small></label><input type="checkbox" role="switch" class="switch" id="tog-watchdog" onchange="setWatchdog(this.checked)"></div>
+      <div class="row"><label for="tog-always-on-top">Always on top<small id="on-top-text">Brings the page back in front if another window opens</small></label><input type="checkbox" role="switch" class="switch" id="tog-always-on-top" onchange="setSwitch('always_on_top', 'Always on top', this.checked)"></div>
     </div>
     <h3>AVAkiOSC</h3>
     <div class="group"><div class="actions">
@@ -750,6 +809,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     { group: 'Settings', cmd: 'hide_cursor', param: 'value', values: [1, 0], title: 'Hide the mouse pointer', text: '1 = hidden, 0 = visible.' },
     { group: 'Settings', cmd: 'disable_touch', param: 'value', values: [1, 0], title: 'Block touch', text: '1 = blocked, 0 = allowed.' },
     { group: 'Settings', cmd: 'disable_keyboard', param: 'value', values: [1, 0], title: 'Block the keyboard', text: '1 = blocked, 0 = allowed.' },
+    { group: 'Settings', cmd: 'always_on_top', param: 'value', values: [1, 0], title: 'Always on top', text: '1 = in front of all other windows, 0 = off.' },
     { group: 'Maintenance', cmd: 'restart_app', title: 'Restart AVAkiOSC', text: 'Closes it and starts it again.' },
     { group: 'Maintenance', cmd: 'sync_ntp', title: 'Set the clock', text: 'Asks the time server now.' }
   ]
@@ -757,20 +817,26 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   async function refresh() {
     try {
       const s = device = await apiFetch('GET', '/api/status')
-      $('hdr-hostname').textContent = s.hostname || ''
+      const name = s.hostname + (s.mdns ? '.local' : '') // only mDNS knows .local
+      $('hdr-hostname').textContent = name
       $('hdr-status').textContent = s.active ? 'Running' : 'Browser is closed'
       $('hdr-dot').className = 'dot' + (s.active ? ' active' : '')
 
-      $('addr-osc').textContent = `${s.hostname}:${s.osc_port}`
-      $('addr-udp').textContent = `${s.hostname}:${s.udp_text_port}`
-      $('addr-web').textContent = `http://${s.hostname}:${s.web_port}`
+      $('addr-osc').textContent = `${name}:${s.osc_port}`
+      $('addr-udp').textContent = `${name}:${s.udp_text_port}`
+      $('addr-web').textContent = `http://${name}:${s.web_port}`
       $('ip-list').textContent = (s.ip_addresses && s.ip_addresses.length) ? s.ip_addresses.join(', ') : '—'
 
-      $('mdns-hostname').textContent = s.hostname || '—'
+      $('mdns-hostname').textContent = name
       $('status-url').textContent = s.url || '—'
       $('status-home').textContent = s.home || '—'
       $('tog-test-mode').checked = !!s.test_mode
-      $('service-restarts').textContent = s.restarts == null ? 'on' : s.restarts ? `on · ${s.restarts} restarts so far` : 'on · no restart so far'
+      $('tog-watchdog').checked = !!s.watchdog
+      $('watchdog-text').textContent = 'Starts AVAkiOSC or the browser again when it hangs. After a crash they always start again' + (s.restarts ? `. Restarts so far: ${s.restarts}` : '')
+      $('tog-always-on-top').checked = !!s.always_on_top || !s.can_be_on_top
+      $('tog-always-on-top').disabled = !s.can_be_on_top
+      if (!s.can_be_on_top) $('on-top-text').textContent = 'There are no other windows on this device'
+      $('mdns-state').textContent = s.mdns ? 'Shown to OSC apps that search the network (mDNS)' : 'The network does not see it: avahi-daemon is not installed or not running'
       $('clock-state').textContent = 'Empty = the servers of the installation' + (s.clock_synchronized == null ? '' : s.clock_synchronized ? '. The clock is right' : '. The clock is not set yet')
       $('status-reset').textContent = s.reset_time > 0 ? `after ${s.reset_time} seconds` : 'never'
       const engine = s.browser_engine === 'wpe' ? 'WPE WebKit (DRM/KMS)' : 'Chromium'
@@ -793,6 +859,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       $('tog-disable-touch').checked    = !!c.disable_touch
       $('tog-disable-keyboard').checked = !!c.disable_keyboard
       $('cfg-ntp').value = c.ntp_server || ''
+      $('cfg-mdns-name').value = c.mdns_name || ''
       renderSchedules(c.reload_schedules || [])
       $('cfg-screensaver-enabled').checked = c.screensaver_enabled !== false
       $('cfg-screensaver-timeout').value = c.screensaver_timeout != null ? c.screensaver_timeout : 120
@@ -929,12 +996,28 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     loadSettings()
   }
 
-  async function setTestMode(value) {
+  async function setSwitch(name, label, value) {
     try {
-      await apiFetch('POST', '/api/command', { cmd: 'test_mode', params: { value: value ? 1 : 0 } })
-      toast(value ? 'Test picture: on' : 'Test picture: off')
+      await apiFetch('POST', '/api/command', { cmd: name, params: { value: value ? 1 : 0 } })
+      toast(label + (value ? ': on' : ': off'))
     } catch (e) { fail(e.message) }
     setTimeout(refresh, 1000)
+  }
+
+  async function setWatchdog(value) {
+    try {
+      await apiFetch('POST', '/api/config', { watchdog: value })
+      toast(value ? 'Watchdog: on' : 'Watchdog: off')
+    } catch (e) { fail(e.message) }
+    refresh()
+  }
+
+  async function saveName() {
+    try {
+      await apiFetch('POST', '/api/config', { mdns_name: $('cfg-mdns-name').value.trim() })
+      toast('Name saved')
+    } catch (e) { fail('Save failed: ' + e.message) }
+    loadSettings()
   }
 
   async function confirmRestart() {
@@ -1390,6 +1473,10 @@ def status():
     safe['home'] = nodeapps.home_url(cfg)
     safe['url'] = get_shown_url(cfg) if safe['active'] else None
     safe['restarts'] = get_service_restarts()
+    safe['mdns'] = is_announced()
+    safe['mdns_name'] = cfg.get('mdns_name') or safe['hostname']
+    safe['watchdog'] = cfg.get('watchdog', True)
+    safe['can_be_on_top'] = has_x11(cfg)
     safe['clock_synchronized'] = is_clock_synchronized()
     return jsonify(safe)
 
@@ -1424,7 +1511,7 @@ def command():
 
 
 def set_home(cfg, body, force=False):
-    """Changes what loads at the start. An app has to have a page, and starts at boot from now on."""
+    """Returns the settings for what loads at the start. An app has to have a page, and starts at boot from now on."""
     home = {key: body.get(key, cfg.get(key, default))
             for key, default in (('start_mode', 'website'), ('start_app', ''), ('start_url', ''))}
     if home['start_mode'] not in ('website', 'app'):
@@ -1446,7 +1533,7 @@ def set_home(cfg, body, force=False):
                 nodeapps.start(name)
             except nodeapps.AppError:
                 pass  # still being installed, starts afterwards
-    cfg.update(home)
+    return home
 
 
 def check_schedules(entries):
@@ -1478,22 +1565,31 @@ def update_config():
             return jsonify({'error': f'{key} must be a whole number of at least {minimum}'}), 400
     if not isinstance(body.get('screensaver_enabled', True), bool):
         return jsonify({'error': 'screensaver_enabled must be a boolean'}), 400
+    if not isinstance(body.get('watchdog', True), bool):
+        return jsonify({'error': 'watchdog must be a boolean'}), 400
     cfg = read_config()
+    changes = {key: body[key] for key in ('reset_time', 'screensaver_enabled', 'screensaver_timeout') if key in body}
+    if 'watchdog' in body:
+        changes['watchdog'] = body['watchdog']
+    if 'mdns_name' in body:
+        name = str(body['mdns_name'] or '').strip()
+        if len(name.encode()) > 40 or not name.isprintable():   # 63 bytes with the text around it
+            return jsonify({'error': 'The name is too long, or has characters that cannot be shown'}), 400
+        changes['mdns_name'] = name
     if 'reload_schedules' in body:
-        cfg['reload_schedules'] = check_schedules(body['reload_schedules'])
+        changes['reload_schedules'] = check_schedules(body['reload_schedules'])
     if 'ntp_server' in body and str(body['ntp_server'] or '').strip() != (cfg.get('ntp_server') or ''):
         server = str(body['ntp_server'] or '').strip()
         if server and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.:-]{0,252}', server):
             return jsonify({'error': 'The time server must be a name or an IP address'}), 400
         run_ntp_tool('set', server)
-        cfg['ntp_server'] = server
+        changes['ntp_server'] = server
     needs_restart = any(key in body for key in RESTART_KEYS)
     if needs_restart:
-        set_home(cfg, body)
-    for key in ('reset_time', 'screensaver_enabled', 'screensaver_timeout'):
-        if key in body:
-            cfg[key] = body[key]
-    write_config(cfg)
+        changes.update(set_home(cfg, body))
+    cfg = change_config(changes)
+    if 'mdns_name' in body:
+        announce(cfg)
     if needs_restart:
         restart_avakiosc_service()
     return jsonify({'ok': True})
@@ -1517,8 +1613,7 @@ def set_screen():
     if rotation not in VALID_ROTATIONS:
         return jsonify({'error': f'rotation must be one of {sorted(VALID_ROTATIONS)}'}), 400
     cfg = read_config()
-    cfg['screen_rotation'] = rotation
-    write_config(cfg)
+    change_config({'screen_rotation': rotation})
     if not has_x11(cfg):
         # WPE and Cage get the rotation when the browser is launched: restart it
         restart_avakiosc_service()
@@ -1531,7 +1626,7 @@ def set_screen():
 
 
 INPUT_OPTIONS = ('hide_cursor', 'disable_touch', 'disable_keyboard')
-SWITCHES = (*INPUT_OPTIONS, 'test_mode')
+SWITCHES = (*INPUT_OPTIONS, 'test_mode', 'always_on_top')
 
 
 @app.route('/api/input', methods=['POST'])
@@ -1542,9 +1637,7 @@ def set_input():
     changes = {key: body[key] for key in INPUT_OPTIONS if key in body}
     if not changes or not all(isinstance(value, bool) for value in changes.values()):
         return jsonify({'error': f'send true or false for one of {", ".join(INPUT_OPTIONS)}'}), 400
-    cfg = read_config()
-    cfg.update(changes)
-    write_config(cfg)
+    change_config(changes)
     for key, value in changes.items():
         send_osc(key, int(value))
     return jsonify({'ok': True})
@@ -1571,8 +1664,7 @@ def set_keyboard():
     cfg = read_config()
     if not has_keyboard(cfg):
         return jsonify({'error': 'The on-screen keyboard is not installed on this device'}), 400
-    cfg['virtual_keyboard'] = enabled
-    write_config(cfg)
+    change_config({'virtual_keyboard': enabled})
     if enabled:
         start_onboard()
     else:
@@ -1628,9 +1720,7 @@ def apps_set_enabled():
     enabled = body.get('enabled')
     if not isinstance(enabled, bool):
         return jsonify({'error': 'enabled must be a boolean'}), 400
-    cfg = read_config()
-    cfg['node_apps_enabled'] = enabled
-    write_config(cfg)
+    change_config({'node_apps_enabled': enabled})
     nodeapps.apply_enabled(enabled)
     return jsonify({'ok': True})
 
@@ -1678,9 +1768,7 @@ def apps_action(name, action):
     elif action == 'show':
         send_osc('goto', nodeapps.url(name))
     elif action == 'home':
-        cfg = read_config()
-        set_home(cfg, {'start_mode': 'app', 'start_app': name}, force=True)
-        write_config(cfg)
+        change_config(set_home(read_config(), {'start_mode': 'app', 'start_app': name}, force=True))
         restart_avakiosc_service()
     else:
         return jsonify({'error': f'Unknown action: {action}'}), 400
@@ -1708,4 +1796,6 @@ def apps_log(name):
 
 if __name__ == '__main__':
     cfg = read_config()
+    announce(cfg)
+    threading.Thread(target=answer_watchdog, args=(cfg,), daemon=True).start()
     app.run(host=cfg.get('web_bind', '0.0.0.0'), port=cfg.get('web_port', 8080))

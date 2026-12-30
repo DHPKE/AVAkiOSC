@@ -1,5 +1,5 @@
 """Pointer, touch, keyboard and Cage settings of the Linux kiosk: python3 test/kiosk_input_test.py"""
-import os, sys, tempfile, time, types, unittest
+import importlib.util, os, sys, tempfile, threading, time, types, unittest
 from unittest import mock
 
 for name in ('pythonosc', 'pythonosc.dispatcher', 'pythonosc.osc_server', 'pychrome', 'websocket', 'nodeapps'):
@@ -170,17 +170,94 @@ class Commands(unittest.TestCase):
             self.assertIs(bool(avk.schedule_is_due(entry, monday)), want, entry)
 
 
+class Watchdog(unittest.TestCase):
+    def setUp(self):
+        avk.state['config'] = dict(avk.DEFAULT_CONFIG)
+        avk.state.update(running=True, page_hangs=0, wanted_url='http://a/', on_test_picture=False, on_screensaver=False, chrome_tab=mock.MagicMock())
+
+    def pings(self, stalled, **config):
+        avk.state['config'].update(config)
+        avk.state['alive'] = time.monotonic() - stalled
+        with mock.patch.object(avk.nodeapps, 'sd_notify') as notify, mock.patch.object(avk.threading, 'Thread') as thread, \
+                mock.patch.object(avk.time, 'sleep', side_effect=lambda s: avk.state.update(running=False)):
+            avk.init_watchdog_thread()
+            thread.call_args.kwargs['target']()
+        avk.state['running'] = True
+        return notify.called
+
+    def test_reports_only_while_it_gets_on(self):
+        self.assertTrue(self.pings(0))
+        self.assertFalse(self.pings(avk.HANG_SECONDS + 1))
+        self.assertTrue(self.pings(avk.HANG_SECONDS + 1, watchdog=False))   # switched off: never ended
+
+    def check(self, times):
+        with mock.patch.object(avk, '_terminate_browser') as end, mock.patch.object(avk, '_launch_browser') as start:
+            for _ in range(times):
+                avk.restart_hung_page()
+        return end.call_count, [c.args[0] for c in start.call_args_list]
+
+    def test_page_that_hangs(self):
+        self.assertEqual(self.check(20), (0, []))
+        avk.state['chrome_tab'].call_method.side_effect = TimeoutError
+        self.assertEqual(self.check(avk.PAGE_HANGS - 1), (0, []))
+        self.assertEqual(self.check(1), (1, ['http://a/']))
+        avk.state['config']['watchdog'] = False
+        self.assertEqual(self.check(20), (0, []))
+
+    def test_page_that_crashed(self):
+        avk.on_page_crash()
+        self.assertEqual(self.check(1), (1, ['http://a/']))
+
+
+class OnTop(unittest.TestCase):
+    def activated(self, *classes, on=True):
+        """classes: from the back to the front"""
+        avk.state['config'] = {'always_on_top': on}
+        avk.state['chrome_tab'] = mock.MagicMock()
+        def prop(name, *window):
+            return ', '.join(f'0x{i}' for i in range(len(classes))) if name != 'WM_CLASS' else classes[int(window[1], 16)]
+        with mock.patch.object(avk, 'x_property', prop), mock.patch.object(avk.subprocess, 'run') as run:
+            avk.keep_on_top()
+        return [c.args[0][2] for c in run.call_args_list]
+
+    def test_only_when_something_else_is_in_front(self):
+        self.assertEqual(self.activated('"xterm"', '"chromium", "Chromium"'), [])
+        self.assertEqual(self.activated('"chromium", "Chromium"', '"xterm"'), ['0x0'])
+        self.assertEqual(self.activated('"chromium", "Chromium"', '"onboard", "Onboard"'), [])
+        self.assertEqual(self.activated('"xterm"'), [])
+        self.assertEqual(self.activated('"chromium", "Chromium"', '"xterm"', on=False), [])
+
+
 class Settings(unittest.TestCase):
-    def test_only_a_change_is_written(self):
-        path = os.path.join(tempfile.mkdtemp(), 'config.yaml')
-        with open(path, 'w') as f:
+    def setUp(self):
+        self.path = os.path.join(tempfile.mkdtemp(), 'config.yaml')
+        with open(self.path, 'w') as f:
             f.write('web_pass: geheim\nreset_time: 60\n')
-        with mock.patch.dict(os.environ, AVAKIOSC_CONFIG=path), mock.patch.object(avk.nodeapps, 'write_config') as write:
+        spec = importlib.util.spec_from_file_location('real_nodeapps', os.path.join(os.path.dirname(avk.__file__), 'nodeapps.py'))
+        self.apps = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.apps)
+
+    def read(self):
+        with open(self.path) as f:
+            return avk.yaml.safe_load(f)
+
+    def test_only_a_change_is_written(self):
+        with mock.patch.dict(os.environ, AVAKIOSC_CONFIG=self.path), mock.patch.object(avk, 'nodeapps', self.apps):
+            before = os.stat(self.path).st_ino
             avk.save_setting('reset_time', 60)
             avk.save_setting('test_mode', False)   # what it is without the setting
-            write.assert_not_called()
+            self.assertEqual(os.stat(self.path).st_ino, before)
             avk.save_setting('test_mode', True)
-            write.assert_called_once_with(path, {'web_pass': 'geheim', 'reset_time': 60, 'test_mode': True})
+        self.assertEqual(self.read(), {'web_pass': 'geheim', 'reset_time': 60, 'test_mode': True})
+
+    def test_both_services_at_the_same_time(self):
+        def change(key):
+            for i in range(60):
+                self.apps.change_config(self.path, {key: i})
+        threads = [threading.Thread(target=change, args=(key,)) for key in 'abcd']
+        for thread in threads: thread.start()
+        for thread in threads: thread.join()
+        self.assertEqual(self.read(), {'web_pass': 'geheim', 'reset_time': 60, 'a': 59, 'b': 59, 'c': 59, 'd': 59})
 
 
 class Cage(unittest.TestCase):

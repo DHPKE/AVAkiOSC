@@ -12,6 +12,9 @@ WorkingDirectory=/opt/avakiosc/app
 ExecStart=/bin/sh -c 'export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; exec /opt/avakiosc/venv/bin/python /opt/avakiosc/app/webadmin.py'
 Restart=always
 RestartSec=2
+# ended and started again when it hangs: it reports every few seconds (sd_notify)
+WatchdogSec=60
+WatchdogSignal=SIGKILL
 
 [Install]
 WantedBy=multi-user.target

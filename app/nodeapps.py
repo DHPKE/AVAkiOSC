@@ -19,6 +19,7 @@ A tarball that ships node_modules is used as-is after `npm rebuild` (native addo
 .bin links for this machine). A failed update puts the previous version back.
 """
 
+import fcntl
 import json
 import os
 import re
@@ -816,6 +817,19 @@ def set_page(name, page):
     _write_meta(name, meta)
 
 
+def sd_notify(message):
+    """Tells systemd something about this service, such as WATCHDOG=1: "still working" (see WatchdogSec= in the unit)"""
+    address = os.environ.get('NOTIFY_SOCKET')
+    if not address:
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect('\0' + address[1:] if address.startswith('@') else address)
+            s.sendall(message.encode())
+    except OSError:
+        pass
+
+
 def write_config(path, cfg):
     """Replaces the settings in one step, so that a power cut cannot leave half of them. They hold
     the password: readable for the service user only."""
@@ -837,6 +851,23 @@ def write_config(path, cfg):
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
+
+
+def change_config(path, changes, defaults=None):
+    """Changes these settings and leaves all others as they are in the file at this moment. The kiosk
+    service and the WebAdmin both use it, one after the other: neither may write back an old value."""
+    path = os.path.realpath(path)
+    lock = os.open(os.path.dirname(path), os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(path) as f:
+            cfg = yaml.safe_load(f) or {}
+        if any(cfg.get(key, (defaults or {}).get(key)) != value for key, value in changes.items()):
+            cfg.update(changes)
+            write_config(path, cfg)
+        return cfg
+    finally:
+        os.close(lock)
 
 
 def _app_data(action, name, text='', run_file=''):

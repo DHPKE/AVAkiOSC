@@ -544,6 +544,31 @@ SUDO
   visudo -cf "/etc/sudoers.d/${KIOSK_USER}-limited" >/dev/null
 }
 
+setup_mdns() {  # the kiosk by its name (name.local), and its OSC port for apps that search the network; also run by --update
+  local f
+  if ! command -v avahi-daemon >/dev/null 2>&1; then
+    log_step "mDNS (avahi-daemon)"
+    installed_pkgs > "$STATE_DIR/pkgs-mdns-before" 2>/dev/null || true
+    [ -n "$(find /var/lib/apt/lists -maxdepth 1 -name '*Packages*' 2>/dev/null | head -n 1)" ] || apt-get update -qq || true
+    if ! apt_install avahi-daemon; then
+      echo "WARNING: avahi-daemon could not be installed: the network does not see the name of this kiosk." >&2
+    elif [ -f "$STATE_DIR/pkgs-added" ]; then
+      installed_pkgs | LC_ALL=C comm -13 "$STATE_DIR/pkgs-mdns-before" - >> "$STATE_DIR/pkgs-added"
+    fi
+    rm -f "$STATE_DIR/pkgs-mdns-before"
+  fi
+  # The web admin writes the name and ports into these
+  for f in osc admin; do
+    if [ -f "/etc/avahi/services/avakiosc-$f.service" ]; then continue; fi
+    put "/etc/avahi/services/avakiosc-$f.service" 0644 "${KIOSK_USER}:${KIOSK_USER}" <<MDNS
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group><name>AVAkiOSC $f</name><service><type>_avakiosc-$f._tcp</type><port>9</port></service></service-group>
+MDNS
+  done
+  systemctl enable --now avahi-daemon.service >/dev/null 2>&1 || true
+}
+
 setup_console() {  # nothing but the page on the screen, and the right to silence input devices; also run by --update
   local f home
   home="$(getent passwd "${KIOSK_USER}" | cut -d: -f6)"
@@ -908,6 +933,7 @@ do_install() {
   apt_install ${BASE_PACKAGES}
   if [ "${APPLIANCE}" != yes ]; then configure_system; fi
   setup_user
+  setup_mdns
   setup_app
 
   # Browser: try the candidates from the hardware check in order. With a monitor connected, a
@@ -987,6 +1013,7 @@ do_update() {
   fi
   if [ -d "$STATE_DIR" ]; then save_installer_copy; fi
   setup_root_actions
+  setup_mdns
   setup_console
   for f in /etc/chromium/policies/managed /etc/opt/chrome/policies/managed; do
     if [ -f "$f/avakiosc_policies.json" ]; then quiet_policies "$f"; fi

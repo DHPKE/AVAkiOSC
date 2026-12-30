@@ -121,12 +121,12 @@ Protected by HTTP Basic Auth — default credentials: `admin` / `changeme`.
 | **Schedule** | Times at which the page is loaded again, time server |
 | **Display and input** | Mouse pointer, touch, keyboard, test picture |
 | **Network** | Name and addresses to copy, IP settings (desktop app on Linux with NetworkManager) |
-| **System** | Watchdog and restart. In the desktop app also the device name, start with the computer, always on top, quit |
+| **System** | Device name, watchdog, always on top, restart. In the desktop app also start with the computer and quit |
 | **Commands** | All OSC, UDP and HTTP commands with your own values, ready to copy into a control system |
 
 ### Watchdog
 
-The desktop app starts a small second process, which starts AVAkiOSC again when it crashes, or when it does not respond for two minutes. If it keeps crashing, the pause before the next start grows up to a minute. To end AVAkiOSC, use **Quit** on the **System** page: a program that is ended in the task manager comes back. Switch the watchdog off there, or with `watchdog: false` in the configuration. It does not run with `--no-kiosk`. On the Debian kiosk, systemd does the same.
+The desktop app starts a small second process, which starts AVAkiOSC again when it crashes, or when it does not respond for two minutes. If it keeps crashing, the pause before the next start grows up to a minute. To end AVAkiOSC, use **Quit** on the **System** page: a program that is ended in the task manager comes back. Switch the watchdog off there, or with `watchdog: false` in the configuration. It does not run with `--no-kiosk`. On the Debian kiosk, systemd does the same, and a page that crashes, or hangs for more than a minute, is loaded in a new browser.
 
 ---
 
@@ -180,7 +180,8 @@ Default port: **9000 UDP**
 | `/status` | — | Log current status to console |
 | `/test_mode` | `int` 1 or 0 | Test picture with the name and IP addresses |
 | `/hide_cursor`, `/disable_touch`, `/disable_keyboard` | `int` 1 or 0 | Hide the mouse pointer, block touch or the keyboard |
-| `/always_on_top`, `/launch_at_login` | `int` 1 or 0 | The settings of the same name (desktop app only: the Debian kiosk is always in front, and starts with the computer) |
+| `/always_on_top` | `int` 1 or 0 | Bring the page back in front when another window opens |
+| `/launch_at_login` | `int` 1 or 0 | Start with the computer (desktop app only: the Debian kiosk always does) |
 | `/restart_app` | — | Restart AVAkiOSC |
 | `/sync_ntp` | — | Set the clock from the time server |
 

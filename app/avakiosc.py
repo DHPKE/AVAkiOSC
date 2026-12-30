@@ -50,6 +50,8 @@ state = {
     'test_picture': None,         # its address, which has the name and the IP addresses in it
     'before_test': None,          # the page that comes back after it
     'on_screensaver': False,      # the screensaver is the page shown (a remote goto can leave it)
+    'alive': time.monotonic(),    # the last time the browser monitor, or a start of the browser, got on
+    'page_hangs': 0,              # so many times in a row the page did not answer
     'browser_lock': threading.RLock(),   # launch / terminate / crash restart, one at a time
 }
 
@@ -61,7 +63,7 @@ DEFAULT_CONFIG = {
     'chrome_cmd_template': "chromium --no-first-run --disable-infobars --kiosk --start-maximized --remote-debugging-port={debug} '{url}'",
     'screensaver_enabled': True, 'screensaver_timeout': 120,
     'hide_cursor': False, 'disable_touch': False, 'disable_keyboard': False, 'suppress_dialogs': True,
-    'test_mode': False, 'reload_schedules': [], 'ntp_server': ''
+    'test_mode': False, 'reload_schedules': [], 'ntp_server': '', 'always_on_top': False, 'watchdog': True
 }
 
 
@@ -87,10 +89,7 @@ def save_setting(name, value):
     """Keeps a setting that came as a command, also after a restart. The WebAdmin saves its own first."""
     state['config'][name] = value
     try:
-        with open(config_path()) as f:
-            config = yaml.safe_load(f)
-        if isinstance(config, dict) and config.get(name, DEFAULT_CONFIG.get(name)) != value:
-            nodeapps.write_config(config_path(), {**config, name: value})
+        nodeapps.change_config(config_path(), {name: value}, DEFAULT_CONFIG)
     except (OSError, yaml.YAMLError) as e:
         logger.error(f"Save {name}: {e}")
 
@@ -98,6 +97,28 @@ def save_setting(name, value):
 def is_on(value):
     """The value of a switch, from OSC, UDP or HTTP"""
     return str(value).strip().lower() in ('1', 'true', 'on', 'yes', '1.0')
+
+
+# ── Watchdog ──────────────────────────────────────────────────────────────────
+
+HANG_SECONDS = 90   # together with WatchdogSec= of the unit two minutes
+PAGE_HANGS = 6      # checks in a row, each of which waits 5 s for an answer and comes 5 s after the last
+
+
+def alive():
+    """Called by everything that may take long, as long as it gets on"""
+    state['alive'] = time.monotonic()
+
+
+def init_watchdog_thread():
+    """systemd starts this service again when it hears nothing for WatchdogSec="""
+    def loop():
+        while state['running']:
+            if not state['config'].get('watchdog', True) or time.monotonic() - state['alive'] < HANG_SECONDS:
+                nodeapps.sd_notify('WATCHDOG=1')
+            time.sleep(5)
+
+    threading.Thread(target=loop, daemon=True).start()
 
 
 def validate_client_ip(ip):
@@ -128,6 +149,7 @@ def wait_for_local_url(url, timeout=60):
         return True
     deadline = time.monotonic() + timeout
     while state['running'] and time.monotonic() < deadline:
+        alive()
         try:
             if parsed.scheme == 'https':
                 socket.create_connection((host, port), timeout=1).close()
@@ -193,6 +215,7 @@ def wait_for_wayland(timeout=60):
     sock = os.path.join(env['XDG_RUNTIME_DIR'], env['WAYLAND_DISPLAY'])
     deadline = time.monotonic() + timeout
     while state['running'] and time.monotonic() < deadline:
+        alive()
         try:
             with socket.socket(socket.AF_UNIX) as s:   # the file alone can be left over from a crash
                 s.connect(sock)
@@ -209,6 +232,7 @@ def wait_for_x(timeout=60):
     sock = f'/tmp/.X11-unix/X{display}'
     deadline = time.monotonic() + timeout
     while state['running'] and time.monotonic() < deadline:
+        alive()
         if os.path.exists(sock):
             return
         time.sleep(1)
@@ -240,7 +264,7 @@ def test_picture_url():
         'h1{font-size:10vw;line-height:1.1;word-break:break-all;padding:0 4vw}'
         'p{font:3vw monospace;color:#9ca3af}time{position:fixed;bottom:4vh;font:4vw monospace;color:#34d399}'
         '</style>'
-        f'<h1>{html.escape(socket.gethostname())}</h1>{rows}<time></time>'
+        f'<h1>{html.escape(state["config"].get("mdns_name") or socket.gethostname())}</h1>{rows}<time></time>'
         '<script>setInterval(()=>{document.querySelector("time").textContent=new Date().toTimeString().slice(0,8)},500)</script>'
     )
     return 'data:text/html;charset=utf-8,' + quote(page)
@@ -337,6 +361,7 @@ def _launch_browser(target_url=None):
     # 3 s on slow ARM boards: keep trying, otherwise every OSC/WebAdmin command is ignored.
     deadline = time.monotonic() + state['config'].get('devtools_wait', 60)
     while True:
+        alive()
         try:
             _connect_devtools()
             logger.info("Chrome connected")
@@ -400,11 +425,18 @@ def close_extra_window(tab, target):
         logger.warning(f"Extra window: {e}")
 
 
+def on_page_crash():
+    logger.warning("The page crashed")
+    state['page_hangs'] = PAGE_HANGS   # the browser monitor starts the browser again
+
+
 def prepare_tab(tab):
     state['cursor_script_id'] = None   # belongs to the connection before
+    tab.set_listener('Inspector.targetCrashed', lambda **event: on_page_crash())
     if state['config'].get('suppress_dialogs', True):
         tab.set_listener('Page.javascriptDialogOpening', lambda **event: close_dialog(tab, event.get('type')))
         tab.set_listener('Target.targetCreated', lambda **event: close_extra_window(tab, event.get('targetInfo', {})))
+    tab.call_method('Inspector.enable', _timeout=5)
     tab.call_method('Page.enable', _timeout=5)
     tab.call_method('Target.setDiscoverTargets', _timeout=5, discover=True)
     apply_cursor(tab)
@@ -492,6 +524,7 @@ def wait_for_session_bus(timeout=60):
     bus = user_session_env()['DBUS_SESSION_BUS_ADDRESS'].split('=', 1)[1]
     deadline = time.monotonic() + timeout
     while state['running'] and time.monotonic() < deadline:
+        alive()
         if os.path.exists(bus):
             return
         time.sleep(1)
@@ -515,6 +548,7 @@ def launch_wpe(url):
         out.close()
     # cog is ready once it answers on D-Bus
     for _ in range(30):
+        alive()
         if state['chrome_process'].poll() is not None:
             # left in place: the browser monitor starts it again
             logger.error(f"cog exited with code {state['chrome_process'].returncode} (output: {log_path})")
@@ -585,6 +619,55 @@ def recover_error_page():
                 tab.call_method('Page.navigate', _timeout=5, url=url)
 
 
+def restart_hung_page():
+    """A page that hangs answers nothing any more, and one that crashed never comes back by itself"""
+    with state['browser_lock']:
+        tab = state['chrome_tab']
+        if not tab or not state['config'].get('watchdog', True):
+            state['page_hangs'] = 0
+            return
+        if state['page_hangs'] < PAGE_HANGS:
+            try:
+                tab.call_method('Runtime.evaluate', _timeout=5, expression='1')
+                state['page_hangs'] = 0
+            except Exception:
+                state['page_hangs'] += 1
+        if state['page_hangs'] < PAGE_HANGS:
+            return
+        state['page_hangs'] = 0
+        url = None if state['on_test_picture'] or state['on_screensaver'] else state['wanted_url']
+        logger.warning("The page does not respond, starting the browser again")
+        _terminate_browser()
+        _launch_browser(url)
+
+
+# ── Always on top ─────────────────────────────────────────────────────────────
+
+def x_property(name, *window):
+    out = subprocess.check_output(['xprop', *window, name], text=True, timeout=3, stderr=subprocess.DEVNULL)
+    return out.partition('#')[2] or out.partition('=')[2]
+
+
+def keep_on_top():
+    """Puts the browser in front again when another window is. The on-screen keyboard may be there.
+    Only for X: with Cage and WPE there is nothing but the page."""
+    if not state['config'].get('always_on_top') or not browser_ready() or browser_engine() == 'wpe' or on_wayland():
+        return
+    windows = [w.strip() for w in x_property('_NET_CLIENT_LIST_STACKING', '-root').split(',') if w.strip()]
+    browser = None
+    in_front = []
+    for window in reversed(windows):   # the first is at the back
+        kind = x_property('WM_CLASS', '-id', window).lower()
+        if 'chrom' in kind:
+            browser = window
+            break
+        if 'onboard' not in kind:
+            in_front.append(kind.strip())
+    if browser and in_front:
+        logger.info(f"Back in front of {', '.join(in_front)}")
+        subprocess.run(['xdotool', 'windowactivate', browser], check=True, timeout=3, stderr=subprocess.DEVNULL)
+
+
 def cap_wpe_log():
     """cog can run for months: don't let its output fill the disk"""
     path = os.path.expanduser(WPE_LOG)
@@ -600,12 +683,15 @@ def init_browser_monitor_thread():
     def monitor_loop():
         while state['running']:
             time.sleep(5)
+            alive()
             try:
                 if browser_engine() == 'wpe':
                     cap_wpe_log()
                 apply_input_blocks()
                 check_browser()
                 if browser_engine() != 'wpe':
+                    restart_hung_page()
+                    keep_on_top()
                     recover_error_page()
                 refresh_test_picture()
             except Exception as e:
@@ -899,10 +985,12 @@ def schedule_is_due(entry, now):
 
 
 def read_schedules():
-    """From the file, because the WebAdmin changes them without a restart"""
+    """From the file, because the WebAdmin changes them without a restart, like the name and the watchdog"""
     try:
         with open(config_path()) as f:
-            state['config']['reload_schedules'] = (yaml.safe_load(f) or {}).get('reload_schedules') or []
+            saved = yaml.safe_load(f) or {}
+        state['config'].update(reload_schedules=saved.get('reload_schedules') or [], mdns_name=saved.get('mdns_name'),
+                               watchdog=saved.get('watchdog', True))
     except (OSError, yaml.YAMLError, AttributeError) as e:
         logger.error(f"Schedule: {e}")
     return state['config'].get('reload_schedules') or []
@@ -954,7 +1042,7 @@ def run_as_root(*command):
     def run():
         try:
             r = subprocess.run(['sudo', '-n', *command], capture_output=True, text=True, timeout=60)
-            if r.returncode:
+            if r.returncode and state['running']:   # a restart also ends the command that asked for it
                 logger.error(f"{command[0]}: {(r.stderr or r.stdout).strip()}")
         except (OSError, subprocess.SubprocessError) as e:
             logger.error(f"{command[0]}: {e}")
@@ -995,6 +1083,8 @@ def dispatch_command(cmd_name, cmd_params):
         purge_browser_data()
     elif cmd_name == 'status':
         logger.info(f"Status: {query_status()}")
+    elif cmd_name == 'always_on_top':
+        save_setting('always_on_top', is_on(cmd_params.get('value', 1)))
     elif cmd_name in ('hide_cursor', 'disable_touch', 'disable_keyboard'):
         set_input_option(cmd_name, cmd_params.get('value', 1))
     elif cmd_name == 'set_reset_time':
@@ -1014,7 +1104,7 @@ class KioskOSCServer(ThreadingOSCUDPServer):
         return super().verify_request(request, client_address)
 
 
-SWITCHES = ('hide_cursor', 'disable_touch', 'disable_keyboard', 'test_mode')
+SWITCHES = ('hide_cursor', 'disable_touch', 'disable_keyboard', 'test_mode', 'always_on_top')
 
 
 def init_osc_protocol():
@@ -1103,6 +1193,7 @@ def handle_signal(signum, frame):
 def main():
     """Main entry point"""
     read_yaml_config(config_path())
+    init_watchdog_thread()
     
     apply_input_blocks()
     init_osc_protocol()
