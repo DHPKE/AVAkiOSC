@@ -615,6 +615,15 @@ describe('apps', { concurrency: 6 }, () => {
     assert.notEqual(chosen, port)
   })
 
+  test('leaves the port of a package to a program that only listens on this computer', async () => {
+    const server = http.createServer().listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const { port } = server.address()
+    const chosen = await createManager().pickPort('demo', undefined, undefined, port)
+    server.close()
+    assert.notEqual(chosen, port)
+  })
+
   test('both web admins have the same look and shared script', () => {
     const [desktop, debian] = ['../electron/webadmin/index.html', '../app/webadmin.py'].map((file) => {
       const text = fs.readFileSync(path.join(__dirname, file), 'utf8').replaceAll('\r', '')

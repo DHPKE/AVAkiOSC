@@ -597,8 +597,9 @@ function toName (text) {
 }
 
 async function isFree (port) {
-  // Windows lets a program listen on all addresses while another one has the port on 0.0.0.0, and that one gets the requests
-  for (const host of ['0.0.0.0', undefined]) {
+  // Windows lets a program listen on all addresses while another one has the port on 0.0.0.0 or 127.0.0.1, and that one
+  // gets the requests
+  for (const host of ['127.0.0.1', '0.0.0.0', undefined]) {
     const isHostFree = await new Promise((resolve) => {
       const server = net.createServer()
       server.once('error', () => resolve(false))
