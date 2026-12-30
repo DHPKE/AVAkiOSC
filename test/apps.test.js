@@ -8,7 +8,7 @@ const http = require('http')
 const os = require('os')
 const path = require('path')
 const { after, describe, test } = require('node:test')
-const { crc32 } = require('zlib')
+const { crc32, deflateRawSync } = require('zlib')
 const { AppManager } = require('../electron/apps/manager.js')
 const { PageLoader, probe } = require('../electron/apps/page-loader.js')
 const { createAppRoutes } = require('../electron/apps/routes.js')
@@ -120,6 +120,27 @@ describe('apps', { concurrency: 6 }, () => {
     const dir = createDir()
     unzip(save(zip({ 'my-app\\lib\\a.js': 'x' }), 'a.zip'), dir)
     assert.equal(fs.readFileSync(path.join(dir, 'my-app/lib/a.js'), 'utf8'), 'x')
+  })
+
+  test('unpacks no more than a zip has declared', () => {
+    const deflated = (text, size) => {
+      const content = zip({ 'a.txt': deflateRawSync(text) })
+      const entry = content.indexOf('PK\x01\x02')
+      content.writeUInt16LE(8, entry + 10)
+      content.writeUInt32LE(crc32(text), entry + 16)
+      content.writeUInt32LE(size, entry + 24)
+      return save(content, 'a.zip')
+    }
+    const dir = createDir()
+    for (const text of ['x'.repeat(5000), '']) {
+      unzip(deflated(text, text.length), dir)
+      assert.equal(fs.readFileSync(path.join(dir, 'a.txt'), 'utf8'), text)
+    }
+    assert.throws(() => unzip(deflated('x'.repeat(5000), 10), createDir()), /a\.txt: it is larger than the zip says/)
+
+    const content = zip({ 'a.txt': 'x', 'b.txt': 'x' })
+    for (let entry = content.indexOf('PK\x01\x02'); entry >= 0; entry = content.indexOf('PK\x01\x02', entry + 1)) content.writeUInt32LE(0x90000000, entry + 24)
+    assert.throws(() => unzip(save(content, 'big.zip'), createDir()), /big\.zip is larger than 4 GB/)
   })
 
   test('opens exported flows', () => {
@@ -269,6 +290,88 @@ describe('apps', { concurrency: 6 }, () => {
     assert.deepEqual([manager.names(), fs.readdirSync(manager.versions), fs.readdirSync(manager.state)], [[], [], []])
   })
 
+  test('an error after an update does not delete the new version', async () => {
+    const manager = createManager()
+    await install(manager, { 'package.json': '{"name":"demo"}', 'index.js': SERVER })
+    manager.on('port', () => { throw new Error('no space for the settings') })
+    const { port } = await install(manager, { 'package.json': '{"name":"demo"}', 'index.js': SERVER.replace('hello', 'new') }, { port: FIRST_PORT + ++count })
+    await until(async () => (await get(`http://localhost:${port}/`)).startsWith('new'), 'new version')
+    const { current, error } = manager.readMeta('demo')
+    assert.deepEqual([fs.readdirSync(manager.versions), error], [[current], null])
+  })
+
+  test('the old version runs again when an update cannot be saved', async () => {
+    const manager = createManager()
+    const { port } = await install(manager, { 'package.json': '{"name":"demo"}', 'index.js': SERVER })
+    const { current } = manager.readMeta('demo')
+    await until(async () => (await get(`http://localhost:${port}/`)).startsWith('hello'), 'page')
+    const { changeMeta } = manager
+    manager.changeMeta = (name, change) => {
+      if (change.current) throw new Error('no space left')
+      return changeMeta.call(manager, name, change)
+    }
+    await install(manager, { 'package.json': '{"name":"demo"}', 'index.js': SERVER.replace('hello', 'new') })
+    assert.match(manager.readMeta('demo').error, /Update failed: no space left/)
+    assert.deepEqual(fs.readdirSync(manager.versions), [current])
+    await until(async () => (await get(`http://localhost:${port}/`)).startsWith('hello'), 'old version')
+  })
+
+  test('an app that cannot be started is tried again and does not hold up the others', async () => {
+    const manager = createManager()
+    for (const name of ['a', 'b']) await install(manager, Buffer.from('setInterval(() => {}, 1000)'), { fileName: `${name}.js` })
+    await manager.setEnabled(false)
+    const file = manager.file('a', '.launch.json')
+    fs.rmSync(file)
+    fs.mkdirSync(file) // cannot be written now
+    manager.setEnabled(true)
+    assert.deepEqual([manager.getState('a'), manager.getState('b')], ['activating', 'active'])
+    await until(() => manager.processes.get('a').crashes > 1, 'second attempt')
+    fs.rmdirSync(file)
+    await until(() => manager.getState('a') === 'active', 'start')
+  })
+
+  test('keeps unknown versions while the state of an app is damaged', () => {
+    const dir = createDir()
+    const version = path.join(dir, 'versions', 'abc')
+    const state = path.join(dir, 'state', 'demo.json')
+    for (const folder of [version, path.dirname(state)]) fs.mkdirSync(folder, { recursive: true })
+    fs.writeFileSync(state, '')
+    createManager(dir)
+    assert.ok(fs.existsSync(version))
+    fs.writeFileSync(state, '{"current":"def"}')
+    createManager(dir)
+    assert.ok(!fs.existsSync(version))
+  })
+
+  test('forgets the port of an interrupted update, but not of a first installation', () => {
+    const dir = createDir()
+    fs.mkdirSync(path.join(dir, 'state'))
+    const interrupted = { installing: true, candidate: 'new', port: 4001, newPort: 4002 }
+    fs.writeFileSync(path.join(dir, 'state', 'first.json'), JSON.stringify(interrupted))
+    fs.writeFileSync(path.join(dir, 'state', 'update.json'), JSON.stringify({ ...interrupted, current: 'old' }))
+    const manager = createManager(dir)
+    const read = (name) => { const { candidate, port, newPort } = manager.readMeta(name); return [candidate, port, newPort] }
+    assert.deepEqual(read('first'), ['new', 4001, 4002])
+    assert.deepEqual(read('update'), [null, 4001, undefined])
+  })
+
+  test('writes an output only when it has changed', async () => {
+    const dir = createDir()
+    const file = (name) => path.join(dir, name)
+    fs.writeFileSync(file('index.js'), "let n = 0; setInterval(() => process.emit('brightsign-output', 'late', ++n > 35), 100)")
+    fs.writeFileSync(file('launch.json'), JSON.stringify({ dir, spec: { entry: 'index.js' }, port: 1, inputsFile: file('inputs.json'), runFile: file('run.json') }))
+    const launcher = spawn(process.execPath, [path.join(__dirname, '../nodeapps/app-launcher.js'), file('launch.json')], { stdio: 'inherit' })
+    const read = () => { try { return JSON.parse(fs.readFileSync(file('run.json'), 'utf8')).outputs.late } catch { return undefined } }
+    try {
+      await until(() => read() === false, 'first value')
+      fs.rmSync(file('run.json'))
+      // Only the changed value brings the file back
+      assert.equal(await until(() => read() !== undefined && String(read()), 'changed value'), 'true')
+    } finally {
+      launcher.kill()
+    }
+  })
+
   test('opens a backup of BrightSign Pack without running or installing anything', async () => {
     const manager = createManager()
     const backup = zip({
@@ -357,6 +460,14 @@ describe('apps', { concurrency: 6 }, () => {
     const chosen = await createManager().pickPort('demo', undefined, undefined, port)
     server.close()
     assert.notEqual(chosen, port)
+  })
+
+  test('both web admins have the same look and shared script', () => {
+    const [desktop, debian] = ['../electron/webadmin/index.html', '../app/webadmin.py'].map((file) => {
+      const text = fs.readFileSync(path.join(__dirname, file), 'utf8').replaceAll('\r', '')
+      return [/<style>[^]*?<\/style>/, /  \/\/ ── The same in both web admins[^]*?── End of the same part/].map((part) => part.exec(text)[0])
+    })
+    assert.deepEqual(debian, desktop)
   })
 
   test('both web admins pack a folder so that it can be opened', async () => {

@@ -65,16 +65,21 @@ class AppManager extends EventEmitter {
     fs.mkdirSync(this.state, { recursive: true })
     for (const file of fs.readdirSync(this.dir)) if (file.startsWith('upload-')) remove(path.join(this.dir, file))
     const used = new Set()
+    let isDamaged = false
     for (const name of this.names()) {
       const meta = this.readMeta(name)
-      if (meta.installing) {
+      if (meta.installing || (meta.current && meta.newPort)) {
         Object.assign(meta, { installing: false, error: 'The installation was interrupted' })
-        if (meta.current) meta.candidate = null
-        this.writeMeta(name, meta)
+        if (meta.current) Object.assign(meta, { candidate: null, newPort: undefined }) // retry() needs them otherwise
+        try { this.writeMeta(name, meta) } catch (e) { console.error(`[apps] ${name}: ${e.message}`) } // the disk may be full
+      }
+      if (!meta.current && !meta.candidate) {
+        isDamaged = true
+        console.error(`[apps] ${this.file(name, '.json')} is damaged, so unknown versions are kept`)
       }
       used.add(meta.current).add(meta.candidate)
     }
-    for (const id of fs.readdirSync(this.versions)) if (!used.has(id)) remove(path.join(this.versions, id))
+    if (!isDamaged) for (const id of fs.readdirSync(this.versions)) if (!used.has(id)) remove(path.join(this.versions, id))
     this.runtime = findRuntime(this.nodeDirs)
     if (this.isEnabled()) this.setEnabled(true)
   }
@@ -91,7 +96,7 @@ class AppManager extends EventEmitter {
 
   writeMeta (name, meta) {
     const file = this.file(name, '.json')
-    fs.writeFileSync(`${file}.tmp`, JSON.stringify(meta, null, 2))
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(meta, null, 2), { flush: true }) // or a power cut could leave it empty
     fs.renameSync(`${file}.tmp`, file)
   }
 
@@ -162,6 +167,7 @@ class AppManager extends EventEmitter {
       if (onStart) onStart(child)
       child.on('error', reject)
       child.on('exit', (code) => {
+        if (process.platform !== 'win32') killTree(child, 'SIGKILL') // what npm or a build has left behind
         if (code === 0) return resolve()
         let message = 'Stopped'
         try { message = fs.readFileSync(errorFile, 'utf8') } catch { /* was killed */ }
@@ -224,28 +230,42 @@ class AppManager extends EventEmitter {
     const { candidate } = this.changeMeta(name, { installing: true, error: null })
     const work = path.join(this.versions, candidate)
     this.runTool(['install', work], work, { logFile: this.file(name, '.install.log'), onStart: (child) => this.installs.set(name, child) })
-      .then(async () => {
-        if (!fs.existsSync(this.file(name, '.json'))) return // deleted meanwhile
-        const { current, port, newPort, autostart } = this.readMeta(name)
-        const wasWanted = this.isWanted(name)
-        await this.stop(name)
-        if (!fs.existsSync(this.file(name, '.json'))) return // deleted while it stopped
-        this.changeMeta(name, { installing: false, current: candidate, candidate: null, port: newPort, newPort: undefined, error: null })
-        if (current) remove(path.join(this.versions, current))
-        if (current && port !== newPort) this.emit('port', port, newPort)
-        if (this.isEnabled() && (current ? wasWanted : autostart)) this.start(name)
-      })
+      .then(() => this.useCandidate(name, candidate))
       .catch((e) => {
         if (!fs.existsSync(this.file(name, '.json'))) return // deleted meanwhile
         const { current } = this.readMeta(name)
         if (current) {
+          remove(work) // first, because the disk may be full
           this.changeMeta(name, { installing: false, candidate: null, newPort: undefined, error: `Update failed: ${e.message}. The previous version stays` })
-          remove(work)
         } else {
           this.changeMeta(name, { installing: false, error: e.message })
         }
       })
+      .catch((e) => console.error(`[apps] ${name}: ${e.message}`))
       .finally(() => this.installs.delete(name))
+  }
+
+  /** Replaces the version in use by the installed candidate. Only throws an error while the old one is still in use. */
+  async useCandidate (name, candidate) {
+    if (!fs.existsSync(this.file(name, '.json'))) return // deleted meanwhile
+    const { current, port, newPort, autostart } = this.readMeta(name)
+    const wasWanted = this.isWanted(name)
+    await this.stop(name)
+    if (!fs.existsSync(this.file(name, '.json'))) return // deleted while it stopped
+    const startAgain = () => { if (this.isEnabled() && (current ? wasWanted : autostart)) this.start(name) }
+    try {
+      this.changeMeta(name, { installing: false, current: candidate, candidate: null, port: newPort, newPort: undefined, error: null })
+    } catch (e) {
+      if (current) startAgain()
+      throw e
+    }
+    if (current) remove(path.join(this.versions, current))
+    try {
+      startAgain()
+      if (current && port !== newPort) this.emit('port', port, newPort)
+    } catch (e) {
+      this.log(name, `${e.message}\n`)
+    }
   }
 
   /** Tries a failed first installation again, for example when the internet is back. */
@@ -305,31 +325,21 @@ class AppManager extends EventEmitter {
 
   spawn (name) {
     const entry = this.processes.get(name)
-    const { current, port } = this.readMeta(name)
-    const work = path.join(this.versions, current)
-    const launch = { dir: path.join(work, 'app'), spec: this.readSpec(current), port, inputsFile: this.file(name, '.inputs.json'), runFile: this.file(name, '.run.json') }
-    fs.writeFileSync(this.file(name, '.launch.json'), JSON.stringify(launch), { mode: 0o600 })
-    fs.rmSync(launch.runFile, { force: true })
-
-    const child = spawn(this.runtime.node, [path.join(TOOLS, 'app-launcher.js'), this.file(name, '.launch.json')], {
-      cwd: launch.dir,
-      env: { ...this.createEnv(), NODE_ENV: 'production' },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'], // the launcher ends when the last one closes
-      windowsHide: true,
-      // On Linux and macOS, a group of its own for killTree(). On Windows, processes that are not detached end with
-      // AVAkiOSC at once, and the launcher could not stop what npm has started
-      detached: process.platform !== 'win32' || !!launch.spec.useNpm
-    })
-    entry.child = child
     entry.startedAt = Date.now()
-    this.log(name, `── ${new Date().toLocaleString()} started ──\n`)
-    child.stdout.on('data', (chunk) => this.log(name, chunk))
-    child.stderr.on('data', (chunk) => this.log(name, chunk))
+    let child
+    try {
+      child = this.launch(name)
+    } catch (e) { // for example a full disk, which may have room again later
+      this.log(name, `${e.message}\n`)
+      this.onEnded(name, entry, -1)
+      return
+    }
+    entry.child = child
     entry.gone = new Promise((resolve) => {
       const finish = (code, signal) => {
         if (entry.child !== child) return
-        child.stdout.destroy()
-        child.stderr.destroy()
+        child.stdout?.destroy()
+        child.stderr?.destroy()
         entry.child = null
         resolve()
         this.onEnded(name, entry, code, signal)
@@ -341,7 +351,30 @@ class AppManager extends EventEmitter {
         setTimeout(() => finish(code, signal), 500) // another process may still have its output open
       })
     })
+    this.log(name, `── ${new Date().toLocaleString()} started ──\n`)
+    // There are none when too many files are open. The error follows
+    child.stdout?.on('data', (chunk) => this.log(name, chunk))
+    child.stderr?.on('data', (chunk) => this.log(name, chunk))
     this.emit('started', name)
+  }
+
+  /** Starts the launcher with the app. */
+  launch (name) {
+    const { current, port } = this.readMeta(name)
+    const work = path.join(this.versions, current)
+    const launch = { dir: path.join(work, 'app'), spec: this.readSpec(current), port, inputsFile: this.file(name, '.inputs.json'), runFile: this.file(name, '.run.json') }
+    fs.writeFileSync(this.file(name, '.launch.json'), JSON.stringify(launch), { mode: 0o600 })
+    fs.rmSync(launch.runFile, { force: true })
+
+    return spawn(this.runtime.node, [path.join(TOOLS, 'app-launcher.js'), this.file(name, '.launch.json')], {
+      cwd: launch.dir,
+      env: { ...this.createEnv(), NODE_ENV: 'production' },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'], // the launcher ends when the last one closes
+      windowsHide: true,
+      // On Linux and macOS, a group of its own for killTree(). On Windows, processes that are not detached end with
+      // AVAkiOSC at once, and the launcher could not stop what npm has started
+      detached: process.platform !== 'win32' || !!launch.spec.useNpm
+    })
   }
 
   onEnded (name, entry, code, signal) {
@@ -350,11 +383,13 @@ class AppManager extends EventEmitter {
       try { this.start(name) } catch (e) { this.log(name, `${e.message}\n`) }
       return
     }
-    if (code !== RESTART) {
-      if (Date.now() - entry.startedAt > STABLE_AFTER) entry.crashes = 0
+    const duration = Date.now() - entry.startedAt
+    const isRequested = code === RESTART && duration > 1000 // the launcher never asks earlier, but an app may use the code too
+    if (!isRequested) {
+      if (duration > STABLE_AFTER) entry.crashes = 0
       entry.crashes++
     }
-    const delay = code === RESTART ? 0 : Math.min(1000 * 2 ** entry.crashes, MAX_DELAY)
+    const delay = isRequested ? 0 : Math.min(1000 * 2 ** entry.crashes, MAX_DELAY)
     this.log(name, `── ended (${signal || `exit ${code}`}), starts again in ${delay / 1000} s ──\n`)
     entry.timer = setTimeout(() => {
       try { this.spawn(name) } catch (e) { this.log(name, `${e.message}\n`) }
@@ -391,8 +426,12 @@ class AppManager extends EventEmitter {
     if (!isEnabled) return Promise.all([...this.processes.keys()].map((name) => this.stop(name)))
     if (!this.runtime) return
     for (const name of this.names()) {
-      const { current, autostart } = this.readMeta(name)
-      if (current && autostart) this.start(name)
+      try {
+        const { current, autostart } = this.readMeta(name)
+        if (current && autostart) this.start(name)
+      } catch (e) { // the others start nevertheless
+        this.log(name, `${e.message}\n`)
+      }
     }
   }
 

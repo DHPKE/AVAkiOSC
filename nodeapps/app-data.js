@@ -32,11 +32,13 @@ function readAppData ({ dir, manifest = {}, flows = [], isExport = false, env = 
 
   let file = {}
   try { file = parseEnv(fs.readFileSync(path.join(dir, '.env'), 'utf8')) } catch { /* has none */ }
+  const packaged = { ...file, ...env }
   const defaults = {}
   const all = [...described, ...others.map(describe)].map(({ default: standard, ...input }) => {
     const { name, type } = input
-    if (standard !== undefined && !(name in file) && !(name in env)) defaults[name] = `${standard}`
-    const value = `${env[name] ?? file[name] ?? standard ?? ''}`
+    const isPackaged = Object.hasOwn(packaged, name)
+    if (standard !== undefined && !isPackaged) defaults[name] = `${standard}`
+    const value = `${(isPackaged ? packaged[name] : standard) ?? ''}`
     return { ...input, value: type === 'secret' ? '' : value, is_set: value !== '' }
   })
   return { inputs: all, outputs: outputs.map(checkOutput), defaults }
@@ -124,9 +126,9 @@ function readJson (file, fallback) {
 
 const readInputs = (file) => (readJson(file, {}).inputs || [])
 
-/** The launcher may read at any moment, so it must never see half a file. */
+/** The launcher may read at any moment, so it must never see half a file, also after a power cut. */
 function writeInputs (file, inputs) {
-  fs.writeFileSync(`${file}.tmp`, JSON.stringify({ inputs }), { mode: 0o600 })
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify({ inputs }), { mode: 0o600, flush: true })
   fs.renameSync(`${file}.tmp`, file)
 }
 

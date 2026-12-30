@@ -24,6 +24,15 @@
       background: #000;
     }
 
+    /* Above the iframe, which keeps its taps to itself */
+    #corner {
+      position: fixed;
+      top: env(safe-area-inset-top, 0px); left: env(safe-area-inset-left, 0px);
+      width: 48px; height: 48px;
+      z-index: 50;
+      cursor: pointer;
+    }
+
     /* ── Overlay panel ────────────────────────────────────────── */
     #overlay {
       position: fixed;
@@ -123,9 +132,10 @@
 <body>
 
   <!-- Kiosk display -->
-  <iframe id="kiosk" src="about:blank" allow="autoplay; fullscreen" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"></iframe>
+  <iframe id="kiosk" src="about:blank" allow="autoplay; fullscreen" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>
 
-  <!-- Admin overlay — triple-tap anywhere to open -->
+  <!-- Admin overlay — triple-tap the top left corner to open -->
+  <div id="corner"></div>
   <div id="overlay">
     <div class="ov-header">
       <div class="ov-header-left">

@@ -41,7 +41,8 @@ function unpackFolder (file, folder) {
       if (readText(block, 156, 1) === 'x') {
         const record = Buffer.alloc(size)
         fs.readSync(fd, record, 0, size, position)
-        longName = /^\d+ path=([^]*)\n$/.exec(record.toString('utf8'))[1]
+        longName = (/^\d+ path=([^]*)\n$/.exec(record.toString('utf8')) || [])[1]
+        if (!longName) throw new Error('The packed folder is damaged')
       } else {
         longName = ''
         const target = path.resolve(base, name)

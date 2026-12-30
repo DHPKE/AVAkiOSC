@@ -8,6 +8,7 @@ const { installRuntime } = require('../electron/apps/runtime.js')
 const ARCHS = { 1: 'x64', 3: 'arm64' } // electron-builder's numbers
 
 exports.default = async ({ appOutDir, arch, electronPlatformName, packager }) => {
+  if (!ARCHS[arch]) throw new Error(`Unknown architecture ${arch}: there is no Node.js to include`)
   const resources = electronPlatformName === 'darwin'
     ? path.join(appOutDir, `${packager.appInfo.productFilename}.app`, 'Contents', 'Resources')
     : path.join(appOutDir, 'resources')

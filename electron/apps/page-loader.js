@@ -46,23 +46,33 @@ class PageLoader {
     Object.assign(this, { getWindow, getApps, wait: null, url: null, failures: 0 })
   }
 
-  /** Follows errors of pages that belong to apps. Call it for every new window. */
+  /** Follows errors of the pages. Call it for every new window. */
   attach (window) {
     window.webContents.on('did-navigate', (_e, url, status) => {
       if (isError(status)) this.recover(url)
-      else if (this.url && url.startsWith('http')) this.failures = 0
+      else if (this.url && /^(http|file)/.test(url)) {
+        this.failures = 0
+        if (this.wait && this.wait.isWebsite) this.stopWaiting() // it was loaded again in another way
+      }
     })
     window.webContents.on('did-fail-load', (_e, code, _text, url, isMainFrame) => {
       if (isMainFrame && code !== -3) this.recover(url) // -3: another page was loaded instead
     })
   }
 
+  /** Loads the page again after an error. The error may be on another page, that somebody went to from there. */
   recover (url) {
-    const name = this.url && !this.wait && this.getApps().find(url)
-    if (!name) return
+    if (!this.url || this.wait) return
     // The app may answer the browser in another way than probe(), so this must not go round in circles
     const delay = Math.min(INTERVAL * 2 ** ++this.failures, MAX_DELAY)
-    this.waitFor(name, this.url, delay)
+    const name = this.getApps().find(this.url)
+    if (name) return this.waitFor(name, this.url, delay)
+    if (this.failures === 1) console.warn(`[nav] ${url} failed, trying ${this.url} until it works`)
+    const timer = setTimeout(() => {
+      this.wait = null
+      this.load(this.url)
+    }, delay)
+    this.wait = { timer, isWebsite: true }
   }
 
   /** Loads an app's page again after the app has started again. */
@@ -72,9 +82,13 @@ class PageLoader {
 
   /** Something else is on screen now. */
   cancel () {
+    this.stopWaiting()
+    this.url = null
+  }
+
+  stopWaiting () {
     if (this.wait) clearTimeout(this.wait.timer)
     this.wait = null
-    this.url = null
   }
 
   show (url) {
@@ -88,7 +102,7 @@ class PageLoader {
 
   load (url) {
     const window = this.getWindow()
-    if (window && !window.isDestroyed()) window.loadURL(url).catch((e) => console.warn(`[nav] ${e.message}`))
+    if (window && !window.isDestroyed()) window.loadURL(url).catch(() => {}) // attach() follows the errors, and Electron logs them
   }
 
   waitFor (name, url, delay = 0) {
@@ -96,18 +110,22 @@ class PageLoader {
     this.wait = wait
     let isShown = false
     const attempt = async () => {
-      const problem = await probe(url)
-      if (this.wait !== wait) return // another page was asked for
-      if (problem) this.getApps().getUrl(name) // may notice that the app listens elsewhere, and then shows that page
-      if (this.wait !== wait) return
-      if (!problem) {
-        this.wait = null
-        return this.load(url)
+      try {
+        const problem = await probe(url)
+        if (this.wait !== wait) return // another page was asked for
+        if (problem) this.getApps().getUrl(name) // may notice that the app listens elsewhere, and then shows that page
+        if (this.wait !== wait) return
+        if (!problem) {
+          this.wait = null
+          return this.load(url)
+        }
+        if (!isShown) this.load(waitingPage(name))
+        isShown = true
+        this.tell(this.describe(name, problem))
+      } catch (e) {
+        if (e.message !== wait.error) console.warn(`[nav] ${wait.error = e.message}`)
       }
-      if (!isShown) this.load(waitingPage(name))
-      isShown = true
-      this.tell(this.describe(name, problem))
-      wait.timer = setTimeout(attempt, INTERVAL)
+      if (this.wait === wait) wait.timer = setTimeout(attempt, INTERVAL)
     }
     if (!delay) return attempt()
     this.load(waitingPage(name))
@@ -127,4 +145,4 @@ class PageLoader {
   }
 }
 
-module.exports = { PageLoader, probe }
+module.exports = { PageLoader, probe, escape }

@@ -31,9 +31,10 @@ linux:
   executableName: avakiosc
   maintainer: "DHPKE <dhpke@users.noreply.github.com>"
   desktop:
-    Name: AVAkiOSC
-    Comment: OSC/UDP-controlled browser kiosk
-    Categories: Utility;Network;
+    entry:
+      Name: AVAkiOSC
+      Comment: OSC/UDP-controlled browser kiosk
+      Categories: Utility;Network;
 
 win:
   target:
@@ -41,7 +42,8 @@ win:
 
 mac:
   target:
-    - dmg
+    - target: dmg
+      arch: [arm64, x64]
   category: public.app-category.utilities
   darkModeSupport: true
 

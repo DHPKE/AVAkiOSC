@@ -1,6 +1,8 @@
 [Unit]
 Description=AVAkiOSC OSC/UDP Text Controller + Chromium Launcher
 After=network.target getty@tty1.service
+# unattended: never give up restarting
+StartLimitIntervalSec=0
 
 [Service]
 User=kiosk
@@ -8,6 +10,8 @@ Group=kiosk
 Environment=PATH=/opt/avakiosc/venv/bin:/usr/bin:/bin
 Environment=DISPLAY=:0
 WorkingDirectory=/opt/avakiosc/app
+# /var/log/avakiosc, owned by the service user, so that the log can be rotated
+LogsDirectory=avakiosc
 # avakiosc.py waits for the X session itself when the browser engine needs one (Chromium);
 # the WPE engine draws straight to DRM/KMS and needs no X server.
 ExecStart=/bin/sh -c 'export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; exec /opt/avakiosc/venv/bin/python /opt/avakiosc/app/avakiosc.py'

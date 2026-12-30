@@ -511,7 +511,7 @@ setup_app() {
     apt_install ${NODE_PACKAGES}
     sudo -u "${SERVICE_USER}" -H env NODE_MAJOR="${NODE_MAJOR}" NODE_PREFIX=/opt/avakiosc/node \
       bash /opt/avakiosc/app/install-node.sh \
-      || echo "WARNING: Node.js install failed; retry later from the WebAdmin (Node.js Apps card)."
+      || echo "WARNING: Node.js install failed; retry later from the WebAdmin (Apps page)."
   fi
   put /etc/profile.d/avakiosc-node.sh 0644 <<'NODEPATH'
 # node / npm / npx from the AVAkiOSC Node.js runtime
@@ -520,8 +520,8 @@ if [ -d /opt/avakiosc/node/bin ]; then
 fi
 NODEPATH
 
-  # avakiosc.py runs as SERVICE_USER and logs here; the file must exist and be writable
-  put /var/log/avakiosc.log 0644 "${SERVICE_USER}:${SERVICE_USER}" </dev/null
+  # systemd creates it for avakiosc.service (LogsDirectory=): recorded for the uninstall
+  track /var/log/avakiosc
 
   log_step "Services and console autologin"
   track /etc/systemd/system/avakiosc.service
@@ -685,7 +685,7 @@ POL
 
 write_config() {
   tmkdir /etc/avakiosc
-  put "${CONFIG_FILE}" 0644 "${SERVICE_USER}:${SERVICE_USER}" <<YAML
+  put "${CONFIG_FILE}" 0600 "${SERVICE_USER}:${SERVICE_USER}" <<YAML
 start_url: "${KIOSK_URL}"
 debug_port: 9222
 autostart: true
@@ -826,6 +826,8 @@ do_update() {
   chown "${SERVICE_USER}:${SERVICE_USER}" /opt/avakiosc/apps
   install -m 0644 "$tmp/avakiosc.service" "$tmp/avakiosc-webadmin.service" /etc/systemd/system/
   rm -rf "$tmp"
+  # new with LogsDirectory= in the unit: ours to remove on uninstall, even if it is there already
+  if [ -d "$STATE_DIR" ] && ! tracked /var/log/avakiosc; then echo /var/log/avakiosc >> "$STATE_DIR/created"; fi
   if [ ! -x "${VENV_DIR}/bin/python" ]; then
     echo "WARNING: ${VENV_DIR} is missing; reinstall AVAkiOSC." >&2
   fi
