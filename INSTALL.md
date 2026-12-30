@@ -157,6 +157,38 @@ After install, review `/etc/avakiosc/config.yaml` and change the web admin passw
 
 Who may send commands: `allowed_ips` limits OSC and UDP text to those addresses (this device is always allowed for OSC, the WebAdmin sends from it). `hmac_secret` requires a signature on every UDP text command, also on those without arguments such as `stop`; OSC has no signature, so limit it with `allowed_ips`.
 
+### Small ARM boards: Tinker Board, Raspberry Pi 4 and 5
+
+[`scripts/install-sbc.sh`](scripts/install-sbc.sh) runs the installer above and then removes everything from the system that a kiosk does not need. Start from a small image without a desktop: Armbian minimal on the Tinker Board, Raspberry Pi OS Lite (64-bit) on a Pi.
+
+```bash
+wget https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/scripts/install-sbc.sh
+sudo bash install-sbc.sh --url https://my-show-page.com --password a-strong-password
+sudo reboot
+```
+
+| Board | State |
+|---|---|
+| ASUS Tinker Board / Tinker Board S (RK3288, Armbian 26.11, Ubuntu 26.04 base) | Slim-down, quiet boot and tests done on the device |
+| Raspberry Pi 4, Raspberry Pi 5 | **Not tested on the hardware yet**, package dependencies checked against Raspberry Pi OS 13 (trixie) |
+
+What it does after the install:
+
+- **Quiet boot:** no kernel text, logo, login prompt or cursor on the screen. On the Tinker Board, messages stay on the serial port. The old boot settings are kept in `/var/lib/avakiosc-slim`.
+- **Packages:** removes tools for disks, manuals, compilers and `git`. Node.js apps with native modules that have no ready-made build need the compiler: use `--keep-compiler`.
+- **Files:** deletes manuals, translations except German and English, and on Armbian the firmware of other hardware. `/etc/dpkg/dpkg.cfg.d/avakiosc-slim` keeps updates from bringing them back.
+- **Logs:** the journal is kept in memory (16 MB at most, gone after a restart), and log files are rotated at 1 MB, checked every hour.
+
+`--dry-run` shows what would be removed, `--report` prints disk, memory, CPU and log figures, `--slim-only` does the same to a kiosk that is installed already, and `--no-slim` leaves the system alone. `setup-avakiosc.sh --uninstall` does not bring back removed packages; they are listed in `/var/lib/avakiosc-slim/removed-packages`.
+
+### Only the page on the screen
+
+Pop-up windows, message boxes of a page, notifications, downloads, printing, file dialogs and questions about location, USB, camera or microphone are refused without asking (`/etc/chromium/policies/managed/avakiosc_quiet.json`). A link that opens a new window therefore does nothing. While a page cannot be reached, the screen stays black and the page is loaded as soon as its server answers. `suppress_dialogs: false` in `config.yaml` allows windows and message boxes again. To let a page use the camera or microphone, add `VideoCaptureAllowedUrls` or `AudioCaptureAllowedUrls` to the policy file.
+
+The **Display** page of the WebAdmin has switches to hide the mouse pointer and to block touch or the keyboard. They work at once and are also OSC and UDP commands (`/hide_cursor`, `/disable_touch`, `/disable_keyboard` with 1 or 0); sent that way, they last until the kiosk restarts.
+
+The on-screen keyboard needs over 100 MB of memory and is only installed when a touchscreen is connected. `TOUCH_KEYBOARD=yes` (or `--touch`) installs it anyway.
+
 ### Hardware check and browser choice
 
 Before installing anything, the script reads the hardware from `/sys` and `/proc`: CPU architecture, RAM, display outputs (DRM/KMS connectors and whether a monitor is connected, or a legacy `/dev/fb0`), and the GPU driver behind the render node. The decision is plain script logic, so the same hardware always gets the same result:
@@ -189,6 +221,8 @@ If the install or the check fails (a missing package, a browser that crashes on 
 - Clear Cache restarts cog with empty cache and data folders.
 - `wpe_platform_params` in `config.yaml` (default `renderer=gles`) and `wpe_extra_args` are passed to cog.
 - If cog exits on its own, AVAkiOSC starts it again within a few seconds. cog's output of its last start is in `~kiosk/.cache/avakiosc-cog.log`.
+
+**Cage instead of X:** `BROWSER_ENGINE=cage` runs Chromium on the Wayland compositor Cage, without X server and on-screen keyboard. It is not the default: on a Tinker Board (three alternating runs each, 1920×1200) X with Openbox reached 58 to 60 fps with 28 to 32 % CPU, Cage 49 to 60 fps with 42 to 45 %, with the same memory in use. Other boards may differ. So far only Cage itself was measured, not an installation with it.
 
 To switch engines later, set `browser_engine: chromium` or `wpe` in `config.yaml` and reboot. The other engine's package must be installed.
 

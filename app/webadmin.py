@@ -4,6 +4,7 @@
 import hmac
 import os
 import re
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -84,6 +85,20 @@ def get_ip_addresses():
 
 def is_wpe(cfg):
     return cfg.get('browser_engine', 'chromium') == 'wpe'
+
+
+def is_wayland(cfg):
+    """Chromium on the Cage compositor instead of X11"""
+    return not is_wpe(cfg) and cfg.get('display_server', 'x11') == 'wayland'
+
+
+def has_x11(cfg):
+    return not is_wpe(cfg) and not is_wayland(cfg)
+
+
+def has_keyboard(cfg):
+    """The on-screen keyboard needs X11, and is only installed for a touchscreen"""
+    return has_x11(cfg) and shutil.which('onboard') is not None
 
 
 def is_chrome_active(cfg):
@@ -509,6 +524,9 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
         <option value="right">Right (90° clockwise)</option>
         <option value="inverted">Upside down (180°)</option>
       </select><button class="btn" onclick="applyRotation()">Apply</button></div></div>
+      <div class="row"><label for="tog-hide-cursor">Hide the mouse pointer<small>On the screen of the kiosk</small></label><input type="checkbox" role="switch" class="switch" id="tog-hide-cursor" onchange="setInput('hide_cursor', this.checked)"></div>
+      <div class="row"><label for="tog-disable-touch">Block touch<small>The page does not react to the touchscreen</small></label><input type="checkbox" role="switch" class="switch" id="tog-disable-touch" onchange="setInput('disable_touch', this.checked)"></div>
+      <div class="row"><label for="tog-disable-keyboard">Block the keyboard<small>The page does not react to keys</small></label><input type="checkbox" role="switch" class="switch" id="tog-disable-keyboard" onchange="setInput('disable_keyboard', this.checked)"></div>
       <div class="row"><label for="tog-keyboard">On-screen keyboard<small><span id="kbd-label">Appears when somebody taps a text field</span></small></label><input type="checkbox" role="switch" class="switch" id="tog-keyboard" onchange="setKeyboard(this.checked)"></div>
     </div>
     <h3>Screensaver</h3>
@@ -693,7 +711,10 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     { group: 'Browser', cmd: 'restart', title: 'Restart the browser', text: 'Closes it and shows the start page. OSC and UDP can add another address.' },
     { group: 'Browser', cmd: 'stop', title: 'Close the browser', text: 'The screen stays dark until the browser is started.' },
     { group: 'Browser', cmd: 'clear', title: 'Clear browser data', text: 'Deletes the cache and cookies.' },
-    { group: 'Settings', cmd: 'set_reset_time', param: 'seconds', isNotHttp: true, title: 'Return to the start page', text: 'After this many seconds, 0 = never. Until the kiosk restarts.' }
+    { group: 'Settings', cmd: 'set_reset_time', param: 'seconds', isNotHttp: true, title: 'Return to the start page', text: 'After this many seconds, 0 = never. Until the kiosk restarts.' },
+    { group: 'Settings', cmd: 'hide_cursor', param: 'value', values: [1, 0], title: 'Hide the mouse pointer', text: '1 = hidden, 0 = visible. Until the kiosk restarts.' },
+    { group: 'Settings', cmd: 'disable_touch', param: 'value', values: [1, 0], title: 'Block touch', text: '1 = blocked, 0 = allowed. Until the kiosk restarts.' },
+    { group: 'Settings', cmd: 'disable_keyboard', param: 'value', values: [1, 0], title: 'Block the keyboard', text: '1 = blocked, 0 = allowed. Until the kiosk restarts.' }
   ]
 
   async function refresh() {
@@ -726,6 +747,10 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       loadStart(c)
       $('cfg-reset-time').value = c.reset_time != null ? c.reset_time : 3600
       $('cfg-rotation').value   = c.screen_rotation || 'normal'
+      $('tog-hide-cursor').checked      = !!c.hide_cursor
+      $('tog-hide-cursor').disabled     = c.browser_engine === 'wpe'
+      $('tog-disable-touch').checked    = !!c.disable_touch
+      $('tog-disable-keyboard').checked = !!c.disable_keyboard
       $('cfg-screensaver-enabled').checked = c.screensaver_enabled !== false
       $('cfg-screensaver-timeout').value = c.screensaver_timeout != null ? c.screensaver_timeout : 120
     } catch (e) { /* ignore */ }
@@ -851,12 +876,22 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     }
   }
 
+  async function setInput(name, value) {
+    try {
+      await apiFetch('POST', '/api/input', { [name]: value })
+      toast('Saved')
+    } catch (e) {
+      fail(e.message)
+    }
+    loadSettings()
+  }
+
   async function loadKeyboard() {
     try {
       const k = await apiFetch('GET', '/api/keyboard')
       $('tog-keyboard').checked = k.enabled
       $('tog-keyboard').disabled = k.available === false
-      if (k.available === false) $('kbd-label').textContent = 'Not available with the WPE browser'
+      if (k.available === false) $('kbd-label').textContent = 'Not installed, because no touchscreen was connected'
     } catch (e) { /* ignore */ }
   }
 
@@ -1208,6 +1243,8 @@ def command():
         return jsonify({'error': 'cmd must be a string'}), 400
     params = body.get('params') or {}
     args = [params['url']] if cmd in ('start', 'restart', 'goto') and params.get('url') else []
+    if cmd in INPUT_OPTIONS and 'value' in params:
+        args = [str(params['value'])]
     send_osc(cmd, *args)
     return jsonify({'ok': True})
 
@@ -1263,7 +1300,7 @@ def get_screen():
     cfg = read_config()
     return jsonify({
         'rotation': cfg.get('screen_rotation', 'normal'),
-        'output': get_xrandr_output()
+        'output': get_xrandr_output() if has_x11(cfg) else None
     })
 
 
@@ -1277,8 +1314,8 @@ def set_screen():
     cfg = read_config()
     cfg['screen_rotation'] = rotation
     write_config(cfg)
-    if is_wpe(cfg):
-        # WPE takes the rotation as a DRM platform parameter at launch: restart the browser
+    if not has_x11(cfg):
+        # WPE and Cage get the rotation when the browser is launched: restart it
         restart_avakiosc_service()
         return jsonify({'ok': True, 'warning': 'Rotation saved, restarting the browser'})
     try:
@@ -1288,13 +1325,32 @@ def set_screen():
     return jsonify({'ok': True})
 
 
+INPUT_OPTIONS = ('hide_cursor', 'disable_touch', 'disable_keyboard')
+
+
+@app.route('/api/input', methods=['POST'])
+@require_auth
+def set_input():
+    """Mouse pointer, touch and keyboard of the kiosk: saved, and applied without a restart"""
+    body = request.get_json(force=True, silent=True) or {}
+    changes = {key: body[key] for key in INPUT_OPTIONS if key in body}
+    if not changes or not all(isinstance(value, bool) for value in changes.values()):
+        return jsonify({'error': f'send true or false for one of {", ".join(INPUT_OPTIONS)}'}), 400
+    cfg = read_config()
+    cfg.update(changes)
+    write_config(cfg)
+    for key, value in changes.items():
+        send_osc(key, int(value))
+    return jsonify({'ok': True})
+
+
 @app.route('/api/keyboard', methods=['GET'])
 @require_auth
 def get_keyboard():
     cfg = read_config()
     return jsonify({
-        'available': not is_wpe(cfg),
-        'enabled': cfg.get('virtual_keyboard', True) and not is_wpe(cfg),
+        'available': has_keyboard(cfg),
+        'enabled': cfg.get('virtual_keyboard', True) and has_keyboard(cfg),
         'running': is_onboard_running()
     })
 
@@ -1307,8 +1363,8 @@ def set_keyboard():
     if not isinstance(enabled, bool):
         return jsonify({'error': 'enabled must be a boolean'}), 400
     cfg = read_config()
-    if is_wpe(cfg):
-        return jsonify({'error': 'The on-screen keyboard needs X11; not available with the WPE browser engine'}), 400
+    if not has_keyboard(cfg):
+        return jsonify({'error': 'The on-screen keyboard is not installed on this device'}), 400
     cfg['virtual_keyboard'] = enabled
     write_config(cfg)
     if enabled:

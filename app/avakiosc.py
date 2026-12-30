@@ -37,10 +37,15 @@ state = {
     'chrome_browser': None,
     'chrome_tab': None,
     'reset_timer': None,
+    'input_error': False,         # reported once
+    'page_error': False,          # reported once
+    'page_pending': False,        # opened before its app had a page: load it again once it has one
     'running': True,
     'osc_server': None,
     'udp_socket': None,
     'screensaver_active': False,
+    'cursor_script_id': None,
+    'wanted_url': None,           # the page asked for last: loaded again when it could not be reached
     'on_screensaver': False,      # the screensaver is the page shown (a remote goto can leave it)
     'browser_lock': threading.RLock(),   # launch / terminate / crash restart, one at a time
 }
@@ -51,7 +56,8 @@ DEFAULT_CONFIG = {
     'osc_bind': '0.0.0.0', 'osc_port': 9000, 'udp_text_bind': '0.0.0.0',
     'udp_text_port': 9100, 'reset_time': 3600, 'hmac_secret': '', 'allowed_ips': [],
     'chrome_cmd_template': "chromium --no-first-run --disable-infobars --kiosk --start-maximized --remote-debugging-port={debug} '{url}'",
-    'screensaver_enabled': True, 'screensaver_timeout': 120
+    'screensaver_enabled': True, 'screensaver_timeout': 120,
+    'hide_cursor': False, 'disable_touch': False, 'disable_keyboard': False, 'suppress_dialogs': True
 }
 
 
@@ -121,6 +127,57 @@ def browser_engine():
     return state['config'].get('browser_engine', 'chromium')
 
 
+def on_wayland():
+    """True when Chromium runs on the Cage compositor (display_server: wayland) instead of X11"""
+    return browser_engine() != 'wpe' and state['config'].get('display_server', 'x11') == 'wayland'
+
+
+def wayland_env():
+    """Environment of a client of the kiosk user's Wayland session"""
+    env = os.environ.copy()
+    env['XDG_RUNTIME_DIR'] = env.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+    env['WAYLAND_DISPLAY'] = state['config'].get('wayland_display') or 'wayland-0'
+    env.pop('DISPLAY', None)
+    return env
+
+
+# wlr-randr counts counter-clockwise, like "left" of xrandr
+WAYLAND_ROTATION = {'normal': 'normal', 'left': '90', 'inverted': '180', 'right': '270'}
+
+
+def wayland_outputs(listing):
+    """Output names from what wlr-randr prints: they start in the first column"""
+    return [line.split()[0] for line in listing.splitlines() if line and not line[0].isspace()]
+
+
+def apply_wayland_rotation():
+    """Cage starts unrotated: set the configured rotation (touch input follows the output)"""
+    transform = WAYLAND_ROTATION.get(state['config'].get('screen_rotation', 'normal'), 'normal')
+    try:
+        listing = subprocess.check_output(['wlr-randr'], env=wayland_env(), text=True, timeout=5)
+        for output in wayland_outputs(listing):
+            subprocess.run(['wlr-randr', '--output', output, '--transform', transform],
+                           env=wayland_env(), check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as e:
+        logger.error(f"Screen rotation: {e}")
+
+
+def wait_for_wayland(timeout=60):
+    """Chromium needs the Cage session (autologin on tty1) to be up first."""
+    env = wayland_env()
+    sock = os.path.join(env['XDG_RUNTIME_DIR'], env['WAYLAND_DISPLAY'])
+    deadline = time.monotonic() + timeout
+    while state['running'] and time.monotonic() < deadline:
+        try:
+            with socket.socket(socket.AF_UNIX) as s:   # the file alone can be left over from a crash
+                s.connect(sock)
+            return True
+        except OSError:
+            time.sleep(0.2)
+    logger.warning(f"No Wayland session at {sock} after {timeout}s, starting the browser anyway")
+    return False
+
+
 def wait_for_x(timeout=60):
     """Chromium needs the kiosk X session (autologin + xinit on tty1) to be up first."""
     display = os.environ.get('DISPLAY', ':0').split(':')[-1].split('.')[0] or '0'
@@ -149,7 +206,7 @@ def _launch_browser(target_url=None):
     if state['chrome_process']:
         logger.warning("Browser already running")
         return
-    state['screensaver_active'] = state['on_screensaver'] = False
+    state['screensaver_active'] = state['on_screensaver'] = state['page_pending'] = False
     
     url = target_url or home_url()
     if url and url.lstrip().startswith('-'):
@@ -160,13 +217,21 @@ def _launch_browser(target_url=None):
     while not wait_for_local_url(url, min(5, deadline - time.monotonic())):
         if not state['running'] or time.monotonic() >= deadline:
             logger.warning(f"{url} has no page yet, opening anyway")
+            state['page_pending'] = True
             break
         if not target_url:
             url = home_url()  # an app that ignores its PORT is only found once it listens
     if browser_engine() == 'wpe':
         launch_wpe(url)
         return
-    wait_for_x()
+    state['wanted_url'] = url
+    env = None
+    if on_wayland():
+        if wait_for_wayland():
+            apply_wayland_rotation()
+        env = wayland_env()
+    else:
+        wait_for_x()
     # The URL can come from the network (OSC/UDP "start <url>"): it is put into the argument
     # list after splitting the template, never through a shell, so quotes in it can't run commands.
     url_token = '\x00AVKURL\x00'
@@ -177,10 +242,12 @@ def _launch_browser(target_url=None):
     cmd = [part.replace(url_token, url or '') for part in shlex.split(template)]
     if 'chrom' in os.path.basename(cmd[0]) and '--hide-scrollbars' not in cmd:
         cmd.insert(1, '--hide-scrollbars')  # would be a grey bar on the kiosk; pages still scroll by touch, wheel and keys
+    if env and not any(part.startswith('--ozone-platform=') for part in cmd):
+        cmd.insert(1, '--ozone-platform=wayland')
     
     logger.info(f"Launching: {cmd}")
     # Output is discarded: an unread PIPE fills up and eventually blocks the browser.
-    state['chrome_process'] = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    state['chrome_process'] = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     # Chromium opens its DevTools port only once it is up, which takes well over the old fixed
     # 3 s on slow ARM boards: keep trying, otherwise every OSC/WebAdmin command is ignored.
@@ -207,14 +274,72 @@ def _close_tab():
         state['chrome_tab'] = None
 
 
+def cursor_script():
+    """Hides the mouse pointer on the page. A stylesheet object, because a page's own security
+    policy can refuse a <style> element."""
+    css = '*,*::before,*::after{cursor:none!important}' if state['config'].get('hide_cursor') else ''
+    return ("(()=>{let s=window.__avk_cursor;if(!s){s=window.__avk_cursor=new CSSStyleSheet();"
+            "document.adoptedStyleSheets=[...document.adoptedStyleSheets,s]}"
+            f"s.replaceSync('{css}')}})()")
+
+
+def apply_cursor(tab):
+    """On the page shown now and on every later one"""
+    if state['cursor_script_id']:
+        tab.call_method('Page.removeScriptToEvaluateOnNewDocument', _timeout=5, identifier=state['cursor_script_id'])
+        state['cursor_script_id'] = None
+    script = cursor_script()
+    if state['config'].get('hide_cursor'):
+        r = tab.call_method('Page.addScriptToEvaluateOnNewDocument', _timeout=5, source=script)
+        state['cursor_script_id'] = r['identifier']
+    tab.call_method('Runtime.evaluate', _timeout=5, expression=script)
+
+
+def close_dialog(tab, kind):
+    """Answers a message box of a page: nobody may be there to do it, and it blocks the page"""
+    logger.info(f"Closed a message box of the page ({kind})")
+    try:
+        tab.call_method('Page.handleJavaScriptDialog', _timeout=5, accept=kind in ('alert', 'beforeunload'))
+    except Exception as e:
+        logger.warning(f"Message box: {e}")
+
+
+def close_extra_window(tab, target):
+    """Closes a window or tab that the page opened. The browser policy refuses them only as long as
+    nobody has tapped, and without a tab bar there is no way back from one."""
+    if target.get('type') != 'page' or not target.get('openerId'):
+        return
+    logger.info(f"Closed a window that the page opened: {target.get('url') or 'no address yet'}")
+    try:
+        tab.call_method('Target.closeTarget', _timeout=5, targetId=target['targetId'])
+    except Exception as e:
+        logger.warning(f"Extra window: {e}")
+
+
+def prepare_tab(tab):
+    state['cursor_script_id'] = None   # belongs to the connection before
+    if state['config'].get('suppress_dialogs', True):
+        tab.set_listener('Page.javascriptDialogOpening', lambda **event: close_dialog(tab, event.get('type')))
+        tab.set_listener('Target.targetCreated', lambda **event: close_extra_window(tab, event.get('targetInfo', {})))
+    tab.call_method('Page.enable', _timeout=5)
+    tab.call_method('Target.setDiscoverTargets', _timeout=5, discover=True)
+    apply_cursor(tab)
+
+
 def _connect_devtools():
     """Attach to the browser's first tab, replacing an earlier connection; raises if there is none yet"""
     _close_tab()
     state['chrome_browser'] = pychrome.Browser(url=f"http://127.0.0.1:{state['config'].get('debug_port', 9222)}")
-    tabs = state['chrome_browser'].list_tab(timeout=5)
+    # Chromium's own windows (address bar suggestions) are in the list too
+    tabs = [tab for tab in state['chrome_browser'].list_tab(timeout=5)
+            if not str(tab._kwargs.get('url', '')).startswith(('chrome://omnibox', 'devtools://'))]
     if not tabs:
         raise RuntimeError('no tab open yet')
     tabs[0].start()
+    try:
+        prepare_tab(tabs[0])
+    except Exception as e:
+        logger.warning(f"Pointer and message box settings: {e}")
     state['chrome_tab'] = tabs[0]
 
 
@@ -338,6 +463,44 @@ def check_browser():
             schedule_auto_reset()
 
 
+def can_connect(url):
+    """Whether something answers at the address; True when that cannot be told (files, bad addresses)"""
+    try:
+        parsed = urlparse(url or '')
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+            return True
+        socket.create_connection((parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80)), timeout=2).close()
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+BLACK_PAGE = "document.documentElement.innerHTML='';document.documentElement.style.background='#000'"
+
+
+def recover_error_page():
+    """Chromium stays on its "This site can't be reached" page for good: show black instead, and
+    load the page again as soon as its server answers"""
+    with state['browser_lock']:
+        tab, url = state['chrome_tab'], state['wanted_url']
+        if not tab or not url:
+            return
+        r = tab.call_method('Runtime.evaluate', _timeout=5, expression='location.protocol', returnByValue=True)
+        if r.get('result', {}).get('value') != 'chrome-error:' and not state['page_pending']:
+            state['page_error'] = False
+            return
+        tab.call_method('Runtime.evaluate', _timeout=5, expression=BLACK_PAGE)
+        if not state['page_error']:
+            logger.warning(f"{url} cannot be reached, trying until it works")
+            state['page_error'] = True
+    # Node-RED accepts connections before it has its pages, and "Cannot GET" would stay
+    if can_connect(url) and wait_for_local_url(url, 1):
+        with state['browser_lock']:
+            if state['chrome_tab'] is tab and state['wanted_url'] == url:
+                state['page_pending'] = False
+                tab.call_method('Page.navigate', _timeout=5, url=url)
+
+
 def cap_wpe_log():
     """cog can run for months: don't let its output fill the disk"""
     path = os.path.expanduser(WPE_LOG)
@@ -356,7 +519,10 @@ def init_browser_monitor_thread():
             try:
                 if browser_engine() == 'wpe':
                     cap_wpe_log()
+                apply_input_blocks()
                 check_browser()
+                if browser_engine() != 'wpe':
+                    recover_error_page()
             except Exception as e:
                 logger.error(f"Browser monitor error: {e}")
 
@@ -406,6 +572,8 @@ def goto_url(url):
         ok = tab_command("Page.navigate", url=url)
     if ok:
         state['on_screensaver'] = url == SCREENSAVER_URL
+        state['wanted_url'] = url
+        state['page_pending'] = False
         logger.info(f"Navigated: {url}")
         schedule_auto_reset()
     return ok
@@ -472,7 +640,7 @@ SCREENSAVER_URL = f"file://{os.path.join(os.path.dirname(os.path.abspath(__file_
 
 class InputActivity:
     """Time of the last keyboard/mouse/touch event, read straight from /dev/input/event*
-    (needs the 'input' group). Used for the screensaver when there is no X server (WPE)."""
+    (needs the 'input' group). Used for the screensaver when there is no X server (WPE, Cage)."""
 
     def __init__(self, pattern='/dev/input/event*', rescan=30):
         self.pattern = pattern
@@ -527,9 +695,60 @@ class InputActivity:
 input_activity = InputActivity()
 
 
+# ── Block touch and keyboard ──────────────────────────────────────────────────
+# The kernel can silence a single input device ("inhibited", since Linux 5.11), whatever shows the
+# picture. A udev rule of setup-avakiosc.sh lets the 'input' group write to it.
+INPUT_BLOCKS = (('disable_touch', 'ID_INPUT_TOUCHSCREEN'), ('disable_keyboard', 'ID_INPUT_KEYBOARD'))
+
+
+def input_blocked(udev_data, config):
+    """Whether the settings block a device, from its udev record; None = not a device they are about"""
+    kinds = [key for key, kind in INPUT_BLOCKS if f'E:{kind}=1' in udev_data.split('\n')]
+    return any(config.get(key) for key in kinds) if kinds else None
+
+
+def apply_input_blocks(sys_root='/sys/class/input', udev_root='/run/udev/data'):
+    """Also called every few seconds, for devices that were plugged in"""
+    for path in glob.glob(os.path.join(sys_root, 'event*')):
+        try:
+            with open(os.path.join(path, 'dev')) as f:
+                number = f.read().strip()
+            with open(os.path.join(udev_root, f'c{number}')) as f:
+                blocked = input_blocked(f.read(), state['config'])
+            if blocked is None:
+                continue
+            with open(os.path.join(path, 'device', 'inhibited')) as f:
+                if f.read().strip() == str(int(blocked)):
+                    continue
+            with open(os.path.join(path, 'device', 'inhibited'), 'w') as f:
+                f.write(str(int(blocked)))
+            logger.info(f"{'Blocked' if blocked else 'Allowed'} input device {os.path.basename(path)}")
+        except FileNotFoundError:
+            continue   # unplugged, or a kernel without it
+        except OSError as e:
+            if not state['input_error']:
+                logger.error(f"Block touch/keyboard: {e}")
+            state['input_error'] = True
+
+
+def set_input_option(name, value):
+    """hide_cursor, disable_touch, disable_keyboard: at once, until the kiosk restarts"""
+    state['config'][name] = str(value).strip().lower() in ('1', 'true', 'on', 'yes', '1.0')
+    if name != 'hide_cursor':
+        state['input_error'] = False
+        apply_input_blocks()
+        return
+    with state['browser_lock']:
+        if state['chrome_tab']:
+            try:
+                apply_cursor(state['chrome_tab'])
+            except Exception as e:
+                logger.error(f"Mouse pointer: {e}")
+
+
 def get_idle_seconds():
-    """Seconds since the last user input: xprintidle on X11, /dev/input for WPE; None if unknown"""
-    if browser_engine() == 'wpe':
+    """Seconds since the last user input: xprintidle on X11, /dev/input without X; None if unknown"""
+    if browser_engine() == 'wpe' or on_wayland():
         return input_activity.idle_seconds()
     try:
         out = subprocess.check_output(['xprintidle'], timeout=3)
@@ -557,7 +776,7 @@ def init_screensaver_thread():
     """Poll X11 idle time and toggle the screensaver when the configured timeout is reached"""
     if not state['config'].get('screensaver_enabled', True):
         return
-    if browser_engine() == 'wpe':
+    if browser_engine() == 'wpe' or on_wayland():
         input_activity.start()
 
     def loop():
@@ -599,6 +818,8 @@ def dispatch_command(cmd_name, cmd_params):
         purge_browser_data()
     elif cmd_name == 'status':
         logger.info(f"Status: {query_status()}")
+    elif cmd_name in ('hide_cursor', 'disable_touch', 'disable_keyboard'):
+        set_input_option(cmd_name, cmd_params.get('value', 1))
     elif cmd_name == 'set_reset_time':
         state['config']['reset_time'] = int(cmd_params.get('seconds', 0))
         schedule_auto_reset()
@@ -625,6 +846,8 @@ def init_osc_protocol():
     disp.map("/reload", lambda a, *args: dispatch_command('reload', {}))
     disp.map("/goto", lambda a, url: dispatch_command('goto', {'url': url}))
     disp.map("/set_reset_time", lambda a, s: dispatch_command('set_reset_time', {'seconds': s}))
+    for name in ('hide_cursor', 'disable_touch', 'disable_keyboard'):
+        disp.map(f"/{name}", lambda a, value=1, *args: dispatch_command(a.lstrip('/'), {'value': value}))
     disp.map("/clear", lambda a, *args: dispatch_command('clear', {}))
     disp.map("/status", lambda a, *args: dispatch_command('status', {}))
     
@@ -674,6 +897,8 @@ def init_udp_protocol():
                     params['url'] = arguments[0] if arguments else None
                 elif verb == 'set_reset_time':
                     params['seconds'] = arguments[0] if arguments else 0
+                elif verb in ['hide_cursor', 'disable_touch', 'disable_keyboard'] and arguments:
+                    params['value'] = arguments[0]
                 
                 dispatch_command(verb, params)
             except Exception as e:
@@ -695,6 +920,7 @@ def main():
     config_file = os.environ.get('AVAKIOSC_CONFIG', '/etc/avakiosc/config.yaml')
     read_yaml_config(config_file)
     
+    apply_input_blocks()
     init_osc_protocol()
     init_udp_protocol()
     init_screensaver_thread()
