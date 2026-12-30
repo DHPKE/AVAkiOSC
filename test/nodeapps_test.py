@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """App manager of the Debian kiosk: python3 test/nodeapps_test.py (Linux, needs PyYAML and Node.js in the PATH)"""
 
-import io, json, os, shutil, sys, tempfile, unittest, zipfile
+import io, json, os, shutil, subprocess, sys, tempfile, unittest, zipfile
 from unittest import mock
 
 BASE = tempfile.mkdtemp()
@@ -98,6 +98,18 @@ class Apps(unittest.TestCase):
         self.assertIsNone(nodeapps.list_apps()[0]['roomwire']['core'])
         self.state = 'active'
         self.assertEqual(nodeapps.list_apps()[0]['roomwire']['core'], 'Connected')
+
+    def test_after_the_first_update_with_an_old_installer(self):
+        tools = os.path.join(BASE, 'tools')   # it only brings the files that it knows
+        shutil.copytree(nodeapps.TOOLS, tools, ignore=shutil.ignore_patterns('app-roomwire.js'), dirs_exist_ok=True)
+        self.is_enabled = True
+        with mock.patch.object(nodeapps, 'TOOLS', tools):
+            self.install({'index.js': 'console.log("it runs"); process.exit()', 'package.json': '{}', 'node_modules/a/index.js': ''}, 'demo', is_roomwire=False)
+            self.assertEqual(nodeapps.list_apps()[0]['error'], None)
+            out = subprocess.run(['node', os.path.join(tools, 'app-launcher.js'), nodeapps._state_file('demo', '.launch.json')], capture_output=True, text=True, timeout=20)
+            self.assertIn('it runs', out.stdout, out.stderr)
+            with self.assertRaisesRegex(nodeapps.AppError, 'once more'):
+                self.install(name='house')
 
     def test_pages(self):
         self.install(name='house')

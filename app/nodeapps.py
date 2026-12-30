@@ -643,6 +643,9 @@ def install_upload(fileobj, filename, name=None, port=None, is_roomwire=False):
         raise AppError('Node.js apps are disabled')
     if not runtime_installed():
         raise AppError('The Node.js runtime is not installed')
+    if is_roomwire and not os.path.isfile(os.path.join(TOOLS, 'app-roomwire.js')):
+        # like app-tool.js above
+        raise AppError('app-roomwire.js is missing: run setup-avakiosc.sh --update once more')
     os.makedirs(STATE_DIR, exist_ok=True)
     staging = tempfile.mkdtemp(prefix='.upload-', dir=APPS_DIR)
     try:

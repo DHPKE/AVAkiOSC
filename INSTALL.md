@@ -289,7 +289,7 @@ How it works:
 - Turning the feature off in the WebAdmin stops all apps and keeps them from starting at boot.
 - `node`, `npm` and `npx` are on the `PATH` for login shells (`/etc/profile.d/avakiosc-node.sh`). **Install / Retry Node.js runtime** in the WebAdmin downloads the runtime again; this needs internet access.
 
-> After an update from a version without Node-RED support, run `--update` a second time: the first run still uses the old list of files.
+> After an update from a version without Node-RED support or without Roomwire (before 0.2.4), run `--update` a second time: the first run still uses the old list of files.
 
 > Uploaded apps run with the kiosk user's permissions. Only upload code you trust, and protect the WebAdmin with a strong password.
 

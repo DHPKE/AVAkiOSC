@@ -10,7 +10,6 @@ const Module = require('module')
 const net = require('net')
 const path = require('path')
 const { spawn, spawnSync } = require('child_process')
-const { connectSettings, followProject, followStatus } = require('./app-roomwire.js')
 
 const INPUTS_INTERVAL = 1000
 const BEAT_INTERVAL = 10 * 1000
@@ -169,6 +168,7 @@ if (spec.useNpm) {
   followOutputs()
   followPorts()
   if (spec.roomwire) {
+    const { connectSettings, followProject, followStatus } = require('./app-roomwire.js')
     connectSettings(launch.dir)
     followProject(launch.dir, () => {
       console.log('[avakiosc] Roomwire Studio changed the connection to the Core, starting again')

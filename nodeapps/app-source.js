@@ -8,7 +8,6 @@ const path = require('path')
 const { spawnSync } = require('child_process')
 const { readAppData, linkOpenVariables } = require('./app-data.js')
 const { NODE_RED_VERSION, parseFlows, getDeclaredModules, findDashboardPage, createSettings } = require('./app-flows.js')
-const { findRoomwire, describeRoomwire } = require('./app-roomwire.js')
 const { unzip } = require('./unzip.js')
 const { isPackedFolder, unpackFolder } = require('./unpack-folder.js')
 
@@ -130,6 +129,8 @@ function openNode (app, { name }) {
   const manifest = exists(app, 'package.json') ? readJsonFile(app, 'package.json') : { name: 'app', private: true }
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw new Error('package.json must contain a JSON object')
   if (!exists(app, 'package.json')) writeManifest(app, manifest)
+  // An installer of the Debian kiosk from before this file does not bring it with its first update
+  const { findRoomwire, describeRoomwire } = exists(__dirname, 'app-roomwire.js') ? require('./app-roomwire.js') : { findRoomwire: () => null }
   const project = findRoomwire(app)
   const { brightsign = manifest.brightsign, ...roomwire } = project ? describeRoomwire(app, project, manifest) : {}
   return {
