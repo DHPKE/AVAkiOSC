@@ -3,7 +3,7 @@
 // App data: values that an app asks for (inputs) and shows (outputs) in the WebAdmin.
 // Works with the "brightsign" part of package.json, so apps for BrightSign Pack run unchanged.
 // As a command, for the Debian WebAdmin:
-//   node app-data.js get <spec.json> <inputs.json> <run.json>          prints the data
+//   node app-data.js get <spec.json> <inputs.json> <run.json> [<app>]  prints the data
 //   node app-data.js set <spec.json> <inputs.json> < changes.json      saves changes
 const fs = require('fs')
 const path = require('path')
@@ -15,6 +15,12 @@ const NAME = /^[A-Za-z_][A-Za-z0-9_]{0,59}$/
 const RESERVED_NAMES = ['PORT', 'PATH', 'HOME', 'NODE_PATH', 'NODE_OPTIONS']
 const SECRET_NAME = /TOKEN|SECRET|PASS|KEY|CREDENTIAL/i
 const MAX_LENGTH = 64 * 1024
+/** Set by the system or by tools: nothing that somebody would enter for an app. */
+const SYSTEM_NAME = /^(NODE_|NPM_|NR_|XDG_|LC_|AVAKIOSC|DBUS_|SYSTEMD_|(CI|DEBUG|USER|USERNAME|LOGNAME|HOSTNAME|COMPUTERNAME|USERPROFILE|APPDATA|LOCALAPPDATA|PROGRAMDATA|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|PWD|INIT_CWD|SHELL|TERM|LANG|DISPLAY|WAYLAND_DISPLAY|NO_COLOR|FORCE_COLOR|BABEL_ENV|JEST_WORKER_ID)$)/i
+const CODE_FILE = /\.([cm]?[jt]s)$/
+const NOT_THE_APP = new Set(['node_modules', 'test', 'tests', '__tests__', 'coverage'])
+const MAX_FILES = 1000
+const MAX_FILE_SIZE = 1024 * 1024
 
 const isUsable = (name) => typeof name === 'string' && NAME.test(name) && !RESERVED_NAMES.includes(name.toUpperCase())
 const describe = (name) => ({ name, label: name, type: SECRET_NAME.test(name) ? 'secret' : 'text' })
@@ -78,10 +84,97 @@ function linkOpenVariables (flows, isExport) {
   for (const variable of findOpenVariables(flows, isExport)) Object.assign(variable, { type: 'env', value: variable.name })
 }
 
+// ── Variables that an app uses without describing them ─────────────────────
+
+/** The names that JavaScript reads from process.env. An assignment alone is not a use. */
+function findInCode (source) {
+  const code = source.replace(/^\s*(\/\/|\*|\/\*).*$/gm, '')
+  const names = [...code.matchAll(/\bprocess\.env(?:\.|\?\.|\[\s*(['"`]))([A-Za-z_]\w*)(?:\1\s*\])?(?!\w|\s*=(?!=))/g)].map((match) => match[2])
+  for (const [, list] of code.matchAll(/\{([^{}]*)\}\s*=\s*process\.env\b(?!\s*[.[])/g)) {
+    names.push(...list.split(',').map((part) => part.trim().split(/[\s:=]/)[0]))
+  }
+  return names
+}
+
+/** env.get('NAME') in function nodes, $env('NAME') in JSONata. */
+const findInFunction = (source) => [...source.matchAll(/(?:\benv\.get|\$env)\(\s*(['"`])(?:\$parent\.)*([A-Za-z_]\w*)\1/g)].map((match) => match[2])
+
+/** Fields such as payloadType: 'env' say that the field payload has the name of a variable. */
+const TYPED_FIELDS = { type: 'value', vt: 'v', tot: 'to', fromt: 'from', pt: 'p' }
+
+function findInFlows (flows) {
+  const names = []
+  const own = new Set() // have their value in the flow, or get it from there
+  const visit = (value) => {
+    if (typeof value === 'string') {
+      const [, name] = /^\$\{(\w+)\}$/.exec(value) || [] // Node-RED only replaces it when it is the whole field
+      if (name) names.push(name)
+      names.push(...findInFunction(value))
+    } else if (value && typeof value === 'object') {
+      for (const [key, content] of Object.entries(value)) {
+        if (content === 'env') {
+          const text = value[TYPED_FIELDS[key] || key.replace(/Type$/, '')]
+          if (typeof text === 'string') names.push(...(text.includes('${') ? [...text.matchAll(/\$\{(\w+)\}/g)].map((match) => match[1]) : [text]))
+        }
+        visit(content)
+      }
+    }
+  }
+  for (const node of flows) {
+    for (const { name, type, value } of Array.isArray(node.env) ? node.env : []) if (type !== 'env' || value !== name) own.add(name)
+    visit(node)
+  }
+  return names.filter((name) => !own.has(name))
+}
+
+function listCode (dir, files = []) {
+  let entries = []
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { /* not readable */ }
+  for (const entry of entries) {
+    if (files.length >= MAX_FILES) break
+    const file = path.join(dir, entry.name)
+    if (entry.isDirectory() && !entry.name.startsWith('.') && !NOT_THE_APP.has(entry.name)) listCode(file, files)
+    else if (entry.isFile() && CODE_FILE.test(entry.name) && fs.statSync(file).size <= MAX_FILE_SIZE) files.push(file)
+  }
+  return files
+}
+
+/** Describes the variables that the app uses, but does not ask for. Only reads the app. */
+function findUsed (dir, { flowFile, inputs = [] }) {
+  const read = (file) => { try { return fs.readFileSync(path.join(dir, file), 'utf8') } catch { return '' } }
+  const readEnv = (file) => { try { return parseEnv(read(file)) } catch { return {} } }
+  const names = [...Object.keys(readEnv('.env.example')), ...Object.keys(readEnv('.env'))]
+  if (flowFile) {
+    const content = readJson(path.join(dir, flowFile), [])
+    names.push(...findInFlows((Array.isArray(content) ? content : content.flows) || []))
+  }
+  for (const file of listCode(dir)) names.push(...findInCode(fs.readFileSync(file, 'utf8')))
+
+  const known = new Set(inputs.map(({ name }) => name))
+  const file = readEnv('.env')
+  return [...new Set(names)].filter((name) => isUsable(name) && !SYSTEM_NAME.test(name) && !known.has(name)).sort().map((name) => {
+    const input = describe(name)
+    const value = Object.hasOwn(file, name) ? file[name] : ''
+    return { ...input, hint: value ? 'From the .env file of the app' : 'The app uses it. Empty = its own default', value: input.type === 'secret' ? '' : value, is_set: value !== '', is_found: true }
+  })
+}
+
+/** Reads the description of an installed app. Those from earlier versions do not have the used variables yet. */
+function readSpec (file, dir) {
+  const spec = readJson(file, {})
+  if (spec.used || !dir || !fs.existsSync(dir)) return spec
+  spec.used = findUsed(dir, spec)
+  try {
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(spec, null, 2))
+    fs.renameSync(`${file}.tmp`, file)
+  } catch { /* looks again next time */ }
+  return spec
+}
+
 /** What the WebAdmin shows. saved: what was entered, [{ name, value, type? }]. run: written by the launcher. */
 function describeData (spec, saved = [], run = {}) {
   const entered = new Map(saved.map((i) => [i.name, i]))
-  const described = spec.inputs || []
+  const described = [...(spec.inputs || []), ...(spec.used || [])]
   const known = new Set(described.map(({ name }) => name))
   const inputs = [
     ...described,
@@ -133,14 +226,14 @@ function writeInputs (file, inputs) {
 }
 
 if (require.main === module) {
-  const [action, spec, inputs, run] = process.argv.slice(2)
+  const [action, spec, inputs, run, app] = process.argv.slice(2)
   try {
     if (action === 'set') writeInputs(inputs, changeInputs(readInputs(inputs), JSON.parse(fs.readFileSync(0, 'utf8'))))
-    console.log(JSON.stringify(action === 'set' ? { ok: true } : describeData(readJson(spec, {}), readInputs(inputs), readJson(run, {}))))
+    console.log(JSON.stringify(action === 'set' ? { ok: true } : describeData(readSpec(spec, app), readInputs(inputs), readJson(run, {}))))
   } catch (e) {
     console.log(JSON.stringify({ error: e.message }))
     process.exitCode = 1
   }
 }
 
-module.exports = { readAppData, linkOpenVariables, describeData, changeInputs, readJson, readInputs, writeInputs }
+module.exports = { readAppData, linkOpenVariables, findUsed, readSpec, describeData, changeInputs, readJson, readInputs, writeInputs }

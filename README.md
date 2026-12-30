@@ -120,13 +120,13 @@ Protected by HTTP Basic Auth — default credentials: `admin` / `changeme`.
 | **Startup** | What loads at the start (a website or an app), and when the kiosk returns to it |
 | **Schedule** | Times at which the page is loaded again, time server |
 | **Display and input** | Mouse pointer, touch, keyboard, test picture |
-| **Network** | Name and addresses to copy, IP settings (Linux) |
-| **System** | Device name, watchdog, start with the computer, restart, quit |
+| **Network** | Name and addresses to copy, IP settings (Linux; the desktop app needs NetworkManager for them) |
+| **System** | Device name, watchdog, always on top, restart. In the desktop app also start with the computer and quit |
 | **Commands** | All OSC, UDP and HTTP commands with your own values, ready to copy into a control system |
 
 ### Watchdog
 
-The desktop app starts a small second process, which starts AVAkiOSC again when it crashes, or when it does not respond for two minutes. If it keeps crashing, the pause before the next start grows up to a minute. To end AVAkiOSC, use **Quit** on the **System** page: a program that is ended in the task manager comes back. Switch the watchdog off there, or with `watchdog: false` in the configuration. It does not run with `--no-kiosk`. On the Debian kiosk, systemd does the same.
+The desktop app starts a small second process, which starts AVAkiOSC again when it crashes, or when it does not respond for two minutes. If it keeps crashing, the pause before the next start grows up to a minute. To end AVAkiOSC, use **Quit** on the **System** page: a program that is ended in the task manager comes back. Switch the watchdog off there, or with `watchdog: false` in the configuration. It does not run with `--no-kiosk`. On the Debian kiosk, systemd does the same, and a page that crashes, or hangs for more than a minute, is loaded in a new browser.
 
 The desktop app also looks after what it shows: a page that crashes, or does not respond for two minutes, is loaded again. After a crash of the graphics process, such as during the update of a driver, the page is loaded again too, and after several of them AVAkiOSC starts again. When the cache on the disk is larger than 500 MB, it is emptied. What websites store themselves, such as offline data, is not: **Clear browser data** deletes it, and logins too.
 
@@ -156,7 +156,7 @@ Good to know:
 - **Page:** a Node-RED dashboard is found automatically. Enter another page under **Data**. While the app starts, the kiosk says so, and loads the page as soon as it is there.
 - **Updates:** upload an app with the same name. The old version runs until the new one is installed, and stays if that fails. Files that the app wrote into its own folder are lost.
 - **Crashes:** an app that ends is started again, after a longer pause each time (up to a minute). In the desktop app, one that does not respond for two minutes too, unless it needs a start script.
-- **Data:** the inputs and outputs work as in [App data of BrightSign Pack](https://github.com/DHPKE/BrightsignApp/blob/main/docs/app-data.md): `brightsign` in `package.json`, empty variables in flow tabs, `process.on('brightsign-inputs')`, `process.emit('brightsign-output')` and `setOutput` in function nodes. You can add any other environment variable. They are stored as plain text.
+- **Data:** shows every variable that the app describes or uses (`process.env.NAME`, `env.get('NAME')` in function nodes, `${NAME}` in the fields of other nodes, `.env`). The inputs and outputs work as in [App data of BrightSign Pack](https://github.com/DHPKE/BrightsignApp/blob/main/docs/app-data.md): `brightsign` in `package.json`, empty variables in flow tabs, `process.on('brightsign-inputs')`, `process.emit('brightsign-output')` and `setOutput` in function nodes. You can add any other environment variable. They are stored as plain text.
 - **Differences to a player:** modules with compiled code work here. What needs a BrightSign player, such as `@brightsign/...` modules, does not.
 - **Security:** apps can do everything that AVAkiOSC may do on the computer, and whoever has the password of the web admin panel can upload them. Change the default password first.
 
@@ -174,7 +174,7 @@ Default port: **9000 UDP**
 | `/start` | *(optional)* `string url` | Navigate to URL (or home if no arg) |
 | `/home` | — | Navigate to home URL |
 | `/stop` | — | Navigate to `about:blank` |
-| `/app` | `string name` | Show an uploaded app (desktop app only) |
+| `/app` | `string name` | Show an uploaded app |
 | `/reload` | — | Reload current page |
 | `/restart` | *(optional)* `string url` | Navigate to URL (or home) |
 | `/clear` | — | Clear browser cache and storage |
@@ -182,7 +182,8 @@ Default port: **9000 UDP**
 | `/status` | — | Log current status to console |
 | `/test_mode` | `int` 1 or 0 | Test picture with the name and IP addresses |
 | `/hide_cursor`, `/disable_touch`, `/disable_keyboard` | `int` 1 or 0 | Hide the mouse pointer, block touch or the keyboard |
-| `/always_on_top`, `/launch_at_login` | `int` 1 or 0 | The settings of the same name |
+| `/always_on_top` | `int` 1 or 0 | Bring the page back in front when another window opens |
+| `/launch_at_login` | `int` 1 or 0 | Start with the computer (desktop app only: the Debian kiosk always does) |
 | `/restart_app` | — | Restart AVAkiOSC |
 | `/sync_ntp` | — | Set the clock from the time server |
 

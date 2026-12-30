@@ -19,6 +19,7 @@ A tarball that ships node_modules is used as-is after `npm rebuild` (native addo
 .bin links for this machine). A failed update puts the previous version back.
 """
 
+import fcntl
 import json
 import os
 import re
@@ -29,6 +30,8 @@ import tarfile
 import tempfile
 import threading
 import time
+
+import yaml
 
 BASE_DIR = os.environ.get('AVAKIOSC_BASE', '/opt/avakiosc')
 NODE_DIR = os.path.join(BASE_DIR, 'node')
@@ -814,12 +817,67 @@ def set_page(name, page):
     _write_meta(name, meta)
 
 
-def _app_data(action, name, text=''):
+def sd_notify(message):
+    """Tells systemd something about this service, such as WATCHDOG=1: "still working" (see WatchdogSec= in the unit)"""
+    address = os.environ.get('NOTIFY_SOCKET')
+    if not address:
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect('\0' + address[1:] if address.startswith('@') else address)
+            s.sendall(message.encode())
+    except OSError:
+        pass
+
+
+def write_config(path, cfg):
+    """Replaces the settings in one step, so that a power cut cannot leave half of them. They hold
+    the password: readable for the service user only."""
+    path = os.path.realpath(path)
+    text = yaml.safe_dump(cfg, default_flow_style=False)
+    try:
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.config-')
+    except PermissionError:
+        # the folder belongs to somebody else: only the file itself can be written
+        with open(path, 'w') as f:
+            f.write(text)
+        return
+    try:
+        with open(fd, 'w') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def change_config(path, changes, defaults=None):
+    """Changes these settings and leaves all others as they are in the file at this moment. The kiosk
+    service and the WebAdmin both use it, one after the other: neither may write back an old value."""
+    path = os.path.realpath(path)
+    lock = os.open(os.path.dirname(path), os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(path) as f:
+            cfg = yaml.safe_load(f) or {}
+        if any(cfg.get(key, (defaults or {}).get(key)) != value for key, value in changes.items()):
+            cfg.update(changes)
+            write_config(path, cfg)
+        return cfg
+    finally:
+        os.close(lock)
+
+
+def _app_data(action, name, text='', run_file=''):
     _check_name(name)
     if not os.path.isfile(_state_file(name, '.launch.json')):
         raise AppError(f'{name} was installed before App data was there, use Reinstall')
     cmd = [os.path.join(NODE_BIN, 'node'), os.path.join(TOOLS, 'app-data.js'), action,
-           os.path.join(_work_dir(name), 'spec.json'), _state_file(name, '.inputs.json'), _state_file(name, '.run.json')]
+           os.path.join(_work_dir(name), 'spec.json'), _state_file(name, '.inputs.json'), run_file]
+    if not _busy(name) and _read_meta(name).get('status', 'ready') == 'ready':
+        cmd.append(os.path.join(APPS_DIR, name))  # to look for variables that the app does not describe
     try:
         r = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=20, env=_node_env())
         result = json.loads(r.stdout)
@@ -832,7 +890,8 @@ def _app_data(action, name, text=''):
 
 def app_data(name):
     """Inputs and outputs of the app, for the WebAdmin."""
-    data = _app_data('get', name)
+    is_running = _active_states([name]).get(name) == 'active'
+    data = _app_data('get', name, run_file=_state_file(name, '.run.json') if is_running else '')
     return dict(data, page=_read_meta(name).get('page', ''), found_page=_read_spec(name).get('page', ''))
 
 

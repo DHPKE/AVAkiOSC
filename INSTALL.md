@@ -157,6 +157,38 @@ After install, review `/etc/avakiosc/config.yaml` and change the web admin passw
 
 Who may send commands: `allowed_ips` limits OSC and UDP text to those addresses (this device is always allowed for OSC, the WebAdmin sends from it). `hmac_secret` requires a signature on every UDP text command, also on those without arguments such as `stop`; OSC has no signature, so limit it with `allowed_ips`.
 
+### Small ARM boards: Tinker Board, Raspberry Pi 4 and 5
+
+[`scripts/install-sbc.sh`](scripts/install-sbc.sh) runs the installer above and then removes everything from the system that a kiosk does not need. Start from a small image without a desktop: Armbian minimal on the Tinker Board, Raspberry Pi OS Lite (64-bit) on a Pi.
+
+```bash
+wget https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/scripts/install-sbc.sh
+sudo bash install-sbc.sh --url https://my-show-page.com --password a-strong-password
+sudo reboot
+```
+
+| Board | State |
+|---|---|
+| ASUS Tinker Board / Tinker Board S (RK3288, Armbian 26.11, Ubuntu 26.04 base) | Slim-down, quiet boot and tests done on the device |
+| Raspberry Pi 4, Raspberry Pi 5 | **Not tested on the hardware yet**, package dependencies checked against Raspberry Pi OS 13 (trixie) |
+
+What it does after the install:
+
+- **Quiet boot:** no kernel text, logo, login prompt or cursor on the screen. On the Tinker Board, messages stay on the serial port. The old boot settings are kept in `/var/lib/avakiosc-slim`.
+- **Packages:** removes tools for disks, manuals, compilers and `git`. Node.js apps with native modules that have no ready-made build need the compiler: use `--keep-compiler`.
+- **Files:** deletes manuals, translations except German and English, and on Armbian the firmware of other hardware. `/etc/dpkg/dpkg.cfg.d/avakiosc-slim` keeps updates from bringing them back.
+- **Logs:** the journal is kept in memory (16 MB at most, gone after a restart), and log files are rotated at 1 MB, checked every hour.
+
+`--dry-run` shows what would be removed, `--report` prints disk, memory, CPU and log figures, `--slim-only` does the same to a kiosk that is installed already, and `--no-slim` leaves the system alone. `setup-avakiosc.sh --uninstall` does not bring back removed packages; they are listed in `/var/lib/avakiosc-slim/removed-packages`.
+
+### Only the page on the screen
+
+Pop-up windows, message boxes of a page, notifications, downloads, printing, file dialogs and questions about location, USB, camera or microphone are refused without asking (`/etc/chromium/policies/managed/avakiosc_quiet.json`). A link that opens a new window therefore does nothing. While a page cannot be reached, the screen stays black and the page is loaded as soon as its server answers. `suppress_dialogs: false` in `config.yaml` allows windows and message boxes again. To let a page use the camera or microphone, add `VideoCaptureAllowedUrls` or `AudioCaptureAllowedUrls` to the policy file.
+
+The **Display** page of the WebAdmin has switches to hide the mouse pointer and to block touch or the keyboard. They work at once and are also OSC and UDP commands (`/hide_cursor`, `/disable_touch`, `/disable_keyboard` with 1 or 0); sent that way, they last until the kiosk restarts.
+
+The on-screen keyboard needs over 100 MB of memory and is only installed when a touchscreen is connected. `TOUCH_KEYBOARD=yes` (or `--touch`) installs it anyway.
+
 ### Hardware check and browser choice
 
 Before installing anything, the script reads the hardware from `/sys` and `/proc`: CPU architecture, RAM, display outputs (DRM/KMS connectors and whether a monitor is connected, or a legacy `/dev/fb0`), and the GPU driver behind the render node. The decision is plain script logic, so the same hardware always gets the same result:
@@ -190,6 +222,8 @@ If the install or the check fails (a missing package, a browser that crashes on 
 - `wpe_platform_params` in `config.yaml` (default `renderer=gles`) and `wpe_extra_args` are passed to cog.
 - If cog exits on its own, AVAkiOSC starts it again within a few seconds. cog's output of its last start is in `~kiosk/.cache/avakiosc-cog.log`.
 
+**Cage instead of X:** `BROWSER_ENGINE=cage` runs Chromium on the Wayland compositor Cage, without X server and on-screen keyboard. It is not the default: on a Tinker Board (three alternating runs each, 1920×1200) X with Openbox reached 58 to 60 fps with 28 to 32 % CPU, Cage 49 to 60 fps with 42 to 45 %, with the same memory in use. Other boards may differ. So far only Cage itself was measured, not an installation with it.
+
 To switch engines later, set `browser_engine: chromium` or `wpe` in `config.yaml` and reboot. The other engine's package must be installed.
 
 ### Managing the services
@@ -201,6 +235,16 @@ sudo journalctl -u avakiosc -f
 ```
 
 The service also logs to `/var/log/avakiosc/avakiosc.log` (rotated at 1 MB, three old files kept).
+
+### IP settings
+
+The web admin changes them under **Network**: DHCP, or an address, gateway and DNS server of your own (IPv4). It works with systemd-networkd (also below netplan, as on Armbian), NetworkManager (Raspberry Pi OS) and `/etc/network/interfaces`.
+
+New settings are only tried for 3 minutes. The page moves to the new address; log in there and press **Keep**. Without it the old settings come back, and also when the device restarts before that. So settings for another network cannot be prepared here: the browser has to reach the new address.
+
+With systemd-networkd, the settings are in `/etc/systemd/network/05-avakiosc-<interface>.network`. Delete that file and restart to use those of netplan again.
+
+If you are at the device itself: `sudo avakiosc-network show`, `sudo avakiosc-network try end0 manual 192.168.1.50/24 192.168.1.1 192.168.1.1`, `sudo avakiosc-network try end0 auto`, then `sudo avakiosc-network keep` or `undo`.
 
 ### Node.js apps
 
@@ -224,7 +268,7 @@ The kiosk can run your own Node.js apps and Node-RED flows and show them in the 
    - It then starts the app with `PORT=<port>` and `NODE_ENV=production`: the `start` script if there is one, otherwise the file named in `"main"`, `index.js`, `server.js` or `app.js`. An app with none of these is refused with a clear message (a static site needs a `start` script that serves it).
    - The app should listen on `process.env.PORT`. If it listens on a fixed port instead, the WebAdmin says so and **Show in kiosk** opens the port it really uses.
 4. Use **Show in kiosk** to open the app in the kiosk browser, or **Load at start** to load it at every boot. The **Startup** page has the same choice (**Website** / **App**), where you can also enter the page of an app that has no dashboard. At boot, the kiosk waits up to `local_url_wait` seconds (default 60) for a `localhost` start URL to answer with its page before opening it.
-5. **Data** has the inputs and outputs of the app, other environment variables, and the page to show. Apps from an earlier version of AVAkiOSC need a **Reinstall** first.
+5. **Data** has the inputs and outputs of the app, the variables that it uses without describing them, other environment variables, and the page to show. Apps from an earlier version of AVAkiOSC need a **Reinstall** first.
 
 Uploading an app under an existing name replaces its code but keeps its port and autostart setting. If the new version fails to install or build, the previous version is put back and keeps running, and the error is shown next to the app. Each app has a **Log** with npm's output and the app's stdout/stderr, plus Start/Stop/Restart, **Reinstall** (runs npm again) and **Delete**.
 
@@ -263,6 +307,7 @@ This uses the record the install wrote and works offline:
 
 - Stops the services and removes every file and folder the install created, including `/opt/avakiosc` (Node.js apps too), `/etc/avakiosc`, the units, the tty1 autologin and the console masks.
 - Puts back every file it changed from its backup.
+- Leaves IP settings made in the web admin as they are, so that the device keeps its address.
 - Removes the `kiosk` user (if the install created it) and its lingering.
 - Purges the packages the install added, unless software installed later needs them (those are listed as kept).
 - Removes accounts that package scripts created, and restores apt's auto/manual marks.

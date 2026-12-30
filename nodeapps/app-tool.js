@@ -9,6 +9,7 @@ const fs = require('fs')
 const path = require('path')
 const { installApp } = require('./app-install.js')
 const { openSource, describeInstalled } = require('./app-source.js')
+const { findUsed } = require('./app-data.js')
 
 const readSpec = (work) => JSON.parse(fs.readFileSync(path.join(work, 'spec.json'), 'utf8'))
 const writeSpec = (work, spec) => fs.writeFileSync(path.join(work, 'spec.json'), JSON.stringify(spec, null, 2))
@@ -18,7 +19,9 @@ async function main ([command, ...args]) {
     const [upload, fileName, work] = args
     writeSpec(work, openSource(upload, fileName, work))
   } else if (command === 'install') {
-    writeSpec(args[0], await installApp(args[1] || path.join(args[0], 'app'), readSpec(args[0])))
+    const app = args[1] || path.join(args[0], 'app')
+    const spec = await installApp(app, readSpec(args[0]))
+    writeSpec(args[0], { ...spec, used: findUsed(app, spec) })
     console.log('Install finished.')
   } else if (command === 'describe') {
     const [work, app, prebuilt] = args

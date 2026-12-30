@@ -32,7 +32,10 @@ beforeEach(() => {
 
 const starts = () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((line) => line.split(' ').map(Number))
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-const tell = (todo) => fs.writeFileSync(path.join(dir, 'todo'), todo)
+const tell = (todo) => { // in one step, or the program may read it while it is still empty
+  fs.writeFileSync(path.join(dir, 'new'), todo)
+  fs.renameSync(path.join(dir, 'new'), path.join(dir, 'todo'))
+}
 
 async function until (check, what) {
   for (let i = 0; i < 100; i++) {

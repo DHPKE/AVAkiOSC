@@ -28,10 +28,12 @@ WEBADMIN_PASS="${WEBADMIN_PASS:-changeme}"
 # it can still be installed later from the WebAdmin. NODE_MAJOR overrides the LTS line (24, or 22 on armv7).
 INSTALL_NODEJS="${INSTALL_NODEJS:-yes}"
 NODE_MAJOR="${NODE_MAJOR:-}"
-# Browser engine: auto (pick from the hardware check below), chromium, chrome or wpe
+# Browser engine: auto (pick from the hardware check below), cage, chromium (on X11), chrome or wpe
 BROWSER_ENGINE="${BROWSER_ENGINE:-auto}"
 # Install even when no display output is detected (e.g. a monitor-less build box)
 FORCE_INSTALL="${FORCE_INSTALL:-no}"
+# On-screen keyboard (onboard, over 100 MB of memory): auto installs it only for a touchscreen
+TOUCH_KEYBOARD="${TOUCH_KEYBOARD:-auto}"
 CHROME_DEB_URL="https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
 VENV_DIR="/opt/avakiosc/venv"
 SERVICE_USER="${KIOSK_USER}"
@@ -45,6 +47,9 @@ CONFIG_FILE="/etc/avakiosc/config.yaml"
 #             - "gpu" profile when a 3D-capable GPU driver is present, "software" otherwise
 #             - "+lowmem" flags below LOW_MEM_MB of RAM
 #   chrome    Google Chrome .deb on X11 (amd64 only, used when Chromium is not installable)
+#   cage      Chromium on Cage, a Wayland compositor that shows one program full screen, without
+#             X server and on-screen keyboard. Only with BROWSER_ENGINE=cage: measured on a Tinker
+#             Board (RK3288, panfrost), X with Openbox was as smooth and needed less CPU.
 #   wpe       WPE WebKit (cog) drawing straight to DRM/KMS, no X server at all. Much lighter;
 #             preferred on 32-bit ARM SoCs and low-RAM boards that have a GPU (i.MX6, RPi 3...).
 #             No on-screen keyboard (onboard needs X11).
@@ -60,6 +65,7 @@ ACCEL_DRIVERS=" i915 xe amdgpu radeon nouveau vc4 v3d etnaviv lima panfrost pant
 CHROMIUM_FORCE_GPU_DRIVERS=" i915 xe amdgpu v3d vc4 panfrost "
 CHROMIUM_BASE_FLAGS="--no-first-run --disable-infobars --noerrdialogs --disable-session-crashed-bubble --kiosk --start-maximized --force-renderer-accessibility --remote-debugging-port={debug}"
 CHROMIUM_LOWMEM_FLAGS="--renderer-process-limit=2 --disable-site-isolation-trials --disk-cache-size=52428800 --disable-features=Translate,MediaRouter"
+CAGE_PACKAGES="cage wlr-randr dbus-user-session libgl1-mesa-dri libegl-mesa0 libgbm1"
 WPE_PACKAGES="cog dbus-user-session libgl1-mesa-dri libegl-mesa0 libgbm1 gstreamer1.0-plugins-base gstreamer1.0-plugins-good"
 
 driver_of() {  # driver name behind a /sys/class/drm entry, or nothing
@@ -102,6 +108,15 @@ probe_hardware() {
   done
   HW_GPU_ACCEL=no
   if [ -n "$HW_GPU_DRIVER" ]; then HW_GPU_ACCEL=yes; fi
+
+  HW_TOUCH=no
+  if [ -n "${AVK_TOUCH:-}" ]; then
+    HW_TOUCH="$AVK_TOUCH"
+  elif udevadm info --export-db 2>/dev/null | awk '/^E: ID_INPUT_TOUCHSCREEN=1$/ { found = 1 } END { exit !found }'; then
+    HW_TOUCH=yes
+  fi
+
+  if [ "$TOUCH_KEYBOARD" = auto ]; then TOUCH_KEYBOARD="$HW_TOUCH"; fi
 
   if [ "$HW_CONNECTED" -gt 0 ]; then
     HW_DISPLAY=connected
@@ -185,6 +200,8 @@ chromium_profile() {  # sets BROWSER_PROFILE and CHROMIUM_FLAGS for this hardwar
     BROWSER_PROFILE=software
     CHROMIUM_FLAGS="$CHROMIUM_FLAGS --disable-gpu"
   fi
+  # without a limit the cache takes a share of the disk
+  [ "$HW_MEM_MB" -lt "$LOW_MEM_MB" ] || CHROMIUM_FLAGS="$CHROMIUM_FLAGS --disk-cache-size=104857600"
   if [ "$HW_MEM_MB" -lt "$LOW_MEM_MB" ]; then
     BROWSER_PROFILE="${BROWSER_PROFILE}+lowmem"
     CHROMIUM_FLAGS="$CHROMIUM_FLAGS $CHROMIUM_LOWMEM_FLAGS"
@@ -196,6 +213,7 @@ print_hardware_report() {
   echo "  Architecture : ${HW_ARCH} (${HW_CORES} cores, ${HW_MEM_MB} MB RAM)"
   echo "  Display      : ${HW_DISPLAY} (${HW_CONNECTED}/${HW_CONNECTORS} outputs connected${HW_OUTPUTS:+: $HW_OUTPUTS}, framebuffer: ${HW_FRAMEBUFFER})"
   echo "  DRM drivers  : ${HW_DRM_DRIVERS:-none}"
+  echo "  Touchscreen  : ${HW_TOUCH} (on-screen keyboard: ${TOUCH_KEYBOARD})"
   echo "  GPU 3D accel : ${HW_GPU_ACCEL}${HW_GPU_DRIVER:+ ($HW_GPU_DRIVER)}"
   echo "  Browser      : ${ENGINE_CANDIDATES:-none} (first that installs and passes the render test wins)"
   echo "  Why          : ${ENGINE_REASON}"
@@ -218,8 +236,12 @@ check_display_or_exit() {
   fi
 }
 
-install_engine() {  # $1 = chromium|chrome|wpe; sets BROWSER_BIN
+install_engine() {  # $1 = cage|chromium|chrome|wpe; sets BROWSER_BIN
   case "$1" in
+    cage)
+      # shellcheck disable=SC2086
+      apt_install chromium ${CAGE_PACKAGES} || return 1
+      BROWSER_BIN=chromium ;;
     chromium)
       DEBIAN_FRONTEND=noninteractive apt install -y --no-install-recommends chromium || return 1
       BROWSER_BIN=chromium ;;
@@ -238,7 +260,7 @@ install_engine() {  # $1 = chromium|chrome|wpe; sets BROWSER_BIN
       DEBIAN_FRONTEND=noninteractive apt install -y --no-install-recommends ${WPE_PACKAGES} || return 1
       BROWSER_BIN=cog ;;
     *)
-      echo "Unknown browser engine: $1 (use auto, chromium, chrome or wpe)" >&2
+      echo "Unknown browser engine: $1 (use auto, cage, chromium, chrome or wpe)" >&2
       return 1 ;;
   esac
 }
@@ -287,7 +309,8 @@ INSTALLER_SRC="Debian-installer/setup-avakiosc.sh"
 APP_FILES="app/avakiosc.py app/webadmin.py app/screensaver.html app/nodeapps.py app/install-node.sh electron/webadmin/pke-logo.svg nodeapps/app-tool.js nodeapps/app-source.js nodeapps/app-flows.js nodeapps/app-data.js nodeapps/app-install.js nodeapps/app-launcher.js nodeapps/unzip.js nodeapps/unpack-folder.js"
 BASE_PACKAGES="ca-certificates wget curl sudo dbus fonts-dejavu-core python3 python3-venv python3-yaml python3-flask python3-requests python3-websocket python3-click"
 # Chromium/Chrome need an X session; WPE does not
-X_PACKAGES="xserver-xorg xserver-xorg-legacy xinit openbox x11-xserver-utils unclutter xdotool x11-utils xinput onboard at-spi2-core dconf-cli xprintidle dbus-x11"
+X_PACKAGES="xserver-xorg xserver-xorg-legacy xinit openbox x11-xserver-utils unclutter xdotool x11-utils xinput xprintidle dbus-x11"
+KEYBOARD_PACKAGES="onboard at-spi2-core dconf-cli"
 # Compiler and git for Node.js apps: npm builds native addons (node-gyp) and fetches git dependencies
 NODE_PACKAGES="make gcc g++ git"
 # System-wide extras of a dedicated kiosk PC; left out with --appliance
@@ -405,16 +428,24 @@ scanout_owners() {  # names of the processes whose framebuffers are shown on an 
   done
 }
 
+shows_frames_of() {  # $1 = process name
+  # Not "scanout_owners | grep -q": grep stops at the first match, awk then fails with a broken
+  # pipe, and with pipefail a working display counts as a failure.
+  local owners
+  owners="$(scanout_owners)"
+  grep -qx "$1" <<<"$owners"
+}
+
 verify_output() {  # $1 = engine: wait until the browser's own frames are on the HDMI/display output
   local owner=cog mounted=no i pid since=0
-  [ "$1" = wpe ] || owner=Xorg
+  case "$1" in wpe) ;; cage) owner=cage ;; *) owner=Xorg ;; esac
   if [ ! -d /sys/kernel/debug/dri ] && mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null; then mounted=yes; fi
   echo "On-screen check: waiting up to ${VERIFY_TIMEOUT} s for ${owner} frames on ${HW_OUTPUTS:-the display} ..."
   for i in $(seq 1 "$VERIFY_TIMEOUT"); do
     if [ -d /sys/kernel/debug/dri ]; then
-      if scanout_owners | grep -qx "$owner"; then
+      if shows_frames_of "$owner"; then
         sleep 5   # still there a moment later (no crash right after the first frame)
-        if scanout_owners | grep -qx "$owner"; then
+        if shows_frames_of "$owner"; then
           echo "On-screen check passed after ${i} s: the display shows frames from ${owner} ($(scanout_owners | sort -u | tr '\n' ' '))."
           [ "$mounted" = no ] || umount /sys/kernel/debug 2>/dev/null || true
           return 0
@@ -478,11 +509,169 @@ setup_user() {
     usermod -aG "$grp" "${KIOSK_USER}"
     echo "$grp" >> "$STATE_DIR/groups-added"
   done
-  # The only root action the kiosk user may take: the WebAdmin restarts the browser service.
+  local tool; tool="$(mktemp)"
+  fetch app/network-tool.py "$tool"
+  setup_root_actions "$tool"
+  rm -f "$tool"
+}
+
+# The only ones the kiosk user may take: restart the services, set the clock and the IP settings.
+# Also run by --update. $1 = the downloaded network-tool.py: its copy belongs to root, unlike those in /opt/avakiosc
+setup_root_actions() {
+  put /usr/local/sbin/avakiosc-network 0755 root:root < "$1"
+  put /usr/local/sbin/avakiosc-ntp 0755 root:root <<'NTP'
+#!/bin/sh
+# From AVAkiOSC: the web admin sets the time server of systemd-timesyncd with it, as root through sudo.
+#   avakiosc-ntp set <server>   an empty one brings back the servers of the installation
+#   avakiosc-ntp sync           asks the time server now
+FILE=/etc/systemd/timesyncd.conf.d/zz-avakiosc-webadmin.conf
+if ! systemctl cat systemd-timesyncd.service >/dev/null 2>&1; then
+  echo "This device does not use systemd-timesyncd, so its time server cannot be set here" >&2
+  exit 1
+fi
+case "$1" in
+  sync) ;;
+  set)
+    case "$2" in
+      '') rm -f "$FILE" ;;
+      -*|*[!A-Za-z0-9.:-]*) echo "Not the name of a time server" >&2; exit 1 ;;
+      *) mkdir -p "${FILE%/*}"
+         # the empty line drops the servers of the other files
+         printf '[Time]\nNTP=\nNTP=%s\n' "$2" > "$FILE" && chmod 644 "$FILE" ;;
+    esac ;;
+  *) echo "Usage: avakiosc-ntp set <server> | sync" >&2; exit 1 ;;
+esac
+exec systemctl restart systemd-timesyncd.service
+NTP
+  track /etc/systemd/timesyncd.conf.d/zz-avakiosc-webadmin.conf
   put "/etc/sudoers.d/${KIOSK_USER}-limited" 0440 root:root <<SUDO
-${KIOSK_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart avakiosc.service, /usr/bin/systemctl restart avakiosc-webadmin.service, /bin/systemctl restart avakiosc.service, /bin/systemctl restart avakiosc-webadmin.service
+${KIOSK_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart avakiosc.service, /usr/bin/systemctl restart avakiosc-webadmin.service, /bin/systemctl restart avakiosc.service, /bin/systemctl restart avakiosc-webadmin.service, /usr/local/sbin/avakiosc-ntp, /usr/local/sbin/avakiosc-network
 SUDO
   visudo -cf "/etc/sudoers.d/${KIOSK_USER}-limited" >/dev/null
+}
+
+setup_mdns() {  # the kiosk by its name (name.local), and its OSC port for apps that search the network; also run by --update
+  local f
+  if ! command -v avahi-daemon >/dev/null 2>&1; then
+    log_step "mDNS (avahi-daemon)"
+    installed_pkgs > "$STATE_DIR/pkgs-mdns-before" 2>/dev/null || true
+    [ -n "$(find /var/lib/apt/lists -maxdepth 1 -name '*Packages*' 2>/dev/null | head -n 1)" ] || apt-get update -qq || true
+    if ! apt_install avahi-daemon; then
+      echo "WARNING: avahi-daemon could not be installed: the network does not see the name of this kiosk." >&2
+    elif [ -f "$STATE_DIR/pkgs-added" ]; then
+      installed_pkgs | LC_ALL=C comm -13 "$STATE_DIR/pkgs-mdns-before" - >> "$STATE_DIR/pkgs-added"
+    fi
+    rm -f "$STATE_DIR/pkgs-mdns-before"
+  fi
+  # The web admin writes the name and ports into these
+  for f in osc admin; do
+    if [ -f "/etc/avahi/services/avakiosc-$f.service" ]; then continue; fi
+    put "/etc/avahi/services/avakiosc-$f.service" 0644 "${KIOSK_USER}:${KIOSK_USER}" <<MDNS
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group><name>AVAkiOSC $f</name><service><type>_avakiosc-$f._tcp</type><port>9</port></service></service-group>
+MDNS
+  done
+  systemctl enable --now avahi-daemon.service >/dev/null 2>&1 || true
+}
+
+setup_console() {  # nothing but the page on the screen, and the right to silence input devices; also run by --update
+  local f home
+  home="$(getent passwd "${KIOSK_USER}" | cut -d: -f6)"
+  tmkdir /etc/systemd/system/getty@tty1.service.d
+  put /etc/systemd/system/getty@tty1.service.d/override.conf 0644 <<GETTY
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --skip-login --nonewline --noissue --autologin ${KIOSK_USER} %I \$TERM
+Type=simple
+GETTY
+  put "${home}/.bash_profile" 0644 "${KIOSK_USER}:${KIOSK_USER}" <<'PROFILE'
+# Start the kiosk display on tty1
+if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
+  ENGINE=$(/opt/avakiosc/venv/bin/python3 -c "import yaml; print((yaml.safe_load(open('/etc/avakiosc/config.yaml')) or {}).get('browser_engine','chromium'))" 2>/dev/null || echo chromium)
+  if [ "$ENGINE" = "wpe" ]; then
+    # WPE draws straight to the screen (DRM/KMS) from avakiosc.service; no X server.
+    # Keep tty1 blank and swallow keyboard input so nothing reaches a shell.
+    setterm --cursor off --blank 0 --powersave off 2>/dev/null
+    clear
+    exec sleep infinity
+  fi
+  SERVER=$(/opt/avakiosc/venv/bin/python3 -c "import yaml; print((yaml.safe_load(open('/etc/avakiosc/config.yaml')) or {}).get('display_server','x11'))" 2>/dev/null || echo x11)
+  if [ "$SERVER" = "wayland" ]; then
+    # Cage ends with the program it was given: sleep keeps it there while avakiosc.service
+    # starts, restarts and stops Chromium in it
+    setterm --cursor off --blank 0 --powersave off 2>/dev/null
+    clear
+    exec systemd-cat -t cage cage -d -- sleep infinity
+  fi
+  # prevent multiple instances
+  if ! pgrep -u "$USER" -x Xorg >/dev/null 2>&1; then
+    # systemd-cat: X writes its messages to the journal and not on the screen
+    exec systemd-cat -t xorg /usr/bin/xinit "$HOME/.xinitrc" -- :0
+  fi
+fi
+PROFILE
+  # Openbox only keeps windows full screen: no menus, no shortcuts, no frames
+  tmkdir "${home}/.config/openbox"
+  chown "${KIOSK_USER}:" "${home}/.config" "${home}/.config/openbox"
+  put "${home}/.config/openbox/rc.xml" 0644 "${KIOSK_USER}:${KIOSK_USER}" <<'OPENBOX'
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <focus><focusNew>yes</focusNew></focus>
+  <desktops><number>1</number><popupTime>0</popupTime></desktops>
+  <keyboard></keyboard>
+  <mouse></mouse>
+  <menu></menu>
+  <applications><application class="*"><decor>no</decor></application></applications>
+</openbox_config>
+OPENBOX
+  put "${home}/.hushlogin" 0644 "${KIOSK_USER}:${KIOSK_USER}" </dev/null   # no greeting on the screen
+  # Lets the kiosk user silence touchscreens and keyboards (WebAdmin: Block touch, Block the keyboard)
+  put /etc/udev/rules.d/90-avakiosc-input.rules 0644 <<'UDEV'
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHSCREEN}=="1", GOTO="avakiosc_input"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", GOTO="avakiosc_input"
+GOTO="avakiosc_end"
+LABEL="avakiosc_input"
+RUN+="/bin/sh -c 'chgrp input /sys%p/device/inhibited && chmod g+w /sys%p/device/inhibited'"
+LABEL="avakiosc_end"
+UDEV
+  udevadm control --reload 2>/dev/null || true
+  udevadm trigger --subsystem-match=input 2>/dev/null || true
+  # No other text consoles on the kiosk screen
+  for f in 2 3 4 5 6; do
+    track "/etc/systemd/system/getty@tty${f}.service"
+    systemctl mask "getty@tty${f}.service" >/dev/null 2>&1 || true
+  done
+}
+
+quiet_policies() {  # $1 = folder of the managed policies; a file of its own, so that --update can add it
+  # Everything that would open a window or ask a question is refused without asking. To let a page
+  # use the camera or microphone, add VideoCaptureAllowedUrls / AudioCaptureAllowedUrls.
+  put "$1/avakiosc_quiet.json" 0644 <<'POL'
+{
+  "DownloadRestrictions": 3,
+  "PrintingEnabled": false,
+  "AllowFileSelectionDialogs": false,
+  "DefaultPopupsSetting": 2,
+  "DefaultNotificationsSetting": 2,
+  "DefaultGeolocationSetting": 2,
+  "DefaultWebUsbGuardSetting": 2,
+  "DefaultWebBluetoothGuardSetting": 2,
+  "DefaultWebHidGuardSetting": 2,
+  "DefaultSerialGuardSetting": 2,
+  "AudioCaptureAllowed": false,
+  "VideoCaptureAllowed": false,
+  "TranslateEnabled": false,
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "BrowserSignin": 0,
+  "SyncDisabled": true,
+  "PromotionsEnabled": false,
+  "MetricsReportingEnabled": false,
+  "BackgroundModeEnabled": false,
+  "ComponentUpdatesEnabled": false
+}
+POL
 }
 
 setup_app() {
@@ -531,18 +720,7 @@ NODEPATH
   track /etc/systemd/system/multi-user.target.wants/avakiosc.service
   track /etc/systemd/system/multi-user.target.wants/avakiosc-webadmin.service
 
-  tmkdir /etc/systemd/system/getty@tty1.service.d
-  put /etc/systemd/system/getty@tty1.service.d/override.conf 0644 <<GETTY
-[Service]
-ExecStart=
-ExecStart=-/sbin/agetty --autologin ${KIOSK_USER} --noclear %I \$TERM
-Type=simple
-GETTY
-  # No other text consoles on the kiosk screen
-  for f in 2 3 4 5 6; do
-    track "/etc/systemd/system/getty@tty${f}.service"
-    systemctl mask "getty@tty${f}.service" >/dev/null 2>&1 || true
-  done
+  setup_console
 
   put "${home}/.xinitrc" 0755 "${KIOSK_USER}:${KIOSK_USER}" <<'XINIT'
 #!/bin/sh
@@ -575,7 +753,7 @@ unclutter -idle 0.5 -root &
 # Launch the on-screen keyboard (auto-shows only when a text field gains focus, via AT-SPI)
 VKBD=$(/opt/avakiosc/venv/bin/python3 -c "import yaml; print((yaml.safe_load(open('/etc/avakiosc/config.yaml')) or {}).get('virtual_keyboard', True))" 2>/dev/null || echo True)
 case "$VKBD" in
-  [Tt]rue) onboard & ;;
+  [Tt]rue) command -v onboard >/dev/null && onboard & ;;
 esac
 
 # Disable common key combos via xmodmap
@@ -586,24 +764,6 @@ fi
 # The AVAkiOSC service runs Chromium; openbox keeps the session alive
 openbox-session
 XINIT
-
-  put "${home}/.bash_profile" 0644 "${KIOSK_USER}:${KIOSK_USER}" <<'PROFILE'
-# Start the kiosk display on tty1
-if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
-  ENGINE=$(/opt/avakiosc/venv/bin/python3 -c "import yaml; print((yaml.safe_load(open('/etc/avakiosc/config.yaml')) or {}).get('browser_engine','chromium'))" 2>/dev/null || echo chromium)
-  if [ "$ENGINE" = "wpe" ]; then
-    # WPE draws straight to the screen (DRM/KMS) from avakiosc.service; no X server.
-    # Keep tty1 blank and swallow keyboard input so nothing reaches a shell.
-    setterm --cursor off --blank 0 --powersave off 2>/dev/null
-    clear
-    exec sleep infinity
-  fi
-  # prevent multiple instances
-  if ! pgrep -u "$USER" -x Xorg >/dev/null 2>&1; then
-    exec /usr/bin/xinit "$HOME/.xinitrc" -- :0
-  fi
-fi
-PROFILE
 
   put "${home}/.Xmodmap" 0644 "${KIOSK_USER}:${KIOSK_USER}" <<'XMAP'
 ! Map F1-F12 to no-op (best-effort lock-down of the X session)
@@ -632,6 +792,13 @@ configure_engine() {  # $1 = engine: the X session for Chromium/Chrome, and the 
     systemctl restart "user@$(id -u "${KIOSK_USER}").service" 2>/dev/null || true
     return 0
   fi
+  if [ "$1" = cage ]; then
+    DISPLAY_SERVER_CFG=wayland
+    systemctl restart "user@$(id -u "${KIOSK_USER}").service" 2>/dev/null || true
+    configure_chromium "$1"
+    return 0
+  fi
+  DISPLAY_SERVER_CFG=x11
   log_step "X session for ${1}"
   # shellcheck disable=SC2086
   apt_install ${X_PACKAGES} || return 1
@@ -640,6 +807,13 @@ configure_engine() {  # $1 = engine: the X session for Chromium/Chrome, and the 
 allowed_users=anybody
 needs_root_rights=yes
 XWRAP
+  if [ "$TOUCH_KEYBOARD" = yes ]; then configure_keyboard || return 1; fi
+  configure_chromium "$1"
+}
+
+configure_keyboard() {
+  # shellcheck disable=SC2086
+  apt_install ${KEYBOARD_PACKAGES} || return 1
   # The on-screen keyboard auto-shows on focused text fields (AT-SPI). The 'user' profile must
   # chain in the 'local' system database, or a minimal install ignores /etc/dconf/db/local.d.
   put /etc/dconf/profile/user 0644 <<'DPROFILE'
@@ -656,6 +830,9 @@ docking-edge='bottom'
 DCONF
   track /etc/dconf/db/local
   dconf update || true
+}
+
+configure_chromium() {  # $1 = cage|chromium|chrome: browser policies and command line
   # Managed browser policies: lock the UI, home page = kiosk URL
   local policy dir
   policy="$(cat <<POL
@@ -675,11 +852,14 @@ DCONF
 POL
 )"
   dir=/etc/chromium/policies/managed
-  [ "$1" = chromium ] || dir=/etc/opt/chrome/policies/managed
+  [ "$1" != chrome ] || dir=/etc/opt/chrome/policies/managed
   tmkdir "$dir"
   put "$dir/avakiosc_policies.json" 0644 <<<"$policy"
+  quiet_policies "$dir"
   BROWSER_ENGINE_CFG=chromium
   chromium_profile
+  # accessibility events are only there for the on-screen keyboard
+  if [ "$1" = cage ] || [ "$TOUCH_KEYBOARD" != yes ]; then CHROMIUM_FLAGS="${CHROMIUM_FLAGS/ --force-renderer-accessibility/}"; fi
   CHROME_CMD_TEMPLATE="${BROWSER_BIN} ${CHROMIUM_FLAGS} '{url}'"
 }
 
@@ -699,12 +879,17 @@ web_user: "${WEBADMIN_USER}"
 web_pass: "${WEBADMIN_PASS}"
 browser_engine: "${BROWSER_ENGINE_CFG}"
 browser_profile: "${BROWSER_PROFILE}"
+display_server: "${DISPLAY_SERVER_CFG:-x11}"
 chrome_cmd_template: "${CHROME_CMD_TEMPLATE}"
 reset_time: 3600
 screen_rotation: "normal"
-virtual_keyboard: true
+virtual_keyboard: $([ "$TOUCH_KEYBOARD" = yes ] && echo true || echo false)
 screensaver_enabled: true
 screensaver_timeout: 120
+hide_cursor: false
+disable_touch: false
+disable_keyboard: false
+suppress_dialogs: true
 node_apps_enabled: false
 YAML
   chown -R "${SERVICE_USER}:${SERVICE_USER}" /etc/avakiosc
@@ -754,6 +939,7 @@ do_install() {
   apt_install ${BASE_PACKAGES}
   if [ "${APPLIANCE}" != yes ]; then configure_system; fi
   setup_user
+  setup_mdns
   setup_app
 
   # Browser: try the candidates from the hardware check in order. With a monitor connected, a
@@ -815,7 +1001,7 @@ do_update() {
   fi
   tmp="$(mktemp -d)"
   log_step "Downloading the latest AVAkiOSC files"
-  for f in ${APP_FILES} "${UNIT_SRC}/avakiosc.service" "${UNIT_SRC}/avakiosc-webadmin.service"; do
+  for f in ${APP_FILES} app/network-tool.py "${UNIT_SRC}/avakiosc.service" "${UNIT_SRC}/avakiosc-webadmin.service"; do
     fetch "$f" "$tmp/${f##*/}"
   done
   for f in ${APP_FILES}; do
@@ -825,13 +1011,19 @@ do_update() {
   mkdir -p /opt/avakiosc/apps
   chown "${SERVICE_USER}:${SERVICE_USER}" /opt/avakiosc/apps
   install -m 0644 "$tmp/avakiosc.service" "$tmp/avakiosc-webadmin.service" /etc/systemd/system/
-  rm -rf "$tmp"
   # new with LogsDirectory= in the unit: ours to remove on uninstall, even if it is there already
   if [ -d "$STATE_DIR" ] && ! tracked /var/log/avakiosc; then echo /var/log/avakiosc >> "$STATE_DIR/created"; fi
   if [ ! -x "${VENV_DIR}/bin/python" ]; then
     echo "WARNING: ${VENV_DIR} is missing; reinstall AVAkiOSC." >&2
   fi
   if [ -d "$STATE_DIR" ]; then save_installer_copy; fi
+  setup_root_actions "$tmp/network-tool.py"
+  rm -rf "$tmp"
+  setup_mdns
+  setup_console
+  for f in /etc/chromium/policies/managed /etc/opt/chrome/policies/managed; do
+    if [ -f "$f/avakiosc_policies.json" ]; then quiet_policies "$f"; fi
+  done
   log_step "Restarting AVAkiOSC (settings are kept)"
   systemctl daemon-reload
   systemctl try-restart avakiosc-webadmin.service avakiosc.service || true
@@ -926,6 +1118,9 @@ do_uninstall() {  # undo everything in the install record; keeps going past indi
 
   leftover_report
   rm -rf "$STATE_DIR"
+  for p in /etc/systemd/network/05-avakiosc-*.network; do
+    if [ -e "$p" ]; then echo "The IP settings from the web admin stay, so that this device keeps its address: $p"; fi
+  done
   echo
   echo "AVAkiOSC removed."
   return 0
