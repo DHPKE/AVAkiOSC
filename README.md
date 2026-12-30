@@ -128,6 +128,8 @@ Protected by HTTP Basic Auth — default credentials: `admin` / `changeme`.
 
 The desktop app starts a small second process, which starts AVAkiOSC again when it crashes, or when it does not respond for two minutes. If it keeps crashing, the pause before the next start grows up to a minute. To end AVAkiOSC, use **Quit** on the **System** page: a program that is ended in the task manager comes back. Switch the watchdog off there, or with `watchdog: false` in the configuration. It does not run with `--no-kiosk`. On the Debian kiosk, systemd does the same.
 
+The desktop app also looks after what it shows: a page that crashes, or does not respond for two minutes, is loaded again. After a crash of the graphics process, such as during the update of a driver, the page is loaded again too, and after several of them AVAkiOSC starts again. When the cache on the disk is larger than 500 MB, it is emptied. What websites store themselves, such as offline data, is not: **Clear browser data** deletes it, and logins too.
+
 ---
 
 ## Node.js apps and Node-RED flows
@@ -153,7 +155,7 @@ Good to know:
 - **Port:** the app gets a free one as `PORT`, a package keeps its own if it is free. If an app ignores `PORT`, AVAkiOSC finds out where it listens.
 - **Page:** a Node-RED dashboard is found automatically. Enter another page under **Data**. While the app starts, the kiosk says so, and loads the page as soon as it is there.
 - **Updates:** upload an app with the same name. The old version runs until the new one is installed, and stays if that fails. Files that the app wrote into its own folder are lost.
-- **Crashes:** an app that ends is started again, after a longer pause each time (up to a minute).
+- **Crashes:** an app that ends is started again, after a longer pause each time (up to a minute). In the desktop app, one that does not respond for two minutes too, unless it needs a start script.
 - **Data:** the inputs and outputs work as in [App data of BrightSign Pack](https://github.com/DHPKE/BrightsignApp/blob/main/docs/app-data.md): `brightsign` in `package.json`, empty variables in flow tabs, `process.on('brightsign-inputs')`, `process.emit('brightsign-output')` and `setOutput` in function nodes. You can add any other environment variable. They are stored as plain text.
 - **Differences to a player:** modules with compiled code work here. What needs a BrightSign player, such as `@brightsign/...` modules, does not.
 - **Security:** apps can do everything that AVAkiOSC may do on the computer, and whoever has the password of the web admin panel can upload them. Change the default password first.

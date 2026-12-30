@@ -36,8 +36,8 @@ function createDir () {
   return dir
 }
 
-function createManager (dir = createDir()) {
-  const manager = new AppManager({ dir, bundledNode: nodeDir, isEnabled: () => true, getReservedPorts: () => [8080] })
+function createManager (dir = createDir(), options = {}) {
+  const manager = new AppManager({ dir, bundledNode: nodeDir, isEnabled: () => true, getReservedPorts: () => [8080], ...options })
   manager.init()
   managers.push(manager)
   return manager
@@ -241,6 +241,29 @@ describe('apps', { concurrency: 6 }, () => {
     await manager.stop(name)
     assert.equal(manager.getState(name), 'inactive')
     assert.equal(await get(url), '')
+  })
+
+  test('starts an app again that hangs, but not one that is only busy for a moment', async () => {
+    const manager = createManager(undefined, { beat: 100 })
+    const { name, port } = await install(manager, { 'server.js': `
+      const wait = (ms) => { for (const end = Date.now() + ms; Date.now() < end;); }
+      process.on('message', () => process.exit(9)) // an app must not notice anything
+      require('http').createServer((q, r) => { r.end(String(process.pid)); if (q.url !== '/') setTimeout(wait, 50, Number(q.url.slice(1))) }).listen(process.env.PORT)` })
+    const url = `http://localhost:${port}/`
+    const pid = await until(() => get(url), 'start')
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    await get(`${url}500`)
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    assert.equal(await get(url), pid)
+    await get(`${url}60000`)
+    await until(() => manager.getLog(name).includes('does not respond'), 'end')
+    await until(async () => ![pid, ''].includes(await fetch(url, { signal: AbortSignal.timeout(500) }).then((r) => r.text()).catch(() => '')), 'new start')
+  })
+
+  test('ends an app that already hangs while it starts', async () => {
+    const manager = createManager(undefined, { beat: 100 })
+    const { name } = await install(manager, { 'server.js': 'for (;;);' })
+    await until(() => manager.getLog(name).split('does not respond').length > 2, 'end of the second start')
   })
 
   test('starts an app again that does not listen for changed data', async () => {

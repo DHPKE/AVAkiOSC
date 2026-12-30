@@ -22,6 +22,8 @@ const LOG_MAX = 2 * 1024 * 1024
 const STABLE_AFTER = 60 * 1000 // a run this long ends a series of crashes
 const MAX_DELAY = 60 * 1000
 const CRASHES = 3 // so many in a row are shown as crashed
+const BEAT = 10 * 1000
+const MISSED_BEATS = 12 // so an app that hangs is ended after two minutes
 const RESTART = 75 // exit code of app-launcher.js after a change of the App data
 
 // Node.js outside of Electron cannot read inside app.asar
@@ -45,11 +47,11 @@ function killTree (child, signal = 'SIGTERM') {
 class AppManager extends EventEmitter {
   /**
    * Emits 'started' (name) whenever the process of an app starts, and 'port' (old, new) when its page moves.
-   * @param {{ dir: string, bundledNode?: string, isEnabled: () => boolean, getReservedPorts: () => number[] }} options
+   * @param {{ dir: string, bundledNode?: string, isEnabled: () => boolean, getReservedPorts: () => number[], beat?: number }} options
    */
-  constructor ({ dir, bundledNode, isEnabled, getReservedPorts }) {
+  constructor ({ dir, bundledNode, isEnabled, getReservedPorts, beat = BEAT }) {
     super()
-    Object.assign(this, { dir, isEnabled, getReservedPorts })
+    Object.assign(this, { dir, isEnabled, getReservedPorts, beat })
     this.versions = path.join(dir, 'versions')
     this.state = path.join(dir, 'state')
     this.nodeDirs = [bundledNode, path.join(dir, 'node')].filter(Boolean)
@@ -335,6 +337,7 @@ class AppManager extends EventEmitter {
       return
     }
     entry.child = child
+    this.endWhenHung(name, child)
     entry.gone = new Promise((resolve) => {
       const finish = (code, signal) => {
         if (entry.child !== child) return
@@ -362,7 +365,7 @@ class AppManager extends EventEmitter {
   launch (name) {
     const { current, port } = this.readMeta(name)
     const work = path.join(this.versions, current)
-    const launch = { dir: path.join(work, 'app'), spec: this.readSpec(current), port, inputsFile: this.file(name, '.inputs.json'), runFile: this.file(name, '.run.json') }
+    const launch = { dir: path.join(work, 'app'), spec: this.readSpec(current), port, inputsFile: this.file(name, '.inputs.json'), runFile: this.file(name, '.run.json'), beat: this.beat }
     fs.writeFileSync(this.file(name, '.launch.json'), JSON.stringify(launch), { mode: 0o600 })
     fs.rmSync(launch.runFile, { force: true })
 
@@ -375,6 +378,20 @@ class AppManager extends EventEmitter {
       // AVAkiOSC at once, and the launcher could not stop what npm has started
       detached: process.platform !== 'win32' || !!launch.spec.useNpm
     })
+  }
+
+  /** The launcher sends beats from inside the app. Those of start scripts do not. */
+  endWhenHung (name, child) {
+    let missed = -1 // until the first one
+    child.on('message', (message) => { if (message && message.avakiosc === 'beat') missed = 0 })
+    const timer = setInterval(() => {
+      if (missed < 0 || ++missed <= MISSED_BEATS) return
+      clearInterval(timer)
+      this.log(name, '── does not respond ──\n')
+      killTree(child, 'SIGKILL')
+    }, this.beat)
+    child.on('exit', () => clearInterval(timer))
+    child.on('error', () => { if (!child.pid) clearInterval(timer) })
   }
 
   onEnded (name, entry, code, signal) {

@@ -13,11 +13,15 @@ const { Bonjour } = require('bonjour-service')
 const { AppManager } = require('./apps/manager')
 const { PageLoader, escape } = require('./apps/page-loader')
 const { createAppRoutes } = require('./apps/routes')
+const { endWhenHung } = require('./page-health')
 const { watch } = require('./watchdog')
 const { DEFAULTS, parseBool, checkUrl, cleanConfig, loadConfig, saveConfig: writeConfig, isSame, checkSignature } = require('./config')
 
 const PORT_RETRY = 10 * 1000
 const HANG_TIMEOUT = 30 * 1000
+const GPU_RETRY = 60 * 60 * 1000
+const CACHE_INTERVAL = 10 * 60 * 1000
+const MAX_CACHE = 500 * 1024 * 1024
 const MAX_TIMEOUT = 2 ** 31 - 1 // setTimeout fires at once if it is longer
 const MAX_BODY = 1024 * 1024
 
@@ -29,6 +33,8 @@ for (const output of [process.stdout, process.stderr]) output.on('error', () => 
 
 // A scrollbar would be a grey bar on the kiosk. Pages still scroll by touch, wheel and keys
 app.commandLine.appendSwitch('hide-scrollbars')
+// After a crash of the graphics process, such as during the update of a driver, pages would get no WebGL for a while
+app.commandLine.appendSwitch('disable-domain-blocking-for-3d-apis')
 
 // ── Config ─────────────────────────────────────────────────────────────────
 
@@ -255,6 +261,18 @@ function clearData () {
   ses.clearCache()
   ses.clearStorageData()
   console.log('[nav] cache + storage cleared')
+}
+
+/** The cache of Chromium grows without an end, also with --disk-cache-size, and would fill the disk over the years. */
+async function limitCache () {
+  try {
+    const { defaultSession } = session
+    if (await defaultSession.getCacheSize() <= MAX_CACHE) return
+    await defaultSession.clearCache() // no logins or data of the pages
+    console.log('[app] the cache was full and is empty again')
+  } catch (e) {
+    warnOnce(`[app] cache: ${e.message}`)
+  }
 }
 
 /** Shows an app on the kiosk, for the commands "/app name" (OSC) and "app name" (UDP). */
@@ -679,11 +697,12 @@ function startOsc () {
 
   const handle = ([address, value], rinfo) => receive('osc', rinfo.address, address.replace(/^\//, ''), value)
   const handleBundle = (bundle, rinfo) => {
+    if (!bundle || !Array.isArray(bundle.elements)) return // damaged
     for (const element of bundle.elements) Array.isArray(element) ? handle(element, rinfo) : handleBundle(element, rinfo)
   }
   // node-osc also emits every message under its own address, which can be "bundle" or "error"
   oscServer.on('message', (msg, rinfo) => { if (isAllowed('osc', rinfo.address)) handle(msg, rinfo) })
-  oscServer.on('bundle', (bundle, rinfo) => { if (bundle.elements && isAllowed('osc', rinfo.address)) handleBundle(bundle, rinfo) })
+  oscServer.on('bundle', (bundle, rinfo) => { if (bundle && bundle.elements && isAllowed('osc', rinfo.address)) handleBundle(bundle, rinfo) })
   oscServer.on('error', (e, rinfo) => { if (e instanceof Error) warnOnce(`[osc] ${rinfo.address}: ${e.message}`) })
 }
 
@@ -1027,6 +1046,23 @@ function createWindow () {
   console.log(`[window] kiosk=${useKiosk}, loading ${currentUrl}`)
 }
 
+let gpuCrashes = 0
+let gpuTimer = null
+
+/**
+ * Chromium starts the graphics process again, but WebGL pages stay black until they load again. After three crashes it
+ * goes on without the graphics card for good, and after six it ends AVAkiOSC. A new start brings the card back.
+ */
+function onGpuCrash (reason) {
+  gpuCrashes++
+  console.error(`[window] the graphics process ended: ${reason}`)
+  clearTimeout(gpuTimer)
+  gpuTimer = setTimeout(() => { if (!isQuitting) showCurrent() }, 1000)
+  // Not more than once an hour, as the graphics card may be broken, and it also works without
+  if (gpuCrashes === 3) setTimeout(restartApp, Math.max(GPU_RETRY - process.uptime() * 1000, 2000))
+  if (gpuCrashes === 5) restartApp()
+}
+
 /** Nothing that a page does may leave the kiosk with a dead screen or another window. */
 function keepAlive (contents) {
   let hangTimer = null
@@ -1041,6 +1077,7 @@ function keepAlive (contents) {
     console.error(`[window] the page ended: ${reason}`)
     setTimeout(() => { if (!isQuitting) showCurrent() }, 1000)
   })
+  endWhenHung(contents)
   contents.on('will-prevent-unload', (e) => e.preventDefault()) // leaves the page anyway
   contents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/i.test(url)) pages.load(url)
@@ -1059,6 +1096,7 @@ function start () {
     e.preventDefault()
     warnOnce(`[window] download refused: ${item.getURL()}`)
   })
+  setInterval(limitCache, CACHE_INTERVAL)
   if (isKiosk()) {
     // The standard menu has shortcuts to quit, close and reload. macOS needs one to copy and paste
     const menu = [{ label: app.name, submenu: [{ role: 'about' }] }, { role: 'editMenu' }]
@@ -1078,6 +1116,10 @@ if (app.requestSingleInstanceLock()) {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin' && !mainWindow) app.quit() // there may be a new one already
+})
+
+app.on('child-process-gone', (_e, { type, reason }) => {
+  if (type === 'GPU' && reason !== 'clean-exit' && !isQuitting) onGpuCrash(reason)
 })
 
 app.on('activate', () => {

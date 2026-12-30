@@ -2,7 +2,7 @@
 
 // Starts an uploaded app as the main module and connects it with the WebAdmin:
 //   node app-launcher.js <launch.json>
-// launch.json: { dir, spec, port, inputsFile, runFile }, with the spec that app-tool.js wrote
+// launch.json: { dir, spec, port, inputsFile, runFile, beat }, with the spec that app-tool.js wrote
 // The events 'brightsign-inputs' and 'brightsign-output' are those of BrightSign Pack.
 const fs = require('fs')
 const http = require('http')
@@ -51,6 +51,11 @@ function followParent () {
   if (!process.channel) return
   process.on('disconnect', () => stop(0))
   process.channel.unref()
+  if (!launch.beat || spec.useNpm) return // the app is another process
+  // AVAkiOSC ends an app that hangs. It only does when it has had a beat
+  const send = () => process.send({ avakiosc: 'beat' }, () => {}) // it may be gone just now
+  send() // the app may already hang while it starts
+  setInterval(send, launch.beat).unref()
 }
 
 /** Keeps the environment the same as the inputs in the WebAdmin. */
