@@ -281,7 +281,7 @@ Uploading an app under an existing name replaces its code but keeps its port and
 How it works:
 
 - Apps live in `/opt/avakiosc/apps/<name>/`. Their settings and logs are in `/opt/avakiosc/apps/.state/`.
-- Each app runs as a systemd **user** service of the kiosk user (`avakiosc-app@<name>.service`), started again 10 seconds after it exits, however often. While it waits, the WebAdmin shows **exited, restarting…**; **Stop** ends that. Apps with autostart on start at boot.
+- Each app runs as a systemd **user** service of the kiosk user (`avakiosc-app@<name>.service`), started again 10 seconds after it exits, however often, and at once after a change of its **App data**. While it waits, the WebAdmin shows **exited, restarting…**; **Stop** ends that. Apps with autostart on start at boot.
 - An app's log is cut down to its last 256 KB once it grows past 2 MB, so a chatty app cannot fill the disk.
   ```bash
   sudo -u kiosk XDG_RUNTIME_DIR=/run/user/$(id -u kiosk) systemctl --user status 'avakiosc-app@*'
@@ -289,7 +289,7 @@ How it works:
 - Turning the feature off in the WebAdmin stops all apps and keeps them from starting at boot.
 - `node`, `npm` and `npx` are on the `PATH` for login shells (`/etc/profile.d/avakiosc-node.sh`). **Install / Retry Node.js runtime** in the WebAdmin downloads the runtime again; this needs internet access.
 
-> After an update from a version without Node-RED support or without Roomwire (before 0.2.4), run `--update` a second time: the first run still uses the old list of files.
+> After an update from a version without Node-RED support or without Roomwire (all before 0.2.4, including the older 2.x), run `--update` a second time: the first run still uses the old list of files.
 
 > Uploaded apps run with the kiosk user's permissions. Only upload code you trust, and protect the WebAdmin with a strong password.
 

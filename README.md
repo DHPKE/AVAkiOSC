@@ -137,6 +137,10 @@ The desktop app starts a small second process, which starts AVAkiOSC again when 
 
 The desktop app also looks after what it shows: a page that crashes, or does not respond for two minutes, is loaded again. After a crash of the graphics process, such as during the update of a driver, the page is loaded again too, and after several of them AVAkiOSC starts again. When the cache on the disk is larger than 500 MB, it is emptied. What websites store themselves, such as offline data, is not: **Clear browser data** deletes it, and logins too. The Debian kiosk with Chromium does the same: after a crash of the graphics process it starts the browser again, at most once an hour, and otherwise only loads the page again.
 
+Some pages need more and more memory over the weeks. When AVAkiOSC with its pages uses more than half of the memory (4 GB at most) and has run for a day, the desktop app starts again. The Debian kiosk starts the browser again when less than 7 % of the memory is free, at most every 6 hours.
+
+A page that cannot be loaded, or that never answers, is tried again until it is there. When two devices take a Roomwire room from each other again and again, the **Roomwire** page says so: each room can only be shown by one device.
+
 ---
 
 ## Node.js apps and Node-RED flows
