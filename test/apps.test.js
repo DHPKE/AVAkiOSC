@@ -315,6 +315,67 @@ describe('apps', { concurrency: 6 }, () => {
     assert.match(fs.readFileSync(manager.file(name, '.log'), 'utf8'), /ended \(exit 75\), starts again in 0 s/)
   })
 
+  describe('projects of Roomwire Studio', () => {
+    const PROJECT = { title: 'Tower', core: { mode: 'agent', host: '10.0.0.9', port: 1710, user: '', pin: '' }, server: { port: 3000 }, rooms: ['1'] }
+    // Reads the project like the real server, as a module with imports
+    const files = {
+      'tower/package.json': '{"name":"tower","version":"0.1.0","type":"module","scripts":{"start":"node server/index.js","build":"nuxt generate ui","postinstall":"nuxt prepare ui"},"devDependencies":{"nuxt":"^4"}}',
+      'tower/project.json': JSON.stringify(PROJECT),
+      'tower/rooms/1.json': '{}',
+      'tower/server/live.js': '',
+      'tower/server/index.js': `import fs from 'node:fs'
+        import http from 'node:http'
+        import path from 'node:path'
+        import { fileURLToPath } from 'node:url'
+        const file = path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), 'project.json')
+        const { core } = JSON.parse(fs.readFileSync(file, 'utf8'))
+        const status = { mode: core.host ? core.mode : 'sim', host: core.host, port: core.port, up: true, rooms: [{ id: '1', up: false, port: 1720 }] }
+        http.createServer((q, r) => r.end(JSON.stringify(q.url === '/api/live/status' ? status : core))).listen(process.env.PORT, process.env.HOST || '0.0.0.0')`,
+      'tower/node_modules/express/package.json': '{}',
+      'tower/ui/.output/public/index.html': '<html>'
+    }
+    const read = async (manager, name) => { try { return JSON.parse(await get(manager.getUrl(name))) } catch { return {} } }
+
+    test('are recognized, with the port of the project', () => {
+      const { spec } = open(zip(files), 'tower.zip')
+      assert.equal(spec.prebuilt, 'complete')
+      assert.equal(spec.port, 3000)
+      assert.equal(spec.inputs[0].name, 'ROOMWIRE_CORE_HOST')
+      const { 'tower/node_modules/express/package.json': _, ...withoutModules } = files
+      assert.equal(open(zip(withoutModules), 'tower.zip').spec.prebuilt, 'pages')
+      const { 'tower/ui/.output/public/index.html': __, ...source } = files
+      assert.equal(open(zip(source), 'tower.zip').spec.prebuilt, '')
+    })
+
+    test('run with the connection from the WebAdmin, without a change of their files', async () => {
+      const manager = createManager()
+      const { name } = await install(manager, files, { fileName: 'tower.zip' })
+      await until(async () => (await read(manager, name)).host === '10.0.0.9', 'project as it is')
+      const data = () => manager.getData(name)
+      const output = (label) => data().outputs.find((o) => o.name === label).value
+      await until(() => /^Not connected to 10\.0\.0\.9 .* 0 of 1/.test(output('core')), 'status')
+      assert.match(output('rooms'), /1: no answer from UDP port 1720/)
+      assert.ok(!data().inputs.some((i) => i.name === 'RW_AGENT_TIMING'))
+
+      manager.setInputs(name, [{ name: 'ROOMWIRE_CORE_HOST', value: ' 10.0.0.7 ' }, { name: 'ROOMWIRE_CORE_MODE', value: 'qrc' }, { name: 'ROOMWIRE_CORE_PIN', value: '1234' }])
+      const core = await until(async () => { const c = await read(manager, name); return c.host === '10.0.0.7' && c }, 'entered connection')
+      assert.deepEqual(core, { ...PROJECT.core, mode: 'qrc', host: '10.0.0.7', pin: '1234' })
+      assert.equal(data().inputs.find((i) => i.name === 'ROOMWIRE_CORE_PIN').value, '')
+      const file = path.join(manager.versions, manager.readMeta(name).current, 'app', 'project.json')
+      assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), PROJECT)
+
+      // As Roomwire Studio does. The user is not entered here, so it comes from there
+      fs.writeFileSync(`${file}.tmp`, JSON.stringify({ ...PROJECT, core: { ...PROJECT.core, host: '10.0.0.8', user: 'panel' } }))
+      fs.renameSync(`${file}.tmp`, file)
+      await until(async () => (await read(manager, name)).user === 'panel', 'change from the Studio')
+      assert.equal((await read(manager, name)).host, '10.0.0.7')
+
+      manager.setInputs(name, [{ name: 'ROOMWIRE_CORE_MODE', value: 'sim' }])
+      await until(async () => (await read(manager, name)).host === '', 'simulation')
+      await until(() => /Simulation/.test(output('core')), 'status of the simulation')
+    })
+  })
+
   test('finds the page of an app that ignores PORT', async () => {
     const manager = createManager()
     const { name, port } = await install(manager, Buffer.from("require('http').createServer((q, r) => r.end('own')).listen(39417)"), { fileName: 'own.js' })

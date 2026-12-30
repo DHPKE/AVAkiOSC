@@ -140,7 +140,7 @@ function listCode (dir, files = []) {
 }
 
 /** Describes the variables that the app uses, but does not ask for. Only reads the app. */
-function findUsed (dir, { flowFile, inputs = [] }) {
+function findUsed (dir, { flowFile, inputs = [], unused = [] }) {
   const read = (file) => { try { return fs.readFileSync(path.join(dir, file), 'utf8') } catch { return '' } }
   const readEnv = (file) => { try { return parseEnv(read(file)) } catch { return {} } }
   const names = [...Object.keys(readEnv('.env.example')), ...Object.keys(readEnv('.env'))]
@@ -150,7 +150,7 @@ function findUsed (dir, { flowFile, inputs = [] }) {
   }
   for (const file of listCode(dir)) names.push(...findInCode(fs.readFileSync(file, 'utf8')))
 
-  const known = new Set(inputs.map(({ name }) => name))
+  const known = new Set([...inputs.map(({ name }) => name), ...unused])
   const file = readEnv('.env')
   return [...new Set(names)].filter((name) => isUsable(name) && !SYSTEM_NAME.test(name) && !known.has(name)).sort().map((name) => {
     const input = describe(name)

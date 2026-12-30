@@ -116,6 +116,11 @@ async function installApp (dir, spec) {
   const manifest = readJson(path.join(dir, 'package.json'), {})
   if (spec.prebuilt === 'complete') return spec // Has no compiled code, so it runs as it is
 
+  if (spec.prebuilt === 'pages') {
+    runStep(dir, [[NPM, 'install', '--omit=dev', '--ignore-scripts']])
+    return spec
+  }
+
   if (spec.prebuilt === 'modules') {
     // Compiles addons for this computer and creates the links in node_modules/.bin
     runStep(dir, [[NPM, 'rebuild']], { mayFail: true })

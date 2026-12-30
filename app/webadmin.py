@@ -556,7 +556,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     <div class="group">
       <details id="app-add"><summary>Add or replace an app</summary>
         <div class="part">
-          <div class="row"><label for="app-file">File<small>Flows (.json), project, Node-RED folder or BrightSign Pack package (.zip, .tgz), script (.js)</small></label><div class="control"><input type="file" id="app-file" accept=".json,.zip,.tgz,.gz,.tar,.txz,.xz,.tbz2,.bz2,.js,.cjs,.mjs" onchange="clearOther('app-folder')"></div></div>
+          <div class="row"><label for="app-file">File<small>Flows (.json), project, Node-RED folder, Roomwire project or BrightSign Pack package (.zip, .tgz), script (.js)</small></label><div class="control"><input type="file" id="app-file" accept=".json,.zip,.tgz,.gz,.tar,.txz,.xz,.tbz2,.bz2,.js,.cjs,.mjs" onchange="clearOther('app-folder')"></div></div>
           <div class="row"><label for="app-folder">or a whole folder</label><div class="control"><input type="file" id="app-folder" webkitdirectory onchange="clearOther('app-file')"></div></div>
           <div class="row"><label for="app-paste">or paste flows<small>Node-RED: Menu → Export → Copy to clipboard</small></label><div class="control"><textarea id="app-paste" spellcheck="false"></textarea></div></div>
           <div class="row"><label for="app-name">Name<small>Optional. An app with the same name is replaced and keeps its port and data</small></label><div class="control"><input type="text" id="app-name" placeholder="from the file" autocomplete="off"></div></div>
@@ -1301,8 +1301,8 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     }
     const has = name => paths.includes(root + name)
     // The browser cannot pass on which files are programs or links, so npm has to install the modules again.
-    // Packages of BrightSign Pack are not installed, they need theirs.
-    const skipsModules = has('package.json') && !has('brightsign-start.js')
+    // Packages of BrightSign Pack and finished projects of Roomwire are not installed, they need theirs.
+    const skipsModules = has('package.json') && !has('brightsign-start.js') && !has('ui/.output/public/index.html')
     const encoder = new TextEncoder()
     const parts = []
     const add = (name, content, size, type) => {

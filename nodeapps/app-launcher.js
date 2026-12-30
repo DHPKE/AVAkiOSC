@@ -10,6 +10,7 @@ const Module = require('module')
 const net = require('net')
 const path = require('path')
 const { spawn, spawnSync } = require('child_process')
+const { connectSettings, followProject, followStatus } = require('./app-roomwire.js')
 
 const INPUTS_INTERVAL = 1000
 const MAX_OUTPUTS = 50
@@ -154,6 +155,14 @@ if (spec.useNpm) {
 } else {
   followOutputs()
   followPorts()
+  if (spec.roomwire) {
+    connectSettings(launch.dir)
+    followProject(launch.dir, () => {
+      console.log('[avakiosc] Roomwire Studio changed the connection to the Core, starting again')
+      stop(RESTART)
+    })
+    followStatus(() => (run.listening.find((l) => l.http) || {}).port)
+  }
   process.argv = [process.argv[0], path.join(launch.dir, spec.entry), ...(spec.args || [])]
   Module.runMain()
 }
