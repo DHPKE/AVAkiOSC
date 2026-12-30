@@ -3,6 +3,7 @@
 // Projects of Roomwire Studio: a web server with the user interfaces of rooms, which it connects to a Q-SYS Core.
 // The Studio may write project.json and rooms/ of the running app, so AVAkiOSC never changes these files. What is entered
 // in the WebAdmin only replaces the values that the server reads.
+const dgram = require('dgram')
 const fs = require('fs')
 const http = require('http')
 const path = require('path')
@@ -13,6 +14,8 @@ const PROJECT = 'project.json'
 const INTERVAL = 2000
 const AGENT_PORT = 1720
 const QRC_PORT = 1710
+const TAKEN_WITHIN = 60 * 1000
+const TAKEN_TIMES = 4 // a new start of the Core also causes one
 
 const INPUTS = [
   { name: 'ROOMWIRE_CORE_HOST', label: 'Q-SYS Core: IP address', hint: 'Empty = as in Roomwire Studio' },
@@ -117,6 +120,28 @@ function connectSettings (dir) {
   syncBuiltinESMExports()
 }
 
+const taken = new Map() // UDP port of a room → times at which the plugin said that it no longer knows this kiosk
+
+/**
+ * The plugin only talks to the last device that asked for a room. Two of them take it from each other all the time, and
+ * still seem to be connected. Call it before the server starts.
+ */
+function watchTakeovers () {
+  const { createSocket } = dgram
+  dgram.createSocket = function (...options) {
+    return createSocket.apply(this, options).on('message', (message, { port }) => {
+      if (message.length > 200 || !/"t":\s*"who"/.test(message)) return
+      taken.set(port, [...(taken.get(port) || []).slice(1 - TAKEN_TIMES), Date.now()])
+    })
+  }
+  syncBuiltinESMExports()
+}
+
+const isShared = (port) => {
+  const times = taken.get(port) || []
+  return times.length === TAKEN_TIMES && Math.abs(Date.now() - times[0]) < TAKEN_WITHIN
+}
+
 /** The server only reads the connection when it starts, but the Studio can change it at any time. */
 function followProject (dir, startAgain) {
   const read = () => { const project = readProject(dir); return project && JSON.stringify(project.core || {}) }
@@ -127,16 +152,18 @@ function followProject (dir, startAgain) {
   }, INTERVAL).unref()
 }
 
-function describeStatus ({ mode, up, host, port, error, authError, rooms = [] }) {
+function describeStatus ({ mode, up, host, port, error, authError, rooms = [] }, isShared = () => false) {
   if (mode === 'sim') return { core: 'Simulation, no Core is used', rooms: null }
   if (mode === 'qrc') return { core: up ? `Connected to ${host}:${port} (QRC)` : `Not connected to ${host}:${port} (QRC)${authError ? `, login: ${authError}` : ''}`, rooms: null }
   const isConnected = rooms.filter((room) => room.up).length
+  const shared = rooms.filter((room) => isShared(room.port)).map((room) => room.id)
   const describe = (room) => {
+    if (shared.includes(room.id)) return 'another device takes it again and again'
     if (!room.up) return room.error || `no answer from UDP port ${room.port}`
     return room.missing && room.missing.length ? `connected, but Q-SYS has an old configuration without ${room.missing.join(', ')}` : 'connected'
   }
   return {
-    core: error || `${isConnected ? 'Connected' : 'Not connected'} to ${host} (Roomwire plugin), ${isConnected} of ${rooms.length} rooms`,
+    core: error || (shared.length && `Another device is connected to room ${shared.join(', ')} too, and they take it from each other. Stop the project on one of them`) || `${isConnected ? 'Connected' : 'Not connected'} to ${host} (Roomwire plugin), ${isConnected} of ${rooms.length} rooms`,
     rooms: rooms.map((room) => `${room.id}: ${describe(room)}`).join('; ')
   }
 }
@@ -150,7 +177,7 @@ function followStatus (getPort) {
       let text = ''
       response.setEncoding('utf8').on('error', () => {}).on('data', (part) => { text += part }).on('end', () => {
         try {
-          for (const [name, value] of Object.entries(describeStatus(JSON.parse(text)))) process.emit('brightsign-output', name, value)
+          for (const [name, value] of Object.entries(describeStatus(JSON.parse(text), isShared))) process.emit('brightsign-output', name, value)
         } catch { /* a version without it */ }
       })
     })
@@ -158,4 +185,4 @@ function followStatus (getPort) {
   }, INTERVAL).unref()
 }
 
-module.exports = { findRoomwire, describeProject, describeRoomwire, changeCore, connectSettings, followProject, followStatus, describeStatus }
+module.exports = { findRoomwire, describeProject, describeRoomwire, changeCore, connectSettings, watchTakeovers, followProject, followStatus, describeStatus }

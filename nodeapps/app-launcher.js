@@ -168,8 +168,9 @@ if (spec.useNpm) {
   followOutputs()
   followPorts()
   if (spec.roomwire) {
-    const { connectSettings, followProject, followStatus } = require('./app-roomwire.js')
+    const { connectSettings, watchTakeovers, followProject, followStatus } = require('./app-roomwire.js')
     connectSettings(launch.dir)
+    watchTakeovers()
     followProject(launch.dir, () => {
       console.log('[avakiosc] Roomwire Studio changed the connection to the Core, starting again')
       stop(RESTART)

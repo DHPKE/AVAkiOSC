@@ -62,7 +62,8 @@ PREV_PREFIX = '.prev-'               # previous version of an app while its upda
 # An app that exits is always started again, however often: the kiosk runs unattended and must not
 # give up (e.g. while a server that the app needs is down).
 # AVK_BEAT is a file in memory (%t is /run/user/<uid>) that changes as long as the app does not hang.
-# AVK_LAUNCH (set in the app's .env) is the launch file. Apps from before App data have none, and start as
+# AVK_LAUNCH (set in the app's .env) is the launch file. The launcher ends with 75 after a change of the App
+# data, and starts again at once. Apps from before App data have none, and start as
 # they did then: with node <AVK_MAIN> or npm start.
 UNIT_TEMPLATE = f"""# Managed by AVAkiOSC WebAdmin (nodeapps.py) - changes are overwritten.
 [Unit]
@@ -78,7 +79,7 @@ Environment=AVK_BEAT=%t/avakiosc-%i.beat
 EnvironmentFile={STATE_DIR}/%i.env
 ExecStartPre=-/bin/rm -f %t/avakiosc-%i.beat {STATE_DIR}/%i.run.json
 ExecStartPre=-/bin/mv -f {STATE_DIR}/%i.log {STATE_DIR}/%i.log.1
-ExecStart=/bin/sh -c 'if [ -n "$$AVK_LAUNCH" ]; then exec node {TOOLS}/app-launcher.js "$$AVK_LAUNCH"; elif [ -n "$$AVK_MAIN" ]; then exec node -- "$$AVK_MAIN"; else exec npm start; fi'
+ExecStart=/bin/sh -c 'if [ -n "$$AVK_LAUNCH" ]; then while node {TOOLS}/app-launcher.js "$$AVK_LAUNCH"; code=$$?; [ $$code = 75 ]; do :; done; exit $$code; elif [ -n "$$AVK_MAIN" ]; then exec node -- "$$AVK_MAIN"; else exec npm start; fi'
 StandardOutput=append:{STATE_DIR}/%i.log
 StandardError=inherit
 Restart=always

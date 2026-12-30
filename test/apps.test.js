@@ -4,6 +4,7 @@ const assert = require('assert/strict')
 const { spawn } = require('child_process')
 const { once } = require('events')
 const fs = require('fs')
+const dgram = require('dgram')
 const http = require('http')
 const os = require('os')
 const path = require('path')
@@ -405,6 +406,33 @@ describe('apps', { concurrency: 6 }, () => {
       manager.setInputs(name, [{ name: 'ROOMWIRE_CORE_MODE', value: 'sim' }])
       await until(async () => (await read(manager, name)).host === '', 'simulation')
       await until(() => /Simulation/.test(output('core')), 'status of the simulation')
+    })
+
+    test('say when another device takes the room', async () => {
+      const plugin = dgram.createSocket('udp4').bind(0, '127.0.0.1')
+      await once(plugin, 'listening')
+      const { port } = plugin.address()
+      const manager = createManager()
+      const server = `import dgram from 'node:dgram'
+        import http from 'node:http'
+        const socket = dgram.createSocket('udp4')
+        socket.on('message', () => {}).send('{"t":"hello"}', ${port}, '127.0.0.1')
+        const status = { mode: 'agent', host: 'core', up: true, rooms: [{ id: '1', up: true, port: ${port} }] }
+        http.createServer((q, r) => r.end(JSON.stringify(status))).listen(process.env.PORT)`
+      const hello = once(plugin, 'message')
+      const { name } = await install(manager, { ...files, 'tower/server/index.js': server }, { fileName: 'tower.zip' })
+      const [, kiosk] = await hello
+      const core = () => manager.list()[0].roomwire.core
+      const say = (text, times) => { for (let i = 0; i < times; i++) plugin.send(text, kiosk.port, '127.0.0.1') }
+      say('{"s":"a","t":"state"}', 10)
+      say('{"s":"a","t":"who"}', 3)
+      await until(() => /^Connected/.test(core()), 'connection')
+      await new Promise((resolve) => setTimeout(resolve, 2500))
+      assert.match(core(), /^Connected/)
+      say('{"s":"a","t":"who"}', 1)
+      await until(() => /^Another device is connected to room 1 too/.test(core()), 'warning')
+      await manager.stop(name)
+      plugin.close()
     })
   })
 
