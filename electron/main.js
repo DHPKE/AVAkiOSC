@@ -172,6 +172,9 @@ function getNetworkInterfaces () {
   }
 }
 
+/** Without a domain, such as the .local that macOS adds. */
+const getHostname = () => os.hostname().split('.')[0]
+
 function getStatus () {
   return {
     active:           !!(mainWindow && !mainWindow.isDestroyed()),
@@ -179,7 +182,7 @@ function getStatus () {
     home:             getHomeUrl(),
     reset_interval:   cfg.reset_time,
     mdns_name:        cfg.mdns_name,
-    hostname:         os.hostname(),
+    hostname:         getHostname(),
     ip_addresses:     getLocalIPs(),
     osc_port:         cfg.osc_port,
     udp_text_port:    cfg.udp_text_port,
@@ -724,7 +727,11 @@ function startMdns () {
     bonjour = new Bonjour({}, onError)
     bonjour.server.mdns.on('error', onError) // such as port 5353 in use
 
+    // Not the name of the computer: macOS announces that itself, takes this for another computer, and changes its name
+    const host = `avakiosc-${getHostname()}.local`
+
     bonjour.publish({
+      host,
       name:     `AVAkiOSC (${cfg.mdns_name})`,
       type:     'osc',
       protocol: 'udp',
@@ -737,6 +744,7 @@ function startMdns () {
     })
 
     bonjour.publish({
+      host,
       name:     `AVAkiOSC Admin (${cfg.mdns_name})`,
       type:     'http',
       protocol: 'tcp',
@@ -748,8 +756,8 @@ function startMdns () {
     })
 
     console.log(`[mdns] advertising "${cfg.mdns_name}"`)
-    console.log(`[mdns]   OSC  → ${os.hostname()}.local:${cfg.osc_port} (_osc._udp)`)
-    console.log(`[mdns]   HTTP → ${os.hostname()}.local:${cfg.web_port} (_http._tcp)`)
+    console.log(`[mdns]   OSC  → ${getHostname()}.local:${cfg.osc_port} (_osc._udp)`)
+    console.log(`[mdns]   HTTP → ${getHostname()}.local:${cfg.web_port} (_http._tcp)`)
   } catch (e) {
     console.error('[mdns] error:', e.message)
   }
