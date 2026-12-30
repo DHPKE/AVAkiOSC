@@ -1,5 +1,5 @@
 """Pointer, touch, keyboard and Cage settings of the Linux kiosk: python3 test/kiosk_input_test.py"""
-import os, sys, tempfile, types, unittest
+import os, sys, tempfile, time, types, unittest
 from unittest import mock
 
 for name in ('pythonosc', 'pythonosc.dispatcher', 'pythonosc.osc_server', 'pychrome', 'websocket', 'nodeapps'):
@@ -42,7 +42,7 @@ class Input(unittest.TestCase):
         self.assertEqual(self.blocked(), ['0', '1', '0'])
 
     def test_values_of_osc_and_udp(self):
-        with mock.patch.object(avk, 'apply_input_blocks'):
+        with mock.patch.object(avk, 'apply_input_blocks'), mock.patch.object(avk, 'save_setting', avk.state['config'].__setitem__):
             for value, want in ((1, True), (0, False), (1.0, True), ('1', True), ('0', False), ('true', True), (False, False)):
                 avk.set_input_option('disable_touch', value)
                 self.assertIs(avk.state['config']['disable_touch'], want, value)
@@ -112,6 +112,75 @@ class ErrorPage(unittest.TestCase):
             self.assertTrue(navigated(), protocol)
             self.assertFalse(avk.state['page_pending'])
         server.shutdown()
+
+
+class Commands(unittest.TestCase):
+    def setUp(self):
+        avk.state['config'] = dict(avk.DEFAULT_CONFIG)
+        avk.state.update(chrome_process=mock.MagicMock(), wanted_url='http://shown/', before_test=None,
+                         on_test_picture=False, on_screensaver=False, screensaver_active=False, test_picture=None)
+        self.opened = []
+        for name, new in (('save_setting', lambda k, v: avk.state['config'].__setitem__(k, v)), ('tab_command', self.navigate),
+                          ('home_url', lambda: 'http://home/'), ('ip_addresses', lambda: ['10.0.0.1']), ('schedule_auto_reset', lambda: None)):
+            patch = mock.patch.object(avk, name, new)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def navigate(self, method, url=''):
+        self.opened.append('TEST' if url.startswith('data:') else url)
+        return True
+
+    def test_test_picture_comes_and_goes(self):
+        avk.dispatch_command('test_mode', {'value': '1'})
+        avk.dispatch_command('test_mode', {'value': '1'})
+        avk.dispatch_command('test_mode', {'value': '0'})
+        self.assertEqual(self.opened, ['TEST', 'TEST', 'http://shown/'])
+        avk.dispatch_command('test_mode', {'value': 1})
+        avk.dispatch_command('goto', {'url': 'http://other/'})
+        avk.dispatch_command('test_mode', {'value': 0})
+        self.assertEqual(self.opened[3:], ['TEST', 'http://other/'])   # what somebody opened meanwhile stays
+
+    def test_test_picture_follows_the_address_and_survives_a_restart(self):
+        avk.state['config']['test_mode'] = True
+        self.assertIn('10.0.0.1', avk.start_page())
+        avk.state['on_test_picture'] = True
+        avk.refresh_test_picture()
+        self.assertEqual(self.opened, [])
+        with mock.patch.object(avk, 'ip_addresses', return_value=['10.0.0.2']):
+            avk.refresh_test_picture()
+        self.assertEqual(self.opened, ['TEST'])
+
+    def test_no_screensaver_over_the_test_picture(self):
+        avk.state['config']['test_mode'] = True
+        avk.activate_screensaver()
+        self.assertEqual(self.opened, [])
+
+    def test_pages(self):
+        avk.dispatch_command('home', {})
+        avk.dispatch_command('start', {'url': 'http://a/'})
+        with mock.patch.object(avk.nodeapps, 'url', return_value='http://localhost:3001/'):
+            avk.dispatch_command('app', {'name': 'demo'})
+        self.assertEqual(self.opened, ['http://home/', 'http://a/', 'http://localhost:3001/'])
+
+    def test_schedule(self):
+        monday = time.struct_time((2026, 12, 28, 8, 5, 0, 0, 362, 0))
+        for entry, want in (({'enabled': True, 'time': '08:05', 'type': 'daily'}, True), ({'enabled': False, 'time': '08:05'}, False),
+                            ({'enabled': True, 'time': '08:06'}, False), ({'enabled': True, 'time': '08:05', 'type': 'weekly', 'days': [1]}, True),
+                            ({'enabled': True, 'time': '08:05', 'type': 'weekly', 'days': [0, 2]}, False), ({'enabled': True, 'time': None}, False), ('x', False)):
+            self.assertIs(bool(avk.schedule_is_due(entry, monday)), want, entry)
+
+
+class Settings(unittest.TestCase):
+    def test_only_a_change_is_written(self):
+        path = os.path.join(tempfile.mkdtemp(), 'config.yaml')
+        with open(path, 'w') as f:
+            f.write('web_pass: geheim\nreset_time: 60\n')
+        with mock.patch.dict(os.environ, AVAKIOSC_CONFIG=path), mock.patch.object(avk.nodeapps, 'write_config') as write:
+            avk.save_setting('reset_time', 60)
+            avk.save_setting('test_mode', False)   # what it is without the setting
+            write.assert_not_called()
+            avk.save_setting('test_mode', True)
+            write.assert_called_once_with(path, {'web_pass': 'geheim', 'reset_time': 60, 'test_mode': True})
 
 
 class Cage(unittest.TestCase):

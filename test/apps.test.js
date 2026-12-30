@@ -12,7 +12,7 @@ const { crc32, deflateRawSync } = require('zlib')
 const { AppManager } = require('../electron/apps/manager.js')
 const { PageLoader, probe } = require('../electron/apps/page-loader.js')
 const { createAppRoutes } = require('../electron/apps/routes.js')
-const { changeInputs, describeData } = require('../nodeapps/app-data.js')
+const { changeInputs, describeData, findUsed, readSpec } = require('../nodeapps/app-data.js')
 const { findDashboardPage } = require('../nodeapps/app-flows.js')
 const { findStart } = require('../nodeapps/app-install.js')
 const { describeInstalled, openSource } = require('../nodeapps/app-source.js')
@@ -214,6 +214,43 @@ describe('apps', { concurrency: 6 }, () => {
     assert.throws(() => changeInputs([], [{ name: 'PORT', value: '1' }]), /cannot be used/)
     assert.throws(() => changeInputs([], [{ name: 'Path', value: '1' }]), /cannot be used/)
     assert.deepEqual(changeInputs(saved, [{ name: 'KEY', remove: true }]).map((i) => i.name), ['MORE'])
+  })
+
+  test('finds the variables that an app uses without describing them', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'avk-used-'))
+    const write = (name, text) => { fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true }); fs.writeFileSync(path.join(dir, name), text) }
+    write('index.js', `
+      const { ALPHA, BETA: b, GAMMA = 'x' } = process.env
+      const url = process.env.API_URL ?? 'http://a'; const key = process.env['API_KEY']
+      process.env.ONLY_SET = '1'; process.env.SAME === '1'; process.env.LATE ||= 'x'
+      // process.env.COMMENT
+      listen(process.env.PORT, process.env.NODE_ENV, process.env.HOME)`)
+    write('node_modules/a/index.js', 'process.env.MODULE')
+    write('test/a.js', 'process.env.TESTING')
+    write('.env', 'FROM_FILE=5\nMY_TOKEN=abc')
+    write('flows.json', JSON.stringify([
+      { id: 't', type: 'tab', env: [{ name: 'FIXED', type: 'str', value: '1' }, { name: 'OPEN', type: 'env', value: 'OPEN' }] },
+      { id: 'f', type: 'function', func: "env.get('IN_CODE'); env.get('FIXED'); env.get('NR_NODE_ID'); env.get(\"$parent.PARENT\"); `${notOne} ${M.cfg.port}`" },
+      { id: 'u', type: 'ui-template', format: '<p>${text}</p>' },
+      { id: 'm', type: 'mqtt-broker', broker: '${BROKER}', port: '18${83}' },
+      { id: 'c', type: 'change', rules: [{ t: 'set', p: 'payload', pt: 'msg', to: 'CHANGED', tot: 'env' }] },
+      { id: 'i', type: 'inject', payload: 'http://${HOST_A}:${HOST_B}/', payloadType: 'env', props: [{ p: 'topic', v: "$env('JSONATA')", vt: 'jsonata' }] }
+    ]))
+    const used = findUsed(dir, { flowFile: 'flows.json', inputs: [{ name: 'OPEN' }] })
+    assert.deepEqual(used.map((i) => i.name), ['ALPHA', 'API_KEY', 'API_URL', 'BETA', 'BROKER', 'CHANGED', 'FROM_FILE', 'GAMMA', 'HOST_A', 'HOST_B', 'IN_CODE', 'JSONATA', 'LATE', 'MY_TOKEN', 'PARENT', 'SAME'])
+    const get = (name) => used.find((i) => i.name === name)
+    assert.deepEqual([get('API_KEY').type, get('API_KEY').is_set, get('FROM_FILE').value], ['secret', false, '5'])
+    assert.deepEqual([get('MY_TOKEN').value, get('MY_TOKEN').is_set], ['', true])
+
+    // An app from an earlier version is looked at once
+    const file = path.join(dir, 'spec.json')
+    fs.writeFileSync(file, JSON.stringify({ inputs: [], outputs: [] }))
+    assert.equal(readSpec(file).used, undefined)
+    assert.ok(readSpec(file, dir).used.length)
+    assert.ok(JSON.parse(fs.readFileSync(file, 'utf8')).used.length)
+    const { inputs } = describeData(readSpec(file, dir), [{ name: 'ALPHA', value: '1' }])
+    assert.deepEqual(inputs.filter((i) => i.name === 'ALPHA').map((i) => [i.value, i.is_entered, i.is_extra]), [['1', true, undefined]])
+    fs.rmSync(dir, { recursive: true })
   })
 
   test('runs a project, passes changed data on and recovers from a crash', async () => {

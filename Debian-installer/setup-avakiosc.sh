@@ -509,9 +509,37 @@ setup_user() {
     usermod -aG "$grp" "${KIOSK_USER}"
     echo "$grp" >> "$STATE_DIR/groups-added"
   done
-  # The only root action the kiosk user may take: the WebAdmin restarts the browser service.
+  setup_root_actions
+}
+
+setup_root_actions() {  # the only ones the kiosk user may take: restart the services, set the clock; also run by --update
+  put /usr/local/sbin/avakiosc-ntp 0755 root:root <<'NTP'
+#!/bin/sh
+# From AVAkiOSC: the web admin sets the time server of systemd-timesyncd with it, as root through sudo.
+#   avakiosc-ntp set <server>   an empty one brings back the servers of the installation
+#   avakiosc-ntp sync           asks the time server now
+FILE=/etc/systemd/timesyncd.conf.d/zz-avakiosc-webadmin.conf
+if ! systemctl cat systemd-timesyncd.service >/dev/null 2>&1; then
+  echo "This device does not use systemd-timesyncd, so its time server cannot be set here" >&2
+  exit 1
+fi
+case "$1" in
+  sync) ;;
+  set)
+    case "$2" in
+      '') rm -f "$FILE" ;;
+      -*|*[!A-Za-z0-9.:-]*) echo "Not the name of a time server" >&2; exit 1 ;;
+      *) mkdir -p "${FILE%/*}"
+         # the empty line drops the servers of the other files
+         printf '[Time]\nNTP=\nNTP=%s\n' "$2" > "$FILE" && chmod 644 "$FILE" ;;
+    esac ;;
+  *) echo "Usage: avakiosc-ntp set <server> | sync" >&2; exit 1 ;;
+esac
+exec systemctl restart systemd-timesyncd.service
+NTP
+  track /etc/systemd/timesyncd.conf.d/zz-avakiosc-webadmin.conf
   put "/etc/sudoers.d/${KIOSK_USER}-limited" 0440 root:root <<SUDO
-${KIOSK_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart avakiosc.service, /usr/bin/systemctl restart avakiosc-webadmin.service, /bin/systemctl restart avakiosc.service, /bin/systemctl restart avakiosc-webadmin.service
+${KIOSK_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart avakiosc.service, /usr/bin/systemctl restart avakiosc-webadmin.service, /bin/systemctl restart avakiosc.service, /bin/systemctl restart avakiosc-webadmin.service, /usr/local/sbin/avakiosc-ntp
 SUDO
   visudo -cf "/etc/sudoers.d/${KIOSK_USER}-limited" >/dev/null
 }
@@ -958,6 +986,7 @@ do_update() {
     echo "WARNING: ${VENV_DIR} is missing; reinstall AVAkiOSC." >&2
   fi
   if [ -d "$STATE_DIR" ]; then save_installer_copy; fi
+  setup_root_actions
   setup_console
   for f in /etc/chromium/policies/managed /etc/opt/chrome/policies/managed; do
     if [ -f "$f/avakiosc_policies.json" ]; then quiet_policies "$f"; fi

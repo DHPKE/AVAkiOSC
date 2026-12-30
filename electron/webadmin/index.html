@@ -1098,7 +1098,7 @@
 
   function inputField (i) {
     const attributes = Object.entries(i.attributes || {}).map(([k, v]) => v === true ? k : v === false ? '' : `${k}="${esc(v)}"`).join(' ')
-    const common = `aria-label="${esc(i.label)}" data-input="${esc(i.name)}" data-type="${esc(i.type)}" data-old="${esc(i.value || '')}"`
+    const common = `aria-label="${esc(i.label)}" data-input="${esc(i.name)}" data-type="${esc(i.type)}" data-old="${esc(i.value || '')}" data-found="${i.is_found ? 1 : ''}"`
     let field
     if (i.type === 'select') {
       // Without a valid value nothing is chosen, so that saving does not choose the first one
@@ -1145,7 +1145,8 @@
   async function saveData () {
     const { name } = openPanel
     const fields = [...$('approw-' + name).querySelectorAll('[data-input]')].filter(f => f.value !== f.dataset.old)
-    const inputs = fields.map(f => ({ name: f.dataset.input, value: f.value, type: f.dataset.type }))
+    // Empty means "the default of the app" for a variable that was only found in it, and that is not an empty text
+    const inputs = fields.map(f => f.dataset.found && !f.value ? { name: f.dataset.input, remove: true } : { name: f.dataset.input, value: f.value, type: f.dataset.type })
     if ($('new-name').value.trim()) inputs.push({ name: $('new-name').value.trim(), value: $('new-value').value })
     const page = $('app-page')
     if (page.value !== page.dataset.old && !await appsCall('POST', `/${name}/page`, { page: page.value })) return

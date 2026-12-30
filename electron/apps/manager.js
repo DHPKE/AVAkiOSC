@@ -26,7 +26,7 @@ const RESTART = 75 // exit code of app-launcher.js after a change of the App dat
 
 // Node.js outside of Electron cannot read inside app.asar
 const TOOLS = path.join(__dirname, '..', '..', 'nodeapps').replace(/app\.asar(?=[\\/])/, 'app.asar.unpacked')
-const { describeData, changeInputs, readInputs, writeInputs, readJson } = require('../../nodeapps/app-data.js')
+const { describeData, changeInputs, readSpec, readInputs, writeInputs, readJson } = require('../../nodeapps/app-data.js')
 
 const remove = (target) => {
   try {
@@ -517,7 +517,10 @@ class AppManager extends EventEmitter {
 
   getData (name) {
     const meta = this.check(name)
-    const spec = this.readSpec(meta.current || meta.candidate)
+    const version = meta.current || meta.candidate
+    const dir = path.join(this.versions, `${version}`)
+    // Not while the installation writes the same file
+    const spec = version ? readSpec(path.join(dir, 'spec.json'), !meta.installing && path.join(dir, 'app')) : {}
     const isRunning = !!(this.processes.get(name) || {}).child
     const run = isRunning ? readJson(this.file(name, '.run.json'), {}) : {}
     return { ...describeData(spec, readInputs(this.file(name, '.inputs.json')), run), page: meta.page || '', found_page: spec.page || '' }

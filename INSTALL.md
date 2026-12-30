@@ -258,7 +258,7 @@ The kiosk can run your own Node.js apps and Node-RED flows and show them in the 
    - It then starts the app with `PORT=<port>` and `NODE_ENV=production`: the `start` script if there is one, otherwise the file named in `"main"`, `index.js`, `server.js` or `app.js`. An app with none of these is refused with a clear message (a static site needs a `start` script that serves it).
    - The app should listen on `process.env.PORT`. If it listens on a fixed port instead, the WebAdmin says so and **Show in kiosk** opens the port it really uses.
 4. Use **Show in kiosk** to open the app in the kiosk browser, or **Load at start** to load it at every boot. The **Startup** page has the same choice (**Website** / **App**), where you can also enter the page of an app that has no dashboard. At boot, the kiosk waits up to `local_url_wait` seconds (default 60) for a `localhost` start URL to answer with its page before opening it.
-5. **Data** has the inputs and outputs of the app, other environment variables, and the page to show. Apps from an earlier version of AVAkiOSC need a **Reinstall** first.
+5. **Data** has the inputs and outputs of the app, the variables that it uses without describing them, other environment variables, and the page to show. Apps from an earlier version of AVAkiOSC need a **Reinstall** first.
 
 Uploading an app under an existing name replaces its code but keeps its port and autostart setting. If the new version fails to install or build, the previous version is put back and keeps running, and the error is shown next to the app. Each app has a **Log** with npm's output and the app's stdout/stderr, plus Start/Stop/Restart, **Reinstall** (runs npm again) and **Delete**.
 

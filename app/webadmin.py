@@ -2,6 +2,7 @@
 """AVAkiOSC WebAdmin - HTTP admin panel for the AVAkiOSC service"""
 
 import hmac
+import json
 import os
 import re
 import shutil
@@ -11,6 +12,7 @@ import tempfile
 import threading
 from functools import wraps
 from urllib.parse import urlparse
+from urllib.request import urlopen
 
 import yaml
 from flask import Flask, Request, Response, jsonify, request
@@ -18,6 +20,7 @@ from pythonosc.udp_client import SimpleUDPClient
 
 import nodeapps
 
+NTP_TOOL = '/usr/local/sbin/avakiosc-ntp'   # from setup-avakiosc.sh, the sudo rule allows it
 CONFIG_FILE = os.environ.get('AVAKIOSC_CONFIG', '/etc/avakiosc/config.yaml')
 MAX_UPLOAD_BYTES = 1024 * 1024 * 1024  # Node.js app tarballs may ship node_modules
 
@@ -39,26 +42,7 @@ def read_config():
 
 
 def write_config(cfg):
-    """Replaces the file in one step, so that a power cut cannot leave half of it. It holds
-    the password: readable for the service user only."""
-    path = os.path.realpath(CONFIG_FILE)
-    text = yaml.safe_dump(cfg, default_flow_style=False)
-    try:
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.config-')
-    except PermissionError:
-        # the folder belongs to somebody else: only the file itself can be written
-        with open(path, 'w') as f:
-            f.write(text)
-        return
-    try:
-        with open(fd, 'w') as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+    nodeapps.write_config(CONFIG_FILE, cfg)
 
 
 def send_osc(command, *args):
@@ -73,6 +57,46 @@ def send_osc(command, *args):
 def restart_avakiosc_service():
     # Relies on the NOPASSWD sudoers rule installed by setup-avakiosc.sh
     subprocess.run(['sudo', 'systemctl', 'restart', 'avakiosc.service'], check=False)
+
+
+def run_ntp_tool(*args):
+    """'set' and the time server of systemd-timesyncd (an empty one brings back those of the installation), or 'sync'"""
+    if not os.path.exists(NTP_TOOL):
+        raise nodeapps.AppError('Run setup-avakiosc.sh --update on the device first: it brings the tool that sets the time server')
+    r = subprocess.run(['sudo', '-n', NTP_TOOL, *args], capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        raise nodeapps.AppError((r.stderr or r.stdout).strip() or 'The clock could not be set')
+
+
+def is_clock_synchronized():
+    try:
+        out = subprocess.check_output(['timedatectl', 'show', '-p', 'NTPSynchronized', '--value'], text=True, timeout=3)
+        return out.strip() == 'yes'
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def get_service_restarts():
+    """How often systemd had to start the kiosk again since it was last started on purpose"""
+    try:
+        out = subprocess.check_output(['systemctl', 'show', '-p', 'NRestarts', '--value', 'avakiosc.service'], text=True, timeout=3)
+        return int(out.strip() or 0)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def get_shown_url(cfg):
+    """The page on the screen, None if it cannot be told"""
+    if is_wpe(cfg):
+        return None
+    try:
+        with urlopen(f"http://127.0.0.1:{int(cfg.get('debug_port', 9222))}/json", timeout=2) as r:
+            pages = [target.get('url', '') for target in json.load(r) if target.get('type') == 'page']
+    except (OSError, ValueError):
+        return None
+    if not pages:
+        return None
+    return 'Test picture' if pages[0].startswith('data:') else pages[0]
 
 
 def get_ip_addresses():
@@ -418,9 +442,11 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     <a href="#kiosk"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>Kiosk</a>
     <a href="#apps"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg>Apps</a>
     <a href="#startup"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9M6.3 7a8 8 0 1 0 11.4 0"/></svg>Startup</a>
+    <a href="#schedule"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Schedule</a>
     <h2>Device</h2>
     <a href="#display"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"/></svg>Display and input</a>
     <a href="#network"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18"/></svg>Network</a>
+    <a href="#system"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></svg>System</a>
     <h2>Control</h2>
     <a href="#commands"><svg class="symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6l5 6-5 6M12 18h8"/></svg>Commands</a>
   </nav>
@@ -437,6 +463,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   <div class="view" id="view">
   <section data-page="kiosk">
     <div class="group">
+      <div class="row"><span>On the screen</span><span class="value" id="status-url">—</span></div>
       <div class="row"><span>Start page</span><span class="value" id="status-home">—</span></div>
       <div class="row"><span>Returns to the start page</span><span class="value" id="status-reset">—</span></div>
       <div class="row"><span>Browser</span><span class="value" id="status-engine">—</span></div>
@@ -466,6 +493,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
         <div class="part">
           <div class="row"><label for="app-file">File<small>Flows (.json), project, Node-RED folder or BrightSign Pack package (.zip, .tgz), script (.js)</small></label><div class="control"><input type="file" id="app-file" accept=".json,.zip,.tgz,.gz,.tar,.txz,.xz,.tbz2,.bz2,.js,.cjs,.mjs" onchange="clearOther('app-folder')"></div></div>
           <div class="row"><label for="app-folder">or a whole folder</label><div class="control"><input type="file" id="app-folder" webkitdirectory onchange="clearOther('app-file')"></div></div>
+          <div class="row"><label for="app-paste">or paste flows<small>Node-RED: Menu → Export → Copy to clipboard</small></label><div class="control"><textarea id="app-paste" spellcheck="false"></textarea></div></div>
           <div class="row"><label for="app-name">Name<small>Optional. An app with the same name is replaced and keeps its port and data</small></label><div class="control"><input type="text" id="app-name" placeholder="from the file" autocomplete="off"></div></div>
           <div class="row"><label for="app-port">Port<small>Optional</small></label><input type="number" class="short" id="app-port" min="1024" max="65535" placeholder="auto"></div>
           <div class="row"><small>Apps can do everything that AVAkiOSC may do on this computer. Only upload what you trust.</small><button class="btn btn-primary" id="app-upload-btn" onclick="uploadApp()">Upload</button></div>
@@ -476,25 +504,6 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       <div class="group" id="apps-rows"></div>
       <p class="note" id="apps-empty" hidden>No apps yet. Add one above.</p>
 
-      <form id="app-data-wrap" style="display:none" onsubmit="saveData();return false">
-        <h3>Data of <span id="app-data-name"></span></h3>
-        <div class="group"><div class="app">
-          <div class="data-grid" id="app-inputs"></div>
-          <div class="data-grid" style="margin-top:10px">
-            <div class="field"><label for="new-name">Add a variable (process.env)</label><input type="text" id="new-name" placeholder="NAME" autocomplete="off"></div>
-            <div class="field"><label for="new-value">Its value</label><input type="text" id="new-value" autocomplete="off"></div>
-            <div class="field"><label for="app-page">Page on the kiosk</label><input type="text" id="app-page" autocomplete="off"></div>
-          </div>
-          <div class="actions save"><button type="button" class="btn" onclick="closeData()">Close</button><button class="btn btn-primary">Save</button></div>
-          <div class="app-panel"><h3>Outputs</h3><table class="outputs"><tbody id="app-outputs"></tbody></table></div>
-        </div></div>
-      </form>
-
-      <div id="app-log-wrap" style="display:none">
-        <h3>Log of <span id="app-log-name"></span></h3>
-        <pre class="log-box" id="app-log"></pre>
-        <div class="actions save"><button class="btn" onclick="closeLog()">Close</button></div>
-      </div>
     </div>
   </section>
 
@@ -516,6 +525,17 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     <div class="actions save"><span class="muted">The screen goes dark for a moment</span><button class="btn btn-primary" onclick="saveSettings()">Save and restart the kiosk</button></div>
   </section>
 
+  <section data-page="schedule" hidden>
+    <h3>Load the page again at a set time</h3>
+    <div class="group" id="sched-list"></div>
+    <div class="actions" style="margin-top:8px"><button class="btn" onclick="addSchedule()">Add a time</button></div>
+    <h3>Clock</h3>
+    <div class="group">
+      <div class="row"><label for="cfg-ntp">Time server (NTP)<small><span id="clock-state">Empty = the servers of the installation</span></small></label><div class="control"><input type="text" id="cfg-ntp" placeholder="pool.ntp.org" autocomplete="off"><button class="btn" onclick="syncNtpNow()">Sync now</button></div></div>
+    </div>
+    <div class="actions save"><button class="btn btn-primary" onclick="saveSchedulerNtp()">Save</button></div>
+  </section>
+
   <section data-page="display" hidden>
     <div class="group">
       <div class="row"><label for="cfg-rotation">Rotation</label><div class="control"><select id="cfg-rotation">
@@ -527,6 +547,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       <div class="row"><label for="tog-hide-cursor">Hide the mouse pointer<small>On the screen of the kiosk</small></label><input type="checkbox" role="switch" class="switch" id="tog-hide-cursor" onchange="setInput('hide_cursor', this.checked)"></div>
       <div class="row"><label for="tog-disable-touch">Block touch<small>The page does not react to the touchscreen</small></label><input type="checkbox" role="switch" class="switch" id="tog-disable-touch" onchange="setInput('disable_touch', this.checked)"></div>
       <div class="row"><label for="tog-disable-keyboard">Block the keyboard<small>The page does not react to keys</small></label><input type="checkbox" role="switch" class="switch" id="tog-disable-keyboard" onchange="setInput('disable_keyboard', this.checked)"></div>
+      <div class="row"><label for="tog-test-mode">Test picture<small>Shows the name and IP addresses instead of the page</small></label><input type="checkbox" role="switch" class="switch" id="tog-test-mode" onchange="setTestMode(this.checked)"></div>
       <div class="row"><label for="tog-keyboard">On-screen keyboard<small><span id="kbd-label">Appears when somebody taps a text field</span></small></label><input type="checkbox" role="switch" class="switch" id="tog-keyboard" onchange="setKeyboard(this.checked)"></div>
     </div>
     <h3>Screensaver</h3>
@@ -547,6 +568,17 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     </div>
   </section>
 
+  <section data-page="system" hidden>
+    <h3>Keep the kiosk running</h3>
+    <div class="group">
+      <div class="row"><span>Watchdog<small>The system starts AVAkiOSC again when it ends, and the browser when it crashes</small></span><span class="value" id="service-restarts">—</span></div>
+    </div>
+    <h3>AVAkiOSC</h3>
+    <div class="group"><div class="actions">
+      <button class="btn" onclick="confirmRestart()">Restart…</button>
+    </div></div>
+  </section>
+
   <section data-page="commands" hidden>
     <p class="muted" style="margin:0 16px 12px">Everything that a control system can send to this device. Click a command to copy it.</p>
     <div class="group">
@@ -565,7 +597,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     <h3>Your values, used in the commands below</h3>
     <div class="group">
       <div class="row"><label for="sample-url">Page</label><div class="control"><input type="url" id="sample-url" placeholder="https://example.com" autocomplete="off" oninput="renderCommands()"></div></div>
-      <div class="row" hidden><label for="sample-app">App</label><div class="control"><input type="text" id="sample-app" list="app-names" placeholder="my-app" autocomplete="off" oninput="renderCommands()"><datalist id="app-names"></datalist></div></div>
+      <div class="row"><label for="sample-app">App</label><div class="control"><input type="text" id="sample-app" list="app-names" placeholder="my-app" autocomplete="off" oninput="renderCommands()"><datalist id="app-names"></datalist></div></div>
       <div class="row"><label for="sample-seconds">Seconds</label><div class="control"><input type="number" class="short" id="sample-seconds" min="0" value="300" oninput="renderCommands()"></div></div>
     </div>
     <div id="commands-list"></div>
@@ -706,15 +738,20 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 
   const COMMANDS = [
     { group: 'Pages', cmd: 'goto', param: 'url', title: 'Show a page', text: 'Stays until the next command or the return to the start page.' },
+    { group: 'Pages', cmd: 'app', param: 'name', title: 'Show an app', text: 'One of the uploaded apps, by its name.' },
+    { group: 'Pages', cmd: 'home', title: 'Start page', text: 'What loads at the start.' },
     { group: 'Pages', cmd: 'reload', title: 'Reload', text: 'Loads the page again.' },
     { group: 'Browser', cmd: 'start', title: 'Start the browser', text: 'Shows the start page. OSC and UDP can add another address.' },
     { group: 'Browser', cmd: 'restart', title: 'Restart the browser', text: 'Closes it and shows the start page. OSC and UDP can add another address.' },
     { group: 'Browser', cmd: 'stop', title: 'Close the browser', text: 'The screen stays dark until the browser is started.' },
     { group: 'Browser', cmd: 'clear', title: 'Clear browser data', text: 'Deletes the cache and cookies.' },
-    { group: 'Settings', cmd: 'set_reset_time', param: 'seconds', isNotHttp: true, title: 'Return to the start page', text: 'After this many seconds, 0 = never. Until the kiosk restarts.' },
-    { group: 'Settings', cmd: 'hide_cursor', param: 'value', values: [1, 0], title: 'Hide the mouse pointer', text: '1 = hidden, 0 = visible. Until the kiosk restarts.' },
-    { group: 'Settings', cmd: 'disable_touch', param: 'value', values: [1, 0], title: 'Block touch', text: '1 = blocked, 0 = allowed. Until the kiosk restarts.' },
-    { group: 'Settings', cmd: 'disable_keyboard', param: 'value', values: [1, 0], title: 'Block the keyboard', text: '1 = blocked, 0 = allowed. Until the kiosk restarts.' }
+    { group: 'Settings', cmd: 'test_mode', param: 'value', values: [1, 0], title: 'Test picture', text: '1 = shows the name and IP addresses, 0 = off.' },
+    { group: 'Settings', cmd: 'set_reset_time', param: 'seconds', title: 'Return to the start page', text: 'After this many seconds, 0 = never.' },
+    { group: 'Settings', cmd: 'hide_cursor', param: 'value', values: [1, 0], title: 'Hide the mouse pointer', text: '1 = hidden, 0 = visible.' },
+    { group: 'Settings', cmd: 'disable_touch', param: 'value', values: [1, 0], title: 'Block touch', text: '1 = blocked, 0 = allowed.' },
+    { group: 'Settings', cmd: 'disable_keyboard', param: 'value', values: [1, 0], title: 'Block the keyboard', text: '1 = blocked, 0 = allowed.' },
+    { group: 'Maintenance', cmd: 'restart_app', title: 'Restart AVAkiOSC', text: 'Closes it and starts it again.' },
+    { group: 'Maintenance', cmd: 'sync_ntp', title: 'Set the clock', text: 'Asks the time server now.' }
   ]
 
   async function refresh() {
@@ -730,7 +767,11 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       $('ip-list').textContent = (s.ip_addresses && s.ip_addresses.length) ? s.ip_addresses.join(', ') : '—'
 
       $('mdns-hostname').textContent = s.hostname || '—'
+      $('status-url').textContent = s.url || '—'
       $('status-home').textContent = s.home || '—'
+      $('tog-test-mode').checked = !!s.test_mode
+      $('service-restarts').textContent = s.restarts == null ? 'on' : s.restarts ? `on · ${s.restarts} restarts so far` : 'on · no restart so far'
+      $('clock-state').textContent = 'Empty = the servers of the installation' + (s.clock_synchronized == null ? '' : s.clock_synchronized ? '. The clock is right' : '. The clock is not set yet')
       $('status-reset').textContent = s.reset_time > 0 ? `after ${s.reset_time} seconds` : 'never'
       const engine = s.browser_engine === 'wpe' ? 'WPE WebKit (DRM/KMS)' : 'Chromium'
       $('status-engine').textContent = s.browser_profile ? `${engine} · ${s.browser_profile}` : engine
@@ -751,6 +792,8 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       $('tog-hide-cursor').disabled     = c.browser_engine === 'wpe'
       $('tog-disable-touch').checked    = !!c.disable_touch
       $('tog-disable-keyboard').checked = !!c.disable_keyboard
+      $('cfg-ntp').value = c.ntp_server || ''
+      renderSchedules(c.reload_schedules || [])
       $('cfg-screensaver-enabled').checked = c.screensaver_enabled !== false
       $('cfg-screensaver-timeout').value = c.screensaver_timeout != null ? c.screensaver_timeout : 120
     } catch (e) { /* ignore */ }
@@ -886,6 +929,100 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     loadSettings()
   }
 
+  async function setTestMode(value) {
+    try {
+      await apiFetch('POST', '/api/command', { cmd: 'test_mode', params: { value: value ? 1 : 0 } })
+      toast(value ? 'Test picture: on' : 'Test picture: off')
+    } catch (e) { fail(e.message) }
+    setTimeout(refresh, 1000)
+  }
+
+  async function confirmRestart() {
+    if (confirm('Restart AVAkiOSC now? The screen is dark for a few seconds.')) await cmd('restart_app', 'Restarting…')
+  }
+
+  // ── Reload Scheduler + NTP ─────────────────────────────────────────────
+  const DAY_NAMES = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat']
+  let schedules = []
+
+  function renderSchedules (list) {
+    schedules = list.map(e => ({ ...e }))  // deep copy
+    const container = $('sched-list')
+    if (!schedules.length) {
+      container.innerHTML = '<div class="row muted">No times yet</div>'
+      return
+    }
+    container.innerHTML = schedules.map((entry, idx) => `
+      <div class="row" id="sched-${idx}" style="flex-wrap:wrap">
+        <div class="actions">
+          <input type="time" aria-label="Time" value="${esc(entry.time || '08:00')}" onchange="updateSchedField(${idx},'time',this.value)">
+          <select aria-label="How often" style="width:auto" onchange="updateSchedField(${idx},'type',this.value)">
+            <option value="daily" ${entry.type === 'daily' ? 'selected' : ''}>Every day</option>
+            <option value="weekly" ${entry.type === 'weekly' ? 'selected' : ''}>On these days</option>
+          </select>
+          <div class="days" id="sched-days-${idx}" style="${entry.type === 'weekly' ? '' : 'display:none'}">${dayButtons(idx)}</div>
+        </div>
+        <input type="checkbox" role="switch" class="switch" aria-label="Use this time" ${entry.enabled ? 'checked' : ''} onchange="toggleSchedEnabled(${idx},this.checked)">
+        <button class="btn btn-danger" onclick="deleteSchedule(${idx})">Remove</button>
+      </div>`).join('')
+  }
+
+  const dayButtons = (idx) => DAY_NAMES.map((name, day) =>
+    `<button class="day" aria-pressed="${(schedules[idx].days || []).includes(day)}" onclick="toggleDay(${idx},${day})">${name}</button>`).join('')
+
+  function addSchedule () {
+    schedules.push({ enabled: true, time: '08:00', type: 'daily', days: [1,2,3,4,5] })
+    renderSchedules(schedules)
+  }
+
+  function deleteSchedule (idx) {
+    schedules.splice(idx, 1)
+    renderSchedules(schedules)
+  }
+
+  function toggleSchedEnabled (idx, val) {
+    schedules[idx].enabled = val
+  }
+
+  function updateSchedField (idx, key, val) {
+    schedules[idx][key] = val
+    if (key === 'type') {
+      const daysRow = $(`sched-days-${idx}`)
+      if (daysRow) daysRow.style.display = val === 'weekly' ? '' : 'none'
+    }
+  }
+
+  function toggleDay (idx, day) {
+    const days = schedules[idx].days || []
+    const pos = days.indexOf(day)
+    if (pos >= 0) days.splice(pos, 1); else days.push(day)
+    schedules[idx].days = days
+    const box = $(`sched-days-${idx}`)
+    box.innerHTML = dayButtons(idx)
+    box.children[day].focus()
+  }
+
+  async function saveSchedulerNtp () {
+    try {
+      await apiFetch('POST', '/api/config', {
+        ntp_server:       $('cfg-ntp').value.trim(),
+        reload_schedules: schedules
+      })
+      toast('Saved')
+    } catch (e) {
+      fail('Save failed: ' + e.message)
+    }
+  }
+
+  async function syncNtpNow () {
+    try {
+      await apiFetch('POST', '/api/command', { cmd: 'sync_ntp' })
+      toast('Setting the clock…')
+    } catch (e) {
+      fail('Sync failed: ' + e.message)
+    }
+  }
+
   async function loadKeyboard() {
     try {
       const k = await apiFetch('GET', '/api/keyboard')
@@ -911,7 +1048,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 
   let appsState = null
   let appsShown = false
-  let logApp = null
+  let openPanel = null   // { name, kind: 'log' | 'data' }
 
   function appStatePill(a) {
     if (a.status === 'installing') return '<span class="pill warn">installing…</span>'
@@ -945,30 +1082,48 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     $('apps-rows').hidden = !d.apps.length
     $('app-upload-btn').disabled = !rt.installed || uploading
 
-    const rows = d.apps.map(a => {
-      const n = esc(a.name)
-      const running = ['active', 'activating', 'auto-restart'].includes(a.state)
-      const ready = a.status === 'ready'
-      const sub = [a.kind === 'node-red' ? 'Node-RED' : '', a.version ? 'v' + a.version : '', a.description || ''].filter(Boolean).join(' · ')
-      const act = (action, label, on, look = '') => `<button class="btn ${look}" ${on ? '' : 'disabled'} onclick="appAction('${n}', '${action}')">${label}</button>`
-      return `<div class="app">
-        <div class="app-head"><strong>${n}</strong>${appStatePill(a)}<span class="muted">${esc([sub, 'port ' + a.port].filter(Boolean).join(' · '))}</span></div>
-        ${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}${ready && !a.url ? '<div class="app-note">No page found. To show the app on the kiosk, enter its page under Data.</div>' : ''}
-        <div class="actions">
-          ${act('show', 'Show on kiosk', running && a.url, 'btn-primary')}
-          ${running ? act('stop', 'Stop', true) : act('start', 'Start', ready)}
-          ${act('restart', 'Restart', ready)}
-          <button class="btn" ${ready && a.url ? '' : 'disabled'} onclick="setAppHome('${n}')">Load at start…</button>
-          <button class="btn" onclick="openData('${n}')">Data</button>
-          <button class="btn" onclick="openLog('${n}')">Log</button>
-          ${act('reinstall', 'Reinstall', a.status !== 'installing')}
-          <label class="actions muted end">Autostart <input type="checkbox" role="switch" class="switch" ${a.autostart ? 'checked' : ''} onchange="appAction('${n}', 'autostart', {enabled: this.checked})"></label>
-          <button class="btn btn-danger" ${a.status === 'installing' ? 'disabled' : ''} onclick="deleteApp('${n}')">Delete…</button>
-        </div>
-      </div>`
-    }).join('')
+    $('app-names').innerHTML = d.apps.map(a => `<option value="${esc(a.name)}">`).join('')
+    if (!$('sample-app').value && document.activeElement !== $('sample-app') && d.apps.length) $('sample-app').value = d.apps[0].name
+
+    // Only the head of each app is drawn again, so that a form stays as it is while somebody types
     const list = $('apps-rows')
-    if (list.dataset.html !== rows) list.innerHTML = list.dataset.html = rows // keeps the focus while nothing changes
+    for (const el of [...list.children]) if (!d.apps.some(a => 'approw-' + a.name === el.id)) el.remove()
+    for (const a of d.apps) {
+      let el = $('approw-' + a.name)
+      if (!el) {
+        el = document.createElement('div')
+        el.className = 'app'
+        el.id = 'approw-' + a.name
+        el.innerHTML = '<div class="app-top"></div><div class="app-panel" hidden></div>'
+        list.append(el)
+      }
+      const html = appHead(a)
+      const top = el.firstElementChild
+      if (top.dataset.html !== html) top.innerHTML = top.dataset.html = html // keeps the focus while nothing changes
+    }
+  }
+
+  function appHead(a) {
+    const n = esc(a.name)
+    const running = ['active', 'activating', 'auto-restart'].includes(a.state)
+    const ready = a.status === 'ready'
+    const link = a.url && a.url.replace('//localhost:', `//${location.hostname}:`)
+    const sub = [a.kind === 'node-red' ? 'Node-RED' : 'Node.js', a.version ? 'v' + a.version : '', 'port ' + a.port, a.description || ''].filter(Boolean).join(' · ')
+    const act = (action, label, on, look = '') => `<button class="btn ${look}" ${on ? '' : 'disabled'} onclick="appAction('${n}', '${action}')">${label}</button>`
+    return `<div class="app-head"><strong>${n}</strong>${appStatePill(a)}<span class="muted">${esc(sub)}</span>
+        ${link && a.state === 'active' ? `<a href="${esc(link)}" target="_blank" rel="noopener">Open here</a>` : ''}</div>
+      ${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}${ready && !a.url ? '<div class="app-note">No page found. To show the app on the kiosk, enter its page under Data.</div>' : ''}
+      <div class="actions">
+        ${act('show', 'Show on kiosk', running && a.url, 'btn-primary')}
+        ${running ? act('stop', 'Stop', true) : act('start', 'Start', ready)}
+        ${act('restart', 'Restart', ready)}
+        <button class="btn" ${ready && a.url ? '' : 'disabled'} onclick="setAppHome('${n}')">Load at start…</button>
+        <button class="btn" onclick="togglePanel('${n}', 'data')">Data</button>
+        <button class="btn" onclick="togglePanel('${n}', 'log')">Log</button>
+        ${act('reinstall', 'Reinstall', a.status !== 'installing')}
+        <label class="actions muted end">Autostart <input type="checkbox" role="switch" class="switch" ${a.autostart ? 'checked' : ''} onchange="appAction('${n}', 'autostart', {enabled: this.checked})"></label>
+        <button class="btn btn-danger" ${a.status === 'installing' ? 'disabled' : ''} onclick="deleteApp('${n}')">Delete…</button>
+      </div>`
   }
 
   async function loadApps() {
@@ -976,8 +1131,9 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       appsState = await apiFetch('GET', '/api/apps')
       renderApps()
       renderStartApps()
-      if (logApp) loadLog()
-      if (dataApp) loadOutputs()
+      renderCommands()
+      if (openPanel && openPanel.kind === 'log') loadLog()
+      if (openPanel && openPanel.kind === 'data') loadOutputs()
     } catch (e) { /* ignore */ }
   }
 
@@ -1017,8 +1173,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     try {
       await apiFetch('DELETE', `/api/apps/${encodeURIComponent(name)}`)
       toast(`${name} deleted`)
-      if (logApp === name) closeLog()
-      if (dataApp === name) closeData()
+      if (openPanel && openPanel.name === name) openPanel = null
     } catch (e) { fail(`${name}: ${e.message}`) }
     loadApps()
   }
@@ -1076,8 +1231,9 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   let uploading = false
   function uploadApp() {
     const folder = [...$('app-folder').files]
-    const file = $('app-file').files[0] || (folder.length && packFolder(folder))
-    if (!file) return fail('Choose a file or a folder first')
+    const pasted = $('app-paste').value.trim()
+    const file = $('app-file').files[0] || (folder.length && packFolder(folder)) || (pasted && new File([pasted], 'flows.json'))
+    if (!file) return fail('Choose a file or a folder, or paste flows')
     const form = new FormData()
     form.append('file', file)
     form.append('name', $('app-name').value.trim())
@@ -1087,19 +1243,18 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     const xhr = new XMLHttpRequest()
     xhr.open('POST', '/api/apps')
     xhr.upload.onprogress = e => { btn.textContent = e.loaded < e.total ? Math.floor(100 * e.loaded / e.total) + ' %' : 'Unpacking…' }
-    xhr.onloadend = () => {
+    xhr.onloadend = async () => {
       uploading = btn.disabled = false
       btn.textContent = 'Upload'
       let data = {}
       try { data = JSON.parse(xhr.responseText) } catch (e) { /* ignore */ }
       if (xhr.status === 200 && data.ok) {
         toast(`${data.name} ${data.replaced ? 'replaced' : 'uploaded'} on port ${data.port}, installing…`)
-        $('app-file').value = ''
-        $('app-folder').value = ''
-        $('app-name').value = ''
-        $('app-port').value = ''
+        for (const id of ['app-file', 'app-folder', 'app-name', 'app-port', 'app-paste']) $(id).value = ''
         $('app-add').open = false
-        openLog(data.name)
+        await loadApps()
+        if (!openPanel || openPanel.name !== data.name || openPanel.kind !== 'log') togglePanel(data.name, 'log')
+        return
       } else {
         fail('Upload failed: ' + (data.error || `HTTP ${xhr.status || 'connection lost'}`))
       }
@@ -1110,7 +1265,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 
   function inputField (i) {
     const attributes = Object.entries(i.attributes || {}).map(([k, v]) => v === true ? k : v === false ? '' : `${k}="${esc(v)}"`).join(' ')
-    const common = `aria-label="${esc(i.label)}" data-input="${esc(i.name)}" data-type="${esc(i.type)}" data-old="${esc(i.value || '')}"`
+    const common = `aria-label="${esc(i.label)}" data-input="${esc(i.name)}" data-type="${esc(i.type)}" data-old="${esc(i.value || '')}" data-found="${i.is_found ? 1 : ''}"`
     let field
     if (i.type === 'select') {
       // Without a valid value nothing is chosen, so that saving does not choose the first one
@@ -1125,81 +1280,83 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     return `<div class="field"><label>${esc(i.label)}${reset}</label>${field}${i.hint ? `<small>${esc(i.hint)}</small>` : ''}</div>`
   }
 
-  let dataApp = null
+  async function appsCall(action, body) {
+    try {
+      await apiFetch('POST', '/api/apps/' + action, body)
+      return true
+    } catch (e) {
+      fail(e.message)
+      return false
+    }
+  }
 
-  function openData(name) {
-    dataApp = name
-    $('app-data-name').textContent = name
-    $('app-data-wrap').style.display = ''
+  function togglePanel (name, kind) {
+    const isSame = openPanel && openPanel.name === name && openPanel.kind === kind
+    if (openPanel && $('approw-' + openPanel.name)) $('approw-' + openPanel.name).lastElementChild.hidden = true
+    openPanel = isSame ? null : { name, kind }
+    if (isSame) return
+    const panel = $('approw-' + name).lastElementChild
+    panel.hidden = false
+    panel.innerHTML = kind === 'log' ? '<pre class="log-box"></pre>' : ''
+    if (kind === 'log') loadLog(); else loadData()
+  }
+
+  async function loadLog () {
+    const { name } = openPanel
+    try {
+      const { log } = await apiFetch('GET', `/api/apps/${name}/log`)
+      const box = $('approw-' + name).querySelector('.log-box')
+      if (!box || box.textContent === log) return
+      const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 20
+      box.textContent = log
+      if (atEnd) box.scrollTop = box.scrollHeight
+    } catch { /* deleted meanwhile */ }
+  }
+
+  async function loadData () {
+    const { name } = openPanel
+    let d
+    try { d = await apiFetch('GET', `/api/apps/${name}/data`) } catch (e) { return fail(e.message) }
+    const panel = $('approw-' + name).lastElementChild
+    panel.innerHTML = `<form onsubmit="saveData();return false">
+      <h3>Inputs</h3>
+      <div class="data-grid">${d.inputs.map(inputField).join('') || '<span class="muted">This app does not ask for any.</span>'}</div>
+      <h3>Add a variable (process.env)</h3>
+      <div class="data-grid"><input type="text" id="new-name" aria-label="Name of the variable" placeholder="NAME" autocomplete="off"><input type="text" id="new-value" aria-label="Value of the variable" placeholder="Value" autocomplete="off"></div>
+      <h3>Page on the kiosk</h3>
+      <input type="text" id="app-page" aria-label="Page on the kiosk" data-old="${esc(d.page)}" value="${esc(d.page)}" placeholder="${esc(d.found_page || 'none found, such as /dashboard')}" autocomplete="off">
+      <div class="actions save"><button class="btn btn-primary">Save</button></div>
+    </form><h3>Outputs</h3><table class="outputs"><tbody id="app-outputs"></tbody></table>`
+    renderOutputs(d.outputs)
+  }
+
+  function renderOutputs (outputs) {
+    const text = (v) => v === undefined ? '—' : typeof v === 'string' ? v : JSON.stringify(v)
+    $('app-outputs').innerHTML = outputs.map(o => `<tr><td>${esc(o.label)}</td><td>${esc(text(o.value))}</td></tr>`).join('') || '<tr><td class="muted">None yet.</td></tr>'
+  }
+
+  async function loadOutputs () {
+    try {
+      const { outputs } = await apiFetch('GET', `/api/apps/${openPanel.name}/data`)
+      if ($('app-outputs')) renderOutputs(outputs)
+    } catch { /* deleted meanwhile */ }
+  }
+
+  async function saveData () {
+    const { name } = openPanel
+    const fields = [...$('approw-' + name).querySelectorAll('[data-input]')].filter(f => f.value !== f.dataset.old)
+    // Empty means "the default of the app" for a variable that was only found in it, and that is not an empty text
+    const inputs = fields.map(f => f.dataset.found && !f.value ? { name: f.dataset.input, remove: true } : { name: f.dataset.input, value: f.value, type: f.dataset.type })
+    if ($('new-name').value.trim()) inputs.push({ name: $('new-name').value.trim(), value: $('new-value').value })
+    const page = $('app-page')
+    if (page.value !== page.dataset.old && !await appsCall(`${name}/page`, { page: page.value })) return
+    if (inputs.length && !await appsCall(`${name}/inputs`, { inputs })) return
+    toast('Saved')
     loadData()
   }
 
-  function closeData() {
-    dataApp = null
-    $('app-data-wrap').style.display = 'none'
-  }
-
-  async function loadData() {
-    try {
-      const d = await apiFetch('GET', `/api/apps/${encodeURIComponent(dataApp)}/data`)
-      $('app-inputs').innerHTML = d.inputs.map(inputField).join('') || '<span class="muted">This app does not ask for any inputs.</span>'
-      $('new-name').value = $('new-value').value = ''
-      $('app-page').value = $('app-page').dataset.old = d.page
-      $('app-page').placeholder = d.found_page || 'none found, such as /dashboard'
-      renderOutputs(d.outputs)
-    } catch (e) { fail(e.message); closeData() }
-  }
-
-  function renderOutputs(outputs) {
-    const text = v => v === undefined ? '—' : typeof v === 'string' ? v : JSON.stringify(v)
-    $('app-outputs').innerHTML = outputs.map(o => `<tr><td>${esc(o.label)}</td><td class="mono">${esc(text(o.value))}</td></tr>`).join('') || '<tr><td colspan="2" class="muted">None yet.</td></tr>'
-  }
-
-  async function loadOutputs() {
-    try { renderOutputs((await apiFetch('GET', `/api/apps/${encodeURIComponent(dataApp)}/data`)).outputs) } catch (e) { /* ignore */ }
-  }
-
-  async function saveData() {
-    const fields = [...document.querySelectorAll('#app-inputs [data-input]')].filter(f => f.value !== f.dataset.old)
-    const inputs = fields.map(f => ({ name: f.dataset.input, value: f.value, type: f.dataset.type }))
-    if ($('new-name').value.trim()) inputs.push({ name: $('new-name').value.trim(), value: $('new-value').value })
-    const base = `/api/apps/${encodeURIComponent(dataApp)}/`
-    try {
-      if ($('app-page').value !== $('app-page').dataset.old) await apiFetch('POST', base + 'page', { page: $('app-page').value })
-      if (inputs.length) await apiFetch('POST', base + 'inputs', { inputs })
-      toast('Saved')
-      loadData()
-    } catch (e) { fail(e.message) }
-  }
-
-  async function removeInput(input) {
-    try {
-      await apiFetch('POST', `/api/apps/${encodeURIComponent(dataApp)}/inputs`, { inputs: [{ name: input, remove: true }] })
-      loadData()
-    } catch (e) { fail(e.message) }
-  }
-
-  function openLog(name) {
-    logApp = name
-    $('app-log-name').textContent = name
-    $('app-log-wrap').style.display = ''
-    loadLog()
-  }
-
-  function closeLog() {
-    logApp = null
-    $('app-log-wrap').style.display = 'none'
-  }
-
-  async function loadLog() {
-    if (!logApp) return
-    try {
-      const r = await apiFetch('GET', `/api/apps/${encodeURIComponent(logApp)}/log`)
-      const box = $('app-log')
-      const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 20
-      box.textContent = r.log
-      if (atBottom) box.scrollTop = box.scrollHeight
-    } catch (e) { $('app-log').textContent = e.message }
+  async function removeInput (input) {
+    if (await appsCall(`${openPanel.name}/inputs`, { inputs: [{ name: input, remove: true }] })) loadData()
   }
 
   showSection()
@@ -1231,6 +1388,9 @@ def status():
     safe['ip_addresses'] = get_ip_addresses()
     safe['active'] = is_chrome_active(cfg)
     safe['home'] = nodeapps.home_url(cfg)
+    safe['url'] = get_shown_url(cfg) if safe['active'] else None
+    safe['restarts'] = get_service_restarts()
+    safe['clock_synchronized'] = is_clock_synchronized()
     return jsonify(safe)
 
 
@@ -1242,9 +1402,23 @@ def command():
     if not isinstance(cmd, str):
         return jsonify({'error': 'cmd must be a string'}), 400
     params = body.get('params') or {}
+    # Not through the kiosk service: it may hang, and would not say whether this worked
+    if cmd == 'restart_app':
+        restart_avakiosc_service()
+        return jsonify({'ok': True})
+    if cmd == 'sync_ntp':
+        run_ntp_tool('sync')
+        return jsonify({'ok': True})
     args = [params['url']] if cmd in ('start', 'restart', 'goto') and params.get('url') else []
-    if cmd in INPUT_OPTIONS and 'value' in params:
+    if cmd in SWITCHES and 'value' in params:
         args = [str(params['value'])]
+    if cmd == 'app':
+        nodeapps.url(str(params.get('name') or ''))  # refuses an app that is not there, or has no page
+        args = [str(params['name'])]
+    if cmd == 'set_reset_time':
+        if not re.fullmatch(r'\d{1,9}', str(params.get('seconds'))):
+            return jsonify({'error': 'set_reset_time needs a number of seconds'}), 400
+        args = [int(params['seconds'])]
     send_osc(cmd, *args)
     return jsonify({'ok': True})
 
@@ -1275,6 +1449,26 @@ def set_home(cfg, body, force=False):
     cfg.update(home)
 
 
+def check_schedules(entries):
+    """The times to reload the page, with nothing else in them"""
+    if not isinstance(entries, list) or len(entries) > 100:
+        raise nodeapps.AppError('reload_schedules must be a list')
+    clean = []
+    for entry in entries:
+        time = entry.get('time') if isinstance(entry, dict) else None
+        if not isinstance(time, str) or not re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d', time):
+            raise nodeapps.AppError('Every schedule needs a time such as 08:00')
+        days = entry.get('days') or []
+        if entry.get('type', 'daily') not in ('daily', 'weekly') or not all(type(day) is int and 0 <= day <= 6 for day in days):
+            raise nodeapps.AppError('A schedule is daily, or weekly with days from 0 (Sunday) to 6')
+        clean.append({'enabled': bool(entry.get('enabled')), 'time': time, 'type': entry.get('type', 'daily'), 'days': sorted(set(days))})
+    return clean
+
+
+# Changes of these need a restart of the kiosk; the times and the time server do not
+RESTART_KEYS = ('start_mode', 'start_url', 'start_app', 'start_page', 'reset_time', 'screensaver_enabled', 'screensaver_timeout')
+
+
 @app.route('/api/config', methods=['POST'])
 @require_auth
 def update_config():
@@ -1285,12 +1479,23 @@ def update_config():
     if not isinstance(body.get('screensaver_enabled', True), bool):
         return jsonify({'error': 'screensaver_enabled must be a boolean'}), 400
     cfg = read_config()
-    set_home(cfg, body)
+    if 'reload_schedules' in body:
+        cfg['reload_schedules'] = check_schedules(body['reload_schedules'])
+    if 'ntp_server' in body and str(body['ntp_server'] or '').strip() != (cfg.get('ntp_server') or ''):
+        server = str(body['ntp_server'] or '').strip()
+        if server and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.:-]{0,252}', server):
+            return jsonify({'error': 'The time server must be a name or an IP address'}), 400
+        run_ntp_tool('set', server)
+        cfg['ntp_server'] = server
+    needs_restart = any(key in body for key in RESTART_KEYS)
+    if needs_restart:
+        set_home(cfg, body)
     for key in ('reset_time', 'screensaver_enabled', 'screensaver_timeout'):
         if key in body:
             cfg[key] = body[key]
     write_config(cfg)
-    restart_avakiosc_service()
+    if needs_restart:
+        restart_avakiosc_service()
     return jsonify({'ok': True})
 
 
@@ -1326,6 +1531,7 @@ def set_screen():
 
 
 INPUT_OPTIONS = ('hide_cursor', 'disable_touch', 'disable_keyboard')
+SWITCHES = (*INPUT_OPTIONS, 'test_mode')
 
 
 @app.route('/api/input', methods=['POST'])

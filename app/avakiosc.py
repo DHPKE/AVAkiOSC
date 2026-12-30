@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """AVAkiOSC Service - Browser remote control for kiosk systems"""
 
-import os, sys, time, glob, hmac, hashlib, select, shlex, shutil, socket, subprocess, threading, signal, yaml, logging
+import os, sys, time, glob, hmac, hashlib, html, select, shlex, shutil, socket, subprocess, threading, signal, yaml, logging
 from http.client import HTTPConnection, HTTPException
 from logging.handlers import RotatingFileHandler
 from urllib.parse import quote, urlparse
@@ -46,6 +46,9 @@ state = {
     'screensaver_active': False,
     'cursor_script_id': None,
     'wanted_url': None,           # the page asked for last: loaded again when it could not be reached
+    'on_test_picture': False,     # the test picture is the page shown (a remote goto can leave it)
+    'test_picture': None,         # its address, which has the name and the IP addresses in it
+    'before_test': None,          # the page that comes back after it
     'on_screensaver': False,      # the screensaver is the page shown (a remote goto can leave it)
     'browser_lock': threading.RLock(),   # launch / terminate / crash restart, one at a time
 }
@@ -57,7 +60,8 @@ DEFAULT_CONFIG = {
     'udp_text_port': 9100, 'reset_time': 3600, 'hmac_secret': '', 'allowed_ips': [],
     'chrome_cmd_template': "chromium --no-first-run --disable-infobars --kiosk --start-maximized --remote-debugging-port={debug} '{url}'",
     'screensaver_enabled': True, 'screensaver_timeout': 120,
-    'hide_cursor': False, 'disable_touch': False, 'disable_keyboard': False, 'suppress_dialogs': True
+    'hide_cursor': False, 'disable_touch': False, 'disable_keyboard': False, 'suppress_dialogs': True,
+    'test_mode': False, 'reload_schedules': [], 'ntp_server': ''
 }
 
 
@@ -73,6 +77,27 @@ def read_yaml_config(path):
     except Exception as e:
         state['config'] = dict(DEFAULT_CONFIG)
         logger.warning(f"Using defaults, {path}: {e}")
+
+
+def config_path():
+    return os.environ.get('AVAKIOSC_CONFIG', '/etc/avakiosc/config.yaml')
+
+
+def save_setting(name, value):
+    """Keeps a setting that came as a command, also after a restart. The WebAdmin saves its own first."""
+    state['config'][name] = value
+    try:
+        with open(config_path()) as f:
+            config = yaml.safe_load(f)
+        if isinstance(config, dict) and config.get(name, DEFAULT_CONFIG.get(name)) != value:
+            nodeapps.write_config(config_path(), {**config, name: value})
+    except (OSError, yaml.YAMLError) as e:
+        logger.error(f"Save {name}: {e}")
+
+
+def is_on(value):
+    """The value of a switch, from OSC, UDP or HTTP"""
+    return str(value).strip().lower() in ('1', 'true', 'on', 'yes', '1.0')
 
 
 def validate_client_ip(ip):
@@ -195,6 +220,64 @@ def home_url():
     return nodeapps.home_url(state['config'])
 
 
+# ── Test picture ──────────────────────────────────────────────────────────────
+
+def ip_addresses():
+    try:
+        return subprocess.check_output(['hostname', '-I'], text=True, timeout=2).split()
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def test_picture_url():
+    """A page with the name and the IP addresses of this kiosk. It needs neither a file nor a server."""
+    rows = ''.join(f'<p>{html.escape(ip)}</p>' for ip in ip_addresses()) or '<p>No network</p>'
+    page = (
+        '<!DOCTYPE html><meta charset="utf-8"><title>Test picture</title><style>'
+        '*{margin:0;box-sizing:border-box}'
+        'body{height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1vh;'
+        'background:#000;color:#fff;font-family:sans-serif;text-align:center;border:4px solid #fbbf24;overflow:hidden}'
+        'h1{font-size:10vw;line-height:1.1;word-break:break-all;padding:0 4vw}'
+        'p{font:3vw monospace;color:#9ca3af}time{position:fixed;bottom:4vh;font:4vw monospace;color:#34d399}'
+        '</style>'
+        f'<h1>{html.escape(socket.gethostname())}</h1>{rows}<time></time>'
+        '<script>setInterval(()=>{document.querySelector("time").textContent=new Date().toTimeString().slice(0,8)},500)</script>'
+    )
+    return 'data:text/html;charset=utf-8,' + quote(page)
+
+
+def start_page():
+    """What the browser opens when it starts: the test picture as long as it is on"""
+    if state['config'].get('test_mode'):
+        state['test_picture'] = test_picture_url()
+        return state['test_picture']
+    return home_url()
+
+
+def set_test_mode(value):
+    was_on = bool(state['config'].get('test_mode'))
+    save_setting('test_mode', is_on(value))
+    if state['config']['test_mode']:
+        state['screensaver_active'] = False
+        if not was_on or not state['on_test_picture']:
+            state['before_test'] = None if state['on_screensaver'] or state['on_test_picture'] else state['wanted_url']
+        goto_url(start_page())
+    elif state['on_test_picture']:
+        goto_url(state['before_test'] or home_url())
+    schedule_auto_reset()
+
+
+def refresh_test_picture():
+    """The network can come up, or the address change, while the picture is shown"""
+    if state['on_test_picture'] and test_picture_url() != state['test_picture']:
+        goto_url(start_page())
+
+
+def short(text):
+    """For the log: the test picture is a whole page in one address"""
+    return 'test picture' if str(text).startswith('data:') else text
+
+
 def launch_chrome(target_url=None):
     """Launch the browser process (Chromium or WPE, see browser_engine)"""
     with state['browser_lock']:
@@ -208,11 +291,11 @@ def _launch_browser(target_url=None):
         return
     state['screensaver_active'] = state['on_screensaver'] = state['page_pending'] = False
     
-    url = target_url or home_url()
+    url = target_url or start_page()
     if url and url.lstrip().startswith('-'):
         # would be read as a browser option (Chromium has options that run programs)
         logger.error(f"Refusing URL that looks like a command-line option: {url}")
-        url = target_url = home_url()
+        url = target_url = start_page()
     deadline = time.monotonic() + state['config'].get('local_url_wait', 60)
     while not wait_for_local_url(url, min(5, deadline - time.monotonic())):
         if not state['running'] or time.monotonic() >= deadline:
@@ -220,11 +303,12 @@ def _launch_browser(target_url=None):
             state['page_pending'] = True
             break
         if not target_url:
-            url = home_url()  # an app that ignores its PORT is only found once it listens
+            url = start_page()  # an app that ignores its PORT is only found once it listens
+    state['on_test_picture'] = url == state['test_picture']
+    state['wanted_url'] = url
     if browser_engine() == 'wpe':
         launch_wpe(url)
         return
-    state['wanted_url'] = url
     env = None
     if on_wayland():
         if wait_for_wayland():
@@ -245,7 +329,7 @@ def _launch_browser(target_url=None):
     if env and not any(part.startswith('--ozone-platform=') for part in cmd):
         cmd.insert(1, '--ozone-platform=wayland')
     
-    logger.info(f"Launching: {cmd}")
+    logger.info(f"Launching: {[short(part) for part in cmd]}")
     # Output is discarded: an unread PIPE fills up and eventually blocks the browser.
     state['chrome_process'] = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -417,7 +501,7 @@ def wait_for_session_bus(timeout=60):
 def launch_wpe(url):
     wait_for_session_bus()
     cmd = wpe_command(url)
-    logger.info(f"Launching: {' '.join(cmd)}")
+    logger.info(f"Launching: {' '.join(short(part) for part in cmd)}")
     log_path = os.path.expanduser(WPE_LOG)
     try:
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
@@ -523,6 +607,7 @@ def init_browser_monitor_thread():
                 check_browser()
                 if browser_engine() != 'wpe':
                     recover_error_page()
+                refresh_test_picture()
             except Exception as e:
                 logger.error(f"Browser monitor error: {e}")
 
@@ -572,9 +657,10 @@ def goto_url(url):
         ok = tab_command("Page.navigate", url=url)
     if ok:
         state['on_screensaver'] = url == SCREENSAVER_URL
+        state['on_test_picture'] = url == state['test_picture']
         state['wanted_url'] = url
         state['page_pending'] = False
-        logger.info(f"Navigated: {url}")
+        logger.info(f"Navigated: {short(url)}")
         schedule_auto_reset()
     return ok
 
@@ -619,6 +705,8 @@ def schedule_auto_reset():
     """Schedule automatic reset timer"""
     if state['reset_timer']:
         state['reset_timer'].cancel()
+    if state['config'].get('test_mode'):
+        return  # the picture stays until it is switched off
     
     interval = state['config'].get('reset_time', 0)
     if isinstance(interval, (int, float)) and interval > 0:
@@ -732,8 +820,8 @@ def apply_input_blocks(sys_root='/sys/class/input', udev_root='/run/udev/data'):
 
 
 def set_input_option(name, value):
-    """hide_cursor, disable_touch, disable_keyboard: at once, until the kiosk restarts"""
-    state['config'][name] = str(value).strip().lower() in ('1', 'true', 'on', 'yes', '1.0')
+    """hide_cursor, disable_touch, disable_keyboard: at once"""
+    save_setting(name, is_on(value))
     if name != 'hide_cursor':
         state['input_error'] = False
         apply_input_blocks()
@@ -759,7 +847,7 @@ def get_idle_seconds():
 
 def activate_screensaver():
     """Show the burn-in protection screensaver"""
-    if not state['screensaver_active'] and goto_url(SCREENSAVER_URL):
+    if not state['screensaver_active'] and not state['config'].get('test_mode') and goto_url(SCREENSAVER_URL):
         state['screensaver_active'] = True
         logger.info("Screensaver activated")
 
@@ -797,12 +885,101 @@ def init_screensaver_thread():
     logger.info(f"Screensaver monitor: timeout={state['config'].get('screensaver_timeout', 120)}s")
 
 
+# ── Reload at set times ───────────────────────────────────────────────────────
+
+def schedule_is_due(entry, now):
+    """Whether an entry of reload_schedules is for this minute: { enabled, time: 'HH:MM', type: daily or weekly,
+    days: 0 = Sunday to 6 }"""
+    if not isinstance(entry, dict) or not entry.get('enabled'):
+        return False
+    hour, _, minute = str(entry.get('time') or '').partition(':')
+    if not (hour.isdigit() and minute.isdigit()) or (int(hour), int(minute)) != (now.tm_hour, now.tm_min):
+        return False
+    return entry.get('type') != 'weekly' or (now.tm_wday + 1) % 7 in (entry.get('days') or [])
+
+
+def read_schedules():
+    """From the file, because the WebAdmin changes them without a restart"""
+    try:
+        with open(config_path()) as f:
+            state['config']['reload_schedules'] = (yaml.safe_load(f) or {}).get('reload_schedules') or []
+    except (OSError, yaml.YAMLError, AttributeError) as e:
+        logger.error(f"Schedule: {e}")
+    return state['config'].get('reload_schedules') or []
+
+
+def init_scheduler_thread():
+    def loop():
+        last = None
+        while state['running']:
+            time.sleep(max(60 - time.time() % 60, 0.1))
+            minute = int(time.time() // 60)
+            if minute == last:
+                continue  # the clock was set back, or this was a little early
+            last = minute
+            try:
+                # not localtime() without a value: its clock can still be in the minute before
+                due = [entry for entry in read_schedules() if schedule_is_due(entry, time.localtime(minute * 60))]
+                if due and not state['on_screensaver']:
+                    logger.info(f"Reload, scheduled for {due[0].get('time')}")
+                    refresh_page()
+            except Exception as e:
+                logger.error(f"Schedule: {e}")
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
+# ── Commands ──────────────────────────────────────────────────────────────────
+
+def show_app(name):
+    """Shows an uploaded app by its name"""
+    try:
+        url = nodeapps.url(str(name or ''))
+    except (nodeapps.AppError, OSError) as e:
+        logger.warning(f"Show app: {e}")
+        return
+    show_page(url)
+
+
+def show_page(url):
+    """Opens the page, and the browser first if it is closed"""
+    if state['chrome_process']:
+        goto_url(url)
+    else:
+        launch_chrome(url)
+
+
+def run_as_root(*command):
+    """One of the commands that the sudo rule of setup-avakiosc.sh allows. Does not wait for it."""
+    def run():
+        try:
+            r = subprocess.run(['sudo', '-n', *command], capture_output=True, text=True, timeout=60)
+            if r.returncode:
+                logger.error(f"{command[0]}: {(r.stderr or r.stdout).strip()}")
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.error(f"{command[0]}: {e}")
+    threading.Thread(target=run, daemon=True).start()
+
+
 def dispatch_command(cmd_name, cmd_params):
     """Dispatch command to appropriate handler"""
     logger.info(f"Cmd: {cmd_name} {cmd_params}")
     
     if cmd_name == 'start':
-        launch_chrome(cmd_params.get('url'))
+        if state['chrome_process']:
+            goto_url(cmd_params.get('url') or home_url())
+        else:
+            launch_chrome(cmd_params.get('url'))
+    elif cmd_name == 'home':
+        show_page(home_url())
+    elif cmd_name == 'app':
+        show_app(cmd_params.get('name'))
+    elif cmd_name == 'test_mode':
+        set_test_mode(cmd_params.get('value', 1))
+    elif cmd_name == 'restart_app':
+        run_as_root('systemctl', 'restart', 'avakiosc.service')
+    elif cmd_name == 'sync_ntp':
+        run_as_root('/usr/local/sbin/avakiosc-ntp', 'sync')
     elif cmd_name == 'stop':
         terminate_chrome()
     elif cmd_name == 'restart':
@@ -821,7 +998,7 @@ def dispatch_command(cmd_name, cmd_params):
     elif cmd_name in ('hide_cursor', 'disable_touch', 'disable_keyboard'):
         set_input_option(cmd_name, cmd_params.get('value', 1))
     elif cmd_name == 'set_reset_time':
-        state['config']['reset_time'] = int(cmd_params.get('seconds', 0))
+        save_setting('reset_time', max(int(cmd_params.get('seconds', 0)), 0))
         schedule_auto_reset()
 
 
@@ -837,6 +1014,9 @@ class KioskOSCServer(ThreadingOSCUDPServer):
         return super().verify_request(request, client_address)
 
 
+SWITCHES = ('hide_cursor', 'disable_touch', 'disable_keyboard', 'test_mode')
+
+
 def init_osc_protocol():
     """Initialize OSC protocol server"""
     disp = Dispatcher()
@@ -846,7 +1026,10 @@ def init_osc_protocol():
     disp.map("/reload", lambda a, *args: dispatch_command('reload', {}))
     disp.map("/goto", lambda a, url: dispatch_command('goto', {'url': url}))
     disp.map("/set_reset_time", lambda a, s: dispatch_command('set_reset_time', {'seconds': s}))
-    for name in ('hide_cursor', 'disable_touch', 'disable_keyboard'):
+    disp.map("/app", lambda a, name, *args: dispatch_command('app', {'name': name}))
+    for name in ('home', 'restart_app', 'sync_ntp'):
+        disp.map(f"/{name}", lambda a, *args: dispatch_command(a.lstrip('/'), {}))
+    for name in SWITCHES:
         disp.map(f"/{name}", lambda a, value=1, *args: dispatch_command(a.lstrip('/'), {'value': value}))
     disp.map("/clear", lambda a, *args: dispatch_command('clear', {}))
     disp.map("/status", lambda a, *args: dispatch_command('status', {}))
@@ -897,7 +1080,9 @@ def init_udp_protocol():
                     params['url'] = arguments[0] if arguments else None
                 elif verb == 'set_reset_time':
                     params['seconds'] = arguments[0] if arguments else 0
-                elif verb in ['hide_cursor', 'disable_touch', 'disable_keyboard'] and arguments:
+                elif verb == 'app':
+                    params['name'] = arguments[0] if arguments else ''
+                elif verb in SWITCHES and arguments:
                     params['value'] = arguments[0]
                 
                 dispatch_command(verb, params)
@@ -917,14 +1102,14 @@ def handle_signal(signum, frame):
 
 def main():
     """Main entry point"""
-    config_file = os.environ.get('AVAKIOSC_CONFIG', '/etc/avakiosc/config.yaml')
-    read_yaml_config(config_file)
+    read_yaml_config(config_path())
     
     apply_input_blocks()
     init_osc_protocol()
     init_udp_protocol()
     init_screensaver_thread()
     init_browser_monitor_thread()
+    init_scheduler_thread()
     
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
