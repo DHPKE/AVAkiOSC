@@ -400,6 +400,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     .btn-danger { color: var(--red-text); }
     .btn-danger:hover { background: var(--red); color: white; }
     .btn:disabled { background: var(--fill-secondary); color: var(--label-secondary); opacity: .7; }
+    .btn[aria-pressed=true] { background: var(--green); color: black; }
     .icon-button { place-items: center; width: 30px; height: 28px; flex: none; border-radius: 7px; color: var(--label-secondary); }
     .icon-button:hover { background: var(--fill-secondary); color: var(--label); }
     .end { margin-left: auto; }
@@ -931,14 +932,12 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 
   // ── What loads at the start ────────────────────────────────────────────
   let startApp = ''      // the saved choice, which may be an app that was deleted
-  let savedMode = ''
   let startPageOf = null // the app that the page field belongs to
 
   const getStartMode = () => document.querySelector('[name=start-mode]:checked').value
 
   function loadStart (c) {
     startApp = c.start_app || ''
-    savedMode = c.start_mode
     startPageOf = null
     $('cfg-start-url').value = c.start_url || ''
     document.querySelector(`[name=start-mode][value=${c.start_mode === 'app' ? 'app' : 'website'}]`).checked = true
@@ -1115,7 +1114,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   async function saveAndRestart(settings) {
     await apiFetch('POST', '/api/config', settings)
     toast('Saved, the kiosk restarts…')
-    setTimeout(() => { refresh(); loadSettings() }, 1500)
+    setTimeout(() => { refresh(); loadSettings(); loadApps() }, 1500)
   }
 
   async function applyRotation() {
@@ -1342,6 +1341,24 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     }
   }
 
+  /** The app that loads at the start */
+  const isHome = (a) => appsState.home === a.name
+
+  /** Green while it is on. An app that lost its page can still be switched off. */
+  function startButton (a, isReady, page) {
+    const isOn = isHome(a) && (page === undefined || pageOf(a) === page)
+    return `<button class="btn" aria-pressed="${isOn}" ${isOn || isReady ? '' : 'disabled'} onclick="${esc(`loadAtStart('${a.name}', ${!isOn}, ${JSON.stringify(page)})`)}">Load at start</button>`
+  }
+
+  async function loadAtStart (name, enabled, page) {
+    if (enabled && !confirm('Load this at every start, and restart the kiosk now?')) return
+    if (await appsCall(`${name}/home`, { enabled, page })) toast(enabled ? 'Loads at the start now' : 'No longer starts by itself. The website loads at the next start')
+    await loadSettings()
+    loadApps()
+  }
+
+  const autostartSwitch = (a) => `<label class="actions muted end" ${isHome(a) ? 'title="Always on for what loads at the start"' : ''}>Autostart <input type="checkbox" role="switch" class="switch" ${a.autostart || isHome(a) ? 'checked' : ''} ${isHome(a) ? 'disabled' : ''} onchange="appAction('${a.name}', 'autostart', {enabled: this.checked})"></label>`
+
   function appHead(a) {
     const n = esc(a.name)
     const running = ['active', 'activating', 'auto-restart'].includes(a.state)
@@ -1356,11 +1373,11 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
         ${act('show', 'Show on kiosk', running && a.url, 'btn-primary')}
         ${running ? act('stop', 'Stop', true) : act('start', 'Start', ready)}
         ${act('restart', 'Restart', ready)}
-        <button class="btn" ${ready && a.url ? '' : 'disabled'} onclick="setAppHome('${n}')">Load at start…</button>
+        ${startButton(a, ready && !!a.url)}
         <button class="btn" onclick="togglePanel('${n}', 'data')">Data</button>
         <button class="btn" onclick="togglePanel('${n}', 'log')">Log</button>
         ${act('reinstall', 'Reinstall', a.status !== 'installing')}
-        <label class="actions muted end">Autostart <input type="checkbox" role="switch" class="switch" ${a.autostart ? 'checked' : ''} onchange="appAction('${n}', 'autostart', {enabled: this.checked})"></label>
+        ${autostartSwitch(a)}
         <button class="btn btn-danger" ${a.status === 'installing' ? 'disabled' : ''} onclick="deleteApp('${n}')">Delete…</button>
       </div>`
   }
@@ -1372,28 +1389,28 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     const isReady = a.status === 'ready' && !!a.url
     const button = (code, label, on = true, look = '') => `<button class="btn ${look}" ${on ? '' : 'disabled'} onclick="${esc(code)}">${label}</button>`
     const act = (action, label, on) => button(`appAction('${a.name}', '${action}')`, label, on)
-    const isStart = (page) => savedMode === 'app' && startApp === a.name && pageOf(a) === page
     const row = (page, name, note) => `<div class="row"><span>${esc(name)}${note ? `<small>${esc(note)}</small>` : ''}</span><span class="control">
         ${button(`showRoom('${a.name}', ${JSON.stringify(page)})`, 'Show on kiosk', isReady, 'btn-primary')}
-        ${isStart(page) ? '<span class="pill ok">loads at start</span>' : button(`showRoom('${a.name}', ${JSON.stringify(page)}, true)`, 'Load at start', isReady)}</span></div>`
+        ${startButton(a, isReady, page)}</span></div>`
+    const pages = rooms.map(r => ['/' + encodeURIComponent(r.id), r.title === r.id ? 'Room ' + r.id : r.title])
+    if (rooms.length > 1) pages.push(['/', 'List of rooms', 'To choose a room on the screen'])
+    // Another page may have been entered under Startup. It needs a button too, to switch it off
+    if (isHome(a) && !pages.some(([page]) => page === pageOf(a))) pages.push([pageOf(a), 'Page ' + pageOf(a)])
     return `<div class="app-head"><strong>${esc(title || a.name)}</strong>${appStatePill(a)}</div>
       ${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}
       <div class="row"><span>Q-SYS Core</span><span class="value">${esc(core || (isOn ? 'connecting…' : '—'))}</span></div>
-      ${rooms.map(r => row('/' + encodeURIComponent(r.id), r.title === r.id ? 'Room ' + r.id : r.title)).join('')}
-      ${rooms.length > 1 ? row('/', 'List of rooms', 'To choose a room on the screen') : ''}
+      ${pages.map(page => row(...page)).join('')}
       <div class="actions">
         ${button(`togglePanel('${a.name}', 'data')`, 'Connection')}
         ${button(`togglePanel('${a.name}', 'log')`, 'Log')}
         ${a.status === 'failed' ? act('reinstall', 'Try again') : isOn ? act('stop', 'Stop') + act('restart', 'Restart', isReady) : act('start', 'Start', isReady)}
-        <button class="btn btn-danger end" onclick="deleteApp('${a.name}')">Delete…</button>
+        ${autostartSwitch(a)}
+        <button class="btn btn-danger" onclick="deleteApp('${a.name}')">Delete…</button>
       </div>`
   }
 
-  async function showRoom (name, page, isStart) {
-    if (isStart && !confirm('Load this at every start, and restart the kiosk now?')) return
-    if (await appsCall(`${name}/${isStart ? 'home' : 'show'}`, { page })) toast(isStart ? 'Loads at the start now' : 'Shown on the kiosk')
-    if (isStart) await loadSettings()
-    loadApps()
+  async function showRoom (name, page) {
+    if (await appsCall(`${name}/show`, { page })) toast('Shown on the kiosk')
   }
 
   function importProject () {
@@ -1439,13 +1456,6 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       toast(`${name}: ${action === 'show' ? 'showing in kiosk' : action === 'autostart' ? 'autostart saved' : action + ' ok'}`)
     } catch (e) { fail(`${name}: ${e.message}`) }
     loadApps()
-  }
-
-  async function setAppHome(name) {
-    const { url } = appsState.apps.find(a => a.name === name)
-    if (!confirm(`Load ${url} at every start, and restart the kiosk now?`)) return
-    await appAction(name, 'home')
-    loadSettings()
   }
 
   async function deleteApp(name) {
@@ -1855,7 +1865,8 @@ def check_address(url):
 
 
 def set_home(cfg, body, force=False):
-    """Returns the settings for what loads at the start. An app has to have a page, and starts at boot from now on."""
+    """Returns the settings for what loads at the start. An app has to have a page, and starts at boot from now on.
+    The one that loaded there before no longer does, unless the address of the website is its page."""
     home = {key: body.get(key, cfg.get(key, default))
             for key, default in (('start_mode', 'website'), ('start_app', ''), ('start_url', ''))}
     if home['start_mode'] not in ('website', 'app'):
@@ -1879,7 +1890,16 @@ def set_home(cfg, body, force=False):
                 nodeapps.start(name)
             except nodeapps.AppError:
                 pass  # still being installed, starts afterwards
+    before = home_app(cfg)
+    after = home['start_app'] if home['start_mode'] == 'app' else nodeapps.find(home['start_url'])
+    if before and before != after and nodeapps.exists(before):
+        nodeapps.set_autostart(before, False)
     return home
+
+
+def home_app(cfg):
+    """The name of the app that loads at the start, if one does"""
+    return cfg.get('start_app') if cfg.get('start_mode') == 'app' else None
 
 
 def check_schedules(entries):
@@ -2156,6 +2176,7 @@ def apps_list():
     return jsonify({
         'enabled': node_apps_enabled(),
         'runtime': nodeapps.runtime_info(),
+        'home': home_app(read_config()),
         'apps': nodeapps.list_apps(),
     })
 
@@ -2215,6 +2236,10 @@ def apps_action(name, action):
         nodeapps.set_page(name, body.get('page'))
     elif action == 'show':
         send_osc('goto', nodeapps.url(name, body.get('page')))
+    elif action == 'home' and body.get('enabled') is False:
+        cfg = read_config()
+        if home_app(cfg) == name:   # from the next start on: what is on the screen now stays there
+            change_config(set_home(cfg, {'start_mode': 'website'}))
     elif action == 'home':
         home = {'start_mode': 'app', 'start_app': name}
         if body.get('page') is not None:

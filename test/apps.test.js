@@ -356,15 +356,17 @@ describe('apps', { concurrency: 6 }, () => {
       assert.equal(next.getState(other), 'inactive')
 
       const shown = []
-      const routes = createAppRoutes(next, { show: (url) => shown.push(url), setHome: (...args) => shown.push(args) })
+      const routes = createAppRoutes(next, { show: (url) => shown.push(url), getHomeApp: () => name, setHome: (...args) => shown.push(args), clearHome: (...args) => shown.push(['clear', ...args]) })
       const server = http.createServer((q, r) => routes(q, r, new URL(q.url, 'http://localhost'))).listen(0)
       await once(server, 'listening')
       const post = (action, body) => fetch(`http://127.0.0.1:${server.address().port}/api/apps/${name}/${action}`, { method: 'POST', headers: { 'X-AVAkiOSC': '1' }, body: JSON.stringify(body) }).then((r) => r.status)
       assert.equal(await post('show', { page: '/1' }), 200)
       assert.equal(await post('home', { page: '/1' }), 200)
+      assert.equal(await post('home', { page: '/1', enabled: false }), 200)
       assert.equal(await post('show', { page: '//example.com' }), 400)
+      assert.equal((await (await fetch(`http://127.0.0.1:${server.address().port}/api/apps`)).json()).home, name)
       server.close()
-      assert.deepEqual(shown, [`http://localhost:${next.readMeta(name).port}/1`, [name, '/1']])
+      assert.deepEqual(shown, [`http://localhost:${next.readMeta(name).port}/1`, [name, '/1'], ['clear', name]])
     })
 
     const read = async (manager, name) => { try { return JSON.parse(await get(manager.getUrl(name))) } catch { return {} } }
@@ -803,7 +805,7 @@ describe('apps', { concurrency: 6 }, () => {
 
   test('the WebAdmin needs its header for changes', async () => {
     const manager = createManager()
-    const handle = createAppRoutes(manager, {})
+    const handle = createAppRoutes(manager, { getHomeApp: () => '' })
     const server = http.createServer((q, r) => handle(q, r, new URL(q.url, 'http://x'))).listen(0)
     await once(server, 'listening')
     const url = `http://localhost:${server.address().port}/api/apps`

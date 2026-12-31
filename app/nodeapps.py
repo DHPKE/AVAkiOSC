@@ -30,6 +30,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -308,6 +309,10 @@ def _check_name(name):
         raise AppError('Invalid app name')
     if not os.path.isdir(os.path.join(APPS_DIR, name)):
         raise AppError(f'No such app: {name}')
+
+
+def exists(name):
+    return name in _app_names()
 
 
 def _app_names():
@@ -944,6 +949,23 @@ def url(name, page=None):
     if not result:
         raise AppError(f'{name} has no page. Enter one under Data')
     return result
+
+
+def find(address):
+    """The app that has this page, if one does"""
+    try:
+        parsed = urlsplit(address or '')
+        if parsed.hostname not in ('localhost', '127.0.0.1', '::1'):
+            return None
+        for name in _app_names():
+            try:
+                if urlsplit(url(name)).port == parsed.port:
+                    return name
+            except AppError:
+                pass  # has no page
+    except ValueError:
+        pass  # not a valid address
+    return None
 
 
 def home_url(config):
