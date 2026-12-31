@@ -775,7 +775,7 @@ describe('apps', { concurrency: 6 }, () => {
     const listeners = {}
     const window = {
       isDestroyed: () => false,
-      webContents: { on: (name, f) => { listeners[name] = f }, executeJavaScript: async () => {} },
+      webContents: { on: (name, f) => { listeners[name] = f }, executeJavaScript: async () => {}, session: { webRequest: { onHeadersReceived () {} } } },
       loadURL: async (u) => { loaded.push(u); if (u === url) setTimeout(() => listeners['did-navigate'](null, u, 500)) }
     }
     const pages = new PageLoader(() => window, () => ({ find: () => 'demo', isEnabled: () => true, getState: () => 'active', getUrl: () => url, mayRun: () => true }))

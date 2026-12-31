@@ -13,7 +13,7 @@ describe('websites', () => {
     listeners = {}
     const window = {
       isDestroyed: () => false,
-      webContents: { on: (name, f) => { listeners[name] = f }, executeJavaScript: async () => {} },
+      webContents: { on: (name, f) => { listeners[name] = f }, executeJavaScript: async () => {}, session: { webRequest: { onHeadersReceived () {} } } },
       loadURL: async (url) => { loaded.push(url) }
     }
     pages = new PageLoader(() => window, () => ({ find: () => null }))

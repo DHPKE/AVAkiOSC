@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """AVAkiOSC Service - Browser remote control for kiosk systems"""
 
-import os, sys, time, base64, glob, hmac, hashlib, html, json, select, shlex, shutil, socket, subprocess, threading, signal, yaml, logging
+import os, sys, time, base64, glob, hmac, hashlib, html, json, re, select, shlex, shutil, socket, subprocess, threading, signal, yaml, logging
 from http.client import HTTPConnection, HTTPException
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 from xml.etree import ElementTree
 from urllib.error import HTTPError
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse
 from urllib.request import Request, urlopen
 from pythonosc.dispatcher import Dispatcher
 from pythonosc.osc_server import BlockingOSCUDPServer
@@ -53,6 +54,7 @@ state = {
     'woken_at': float('-inf'),   # the last end of the screensaver: counts as input
     'screensaver_at': None,       # WPE: when it follows the start page, which loads first
     'cursor_script_id': None,
+    'player_address': None,       # WPE: of the player, once a stream was shown
     'wanted_url': None,           # the page asked for last: loaded again when it could not be reached
     'on_test_picture': False,     # the test picture is the page shown (a remote goto can leave it)
     'test_picture': None,         # its address, which has the name and the IP addresses in it
@@ -263,6 +265,71 @@ def home_url():
     return nodeapps.home_url(state['config'])
 
 
+# ── Streams ───────────────────────────────────────────────────────────────────
+# HLS and WebRTC (WHEP) streams are shown in player.html, everywhere where the kiosk takes an address.
+PLAYER_PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'player.html')
+# The same as STREAM in electron/streams.js. The schemes are for addresses that do not show that they are a stream
+STREAM = re.compile(r'(?:(?:hls|whep)s?://|https?://[^/?#]+/(?:[^?#]*\.m3u8|(?:[^?#]*/)?whep)/?(?:[?#]|$))', re.I)
+
+
+def is_stream(url):
+    return bool(STREAM.match(url or ''))
+
+
+class PlayerFiles(BaseHTTPRequestHandler):
+    """WPE only plays HLS on a page from a server. This one has nothing but the player, and is only there for this computer."""
+    TYPES = {'/player.html': 'text/html; charset=utf-8', '/hls.min.js': 'text/javascript'}
+    timeout = 10
+
+    def do_GET(self):
+        name = self.path.split('?', 1)[0]
+        if name not in self.TYPES:
+            return self.send_error(404)
+        try:
+            with open(os.path.join(os.path.dirname(PLAYER_PAGE), name[1:]), 'rb') as f:
+                content = f.read()
+        except OSError:
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header('Content-Type', self.TYPES[name])
+        self.send_header('Content-Length', str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def log_message(self, *args):
+        pass
+
+
+def player_address():
+    if browser_engine() != 'wpe':
+        return f'file://{quote(PLAYER_PAGE)}'
+    if not state['player_address']:
+        server = ThreadingHTTPServer(('127.0.0.1', 0), PlayerFiles)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        state['player_address'] = f'http://127.0.0.1:{server.server_port}/player.html'
+    return state['player_address']
+
+
+def page_of(url):
+    """The page that the browser has to load for an address. The player waits for its stream by itself."""
+    if not is_stream(url):
+        return url
+    if not os.path.exists(PLAYER_PAGE):   # an older installer does not download it
+        logger.error("The player for streams is missing. Update AVAkiOSC once more: setup-avakiosc.sh --update")
+        return url
+    return f"{player_address()}?{quote(url, safe='')}"
+
+
+class HideLogins(logging.Filter):
+    """An address can have a user and a password in it, which are not for the log"""
+    def filter(self, record):
+        record.msg, record.args = re.sub(r'(://)[^/?#\s\'"]*@', r'\1…@', record.getMessage()), ()
+        return True
+
+
+logger.addFilter(HideLogins())
+
+
 # ── Test picture ──────────────────────────────────────────────────────────────
 
 def ip_addresses():
@@ -317,7 +384,9 @@ def refresh_test_picture():
 
 
 def short(text):
-    """For the log: the test picture is a whole page in one address"""
+    """For the log: the test picture is a whole page in one address, and the player has the one of the stream in its own"""
+    if str(text).startswith((f'file://{quote(PLAYER_PAGE)}?', f"{state['player_address']}?")):
+        return unquote(text.split('?', 1)[1])
     return 'test picture' if str(text).startswith('data:') else text
 
 
@@ -340,7 +409,7 @@ def _launch_browser(target_url=None):
         logger.error(f"Refusing URL that looks like a command-line option: {url}")
         url = target_url = start_page()
     deadline = time.monotonic() + state['config'].get('local_url_wait', 60)
-    while not wait_for_local_url(url, min(5, deadline - time.monotonic())):
+    while not wait_for_local_url(page_of(url), min(5, deadline - time.monotonic())):
         if not state['running'] or time.monotonic() >= deadline:
             logger.warning(f"{url} has no page yet, opening anyway")
             state['page_pending'] = True
@@ -350,8 +419,8 @@ def _launch_browser(target_url=None):
     state['on_test_picture'] = url == state['test_picture']
     state['wanted_url'] = url
     if browser_engine() == 'wpe':
-        state['page_pending'] = state['page_pending'] or not can_connect(url)
-        launch_wpe(url)
+        state['page_pending'] = state['page_pending'] or not can_connect(page_of(url))
+        launch_wpe(page_of(url))
         return
     env = None
     if on_wayland():
@@ -367,10 +436,12 @@ def _launch_browser(target_url=None):
         debug=state['config'].get('debug_port', 9222),
         url=url_token
     )
-    cmd = [part.replace(url_token, url or '') for part in shlex.split(template)]
+    cmd = [part.replace(url_token, page_of(url) or '') for part in shlex.split(template)]
     if 'chrom' in os.path.basename(cmd[0]) and '--hide-scrollbars' not in cmd:
         cmd.insert(1, '--hide-scrollbars')  # would be a grey bar on the kiosk; pages still scroll by touch, wheel and keys
         cmd.insert(1, '--disable-domain-blocking-for-3d-apis')  # or no WebGL for a while after a crash of the graphics process
+    if 'chrom' in os.path.basename(cmd[0]) and not any(part.startswith('--autoplay-policy=') for part in cmd):
+        cmd.insert(1, '--autoplay-policy=no-user-gesture-required')  # streams and videos with sound: nobody may be there to touch the screen
     if env and not any(part.startswith('--ozone-platform=') for part in cmd):
         cmd.insert(1, '--ozone-platform=wayland')
     
@@ -528,10 +599,10 @@ def cogctl(*args):
     try:
         r = subprocess.run(['cogctl', *args], env=user_session_env(), capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired) as e:
-        logger.error(f"cogctl {' '.join(args)}: {e}")
+        logger.error(f"cogctl {' '.join(map(short, args))}: {e}")
         return False
     if r.returncode != 0:
-        logger.error(f"cogctl {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
+        logger.error(f"cogctl {' '.join(map(short, args))}: {(r.stderr or r.stdout).strip()}")
     return r.returncode == 0
 
 
@@ -652,19 +723,21 @@ def recover_error_page():
             logger.warning(f"{url} cannot be reached, trying until it works")
             state['page_error'] = True
     # Node-RED accepts connections before it has its pages, and "Cannot GET" would stay
-    if can_connect(url) and wait_for_local_url(url, 1) and not has_server_error(url):
+    page = page_of(url)
+    if can_connect(page) and wait_for_local_url(page, 1) and not has_server_error(page):
         with state['browser_lock']:
             if state['chrome_tab'] is tab and state['wanted_url'] == url:
                 state['page_pending'] = False
-                tab.call_method('Page.navigate', _timeout=5, url=url)
+                tab.call_method('Page.navigate', _timeout=5, url=page)
 
 
 def recover_wpe_page():
     """WPE cannot say whether it shows an error page. It does when the server could not be reached."""
     url = state['wanted_url']
-    if state['page_pending'] and browser_ready() and can_connect(url) and wait_for_local_url(url, 1):
+    page = page_of(url)
+    if state['page_pending'] and browser_ready() and can_connect(page) and wait_for_local_url(page, 1):
         with state['browser_lock']:
-            if state['wanted_url'] == url and cogctl('open', url):
+            if state['wanted_url'] == url and cogctl('open', page):
                 logger.info(f"{short(url)} can be reached now")
                 state['page_pending'] = False
 
@@ -901,14 +974,14 @@ def goto_url(url, below_screensaver=False):
         lift_screensaver(is_now=True)
         state['screensaver_overlay'] = False
     if browser_engine() == 'wpe':
-        ok = browser_ready() and cogctl('open', url)
+        ok = browser_ready() and cogctl('open', page_of(url))
     else:
-        ok = tab_command("Page.navigate", url=url)
+        ok = tab_command("Page.navigate", url=page_of(url))
     if ok:
         state['on_screensaver'] = below_screensaver or url.startswith(f'file://{SCREENSAVER_PAGE}')
         state['on_test_picture'] = url == state['test_picture']
         state['wanted_url'] = url
-        state['page_pending'] = browser_engine() == 'wpe' and not can_connect(url)
+        state['page_pending'] = browser_engine() == 'wpe' and not can_connect(page_of(url))
         logger.info(f"Navigated: {short(url)}")
         schedule_auto_reset()
     return ok
@@ -962,6 +1035,9 @@ def schedule_auto_reset():
         def execute_reset():
             if state['on_screensaver']:
                 return  # the screensaver stays until somebody is there
+            if is_stream(state['wanted_url']) and state['wanted_url'] == home_url():
+                schedule_auto_reset()   # it connects again by itself, and would only be interrupted
+                return
             logger.info("Auto-reset")
             state['screensaver_active'] = False   # a remote goto may have replaced it
             if not goto_url(home_url()) and state['browser_wanted']:
@@ -1328,6 +1404,13 @@ def activate_screensaver():
     """Protects the screen from burn-in while nobody is there"""
     with state['browser_lock']:
         if state['screensaver_active'] or state['config'].get('test_mode'):
+            return
+        # A stream takes the place of the screensaver. So a page that is opened remotely after it stays, as after the screensaver
+        if is_stream(state['wanted_url']) or is_stream(home_url()):
+            if is_stream(state['wanted_url']) or goto_url(home_url()):
+                state['screensaver_active'] = True
+                state['screensaver_since'] = time.monotonic()
+                state['screensaver_at'] = None
             return
         if browser_engine() == 'wpe':
             if not state['screensaver_at']:

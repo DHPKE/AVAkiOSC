@@ -3,6 +3,7 @@
 // Shows pages in the kiosk window. The page of an app is only loaded once the app really answers with it: after a
 // start that takes a while, and Node-RED first answers "Cannot GET /..." before its dashboard is there.
 const http = require('http')
+const { allowPlayer, hideLogin, isStream, pageOf } = require('../streams.js')
 
 const INTERVAL = 1000
 const TIMEOUT = 10000
@@ -64,14 +65,19 @@ class PageLoader {
     })
   }
 
+  /** The app that has this page. Not for its streams, which the player waits for. */
+  findApp (url) {
+    return isStream(url) ? undefined : this.getApps().find(url)
+  }
+
   /** Loads the page again after an error. The error may be on another page, that somebody went to from there. */
   recover (url) {
     if (!this.url || this.wait) return
     // The app may answer the browser in another way than probe(), so this must not go round in circles
     const delay = Math.min(INTERVAL * 2 ** ++this.failures, MAX_DELAY)
-    const name = this.getApps().find(this.url)
+    const name = this.findApp(this.url)
     if (name) return this.waitFor(name, this.url, delay)
-    if (this.failures === 1) console.warn(`[nav] ${url} failed, trying ${this.url} until it works`)
+    if (this.failures === 1) console.warn(`[nav] ${hideLogin(url)} failed, trying ${hideLogin(this.url)} until it works`)
     const timer = setTimeout(() => {
       this.wait = null
       this.load(this.url)
@@ -81,7 +87,7 @@ class PageLoader {
 
   /** Loads an app's page again after the app has started again. */
   onStarted (name) {
-    if (this.url && !this.wait && this.getApps().find(this.url) === name) this.show(this.url)
+    if (this.url && !this.wait && this.findApp(this.url) === name) this.show(this.url)
   }
 
   /** Something else is on screen now. */
@@ -100,7 +106,7 @@ class PageLoader {
     this.cancel()
     this.failures = 0
     this.url = url
-    const name = this.getApps().find(url)
+    const name = this.findApp(url)
     if (name) this.waitFor(name, url)
     else this.load(url)
   }
@@ -108,7 +114,8 @@ class PageLoader {
   load (url) {
     const window = this.getWindow()
     if (!window || window.isDestroyed()) return
-    window.loadURL(url).catch(() => {}) // attach() follows the errors, and Electron logs them
+    allowPlayer(window.webContents.session, isStream(url))
+    window.loadURL(pageOf(url)).catch(() => {}) // attach() follows the errors, and Electron logs them
     // Chromium waits for good for a server that accepts the connection and does not answer
     clearTimeout(this.loadTimer)
     this.loadTimer = setTimeout(() => { if (!window.isDestroyed()) this.recover(url) }, LOAD_TIMEOUT)

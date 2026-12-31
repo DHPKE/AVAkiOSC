@@ -4,8 +4,9 @@ OSC / UDP-controlled browser kiosk for **Linux**, **macOS** and **Windows**. Ver
 
 A full-screen browser window is controlled remotely via OSC or plain UDP text messages — navigate to a URL, reload, clear cache, and more. Devices advertise themselves on the local network via **mDNS** so you never need to look up an IP address.
 
-AVAkiOSC also runs content itself, without another web server:
+AVAkiOSC also shows content without another web server or player:
 
+- **[Streams](#streams)**: HLS and WebRTC, from the address of the stream
 - **[Roomwire](#roomwire)** projects: user interfaces for rooms, connected to a Q-SYS Core
 - **[Node.js apps and Node-RED flows](#nodejs-apps-and-node-red-flows)**, also from BrightSign Pack
 
@@ -16,15 +17,16 @@ AVAkiOSC also runs content itself, without another web server:
 1. [Quick start (desktop)](#quick-start-desktop)
 2. [Escaping kiosk mode](#escaping-kiosk-mode)
 3. [Web admin panel](#web-admin-panel)
-4. [Node.js apps and Node-RED flows](#nodejs-apps-and-node-red-flows)
-5. [Roomwire](#roomwire)
-6. [OSC command reference](#osc-command-reference)
-7. [UDP plaintext command reference](#udp-plaintext-command-reference)
-8. [Finding devices on the network (mDNS)](#finding-devices-on-the-network-mdns)
-9. [Configuration file](#configuration-file)
-10. [Building from source](#building-from-source)
-11. [Mobile (Android / iOS) - planned](#mobile-android--ios---planned---no-release-available)
-12. [Linux kiosk machine setup](#linux-kiosk-machine-setup)
+4. [Streams](#streams)
+5. [Node.js apps and Node-RED flows](#nodejs-apps-and-node-red-flows)
+6. [Roomwire](#roomwire)
+7. [OSC command reference](#osc-command-reference)
+8. [UDP plaintext command reference](#udp-plaintext-command-reference)
+9. [Finding devices on the network (mDNS)](#finding-devices-on-the-network-mdns)
+10. [Configuration file](#configuration-file)
+11. [Building from source](#building-from-source)
+12. [Mobile (Android / iOS) - planned](#mobile-android--ios---planned---no-release-available)
+13. [Linux kiosk machine setup](#linux-kiosk-machine-setup)
 
 ---
 
@@ -121,10 +123,10 @@ Protected by HTTP Basic Auth — default credentials: `admin` / `changeme`.
 
 | Page | What it is for |
 |---|---|
-| **Kiosk** | What is on screen now, open another page, reload, start page, black screen |
+| **Kiosk** | What is on screen now, open another page or stream, reload, start page, black screen |
 | **Apps** | Upload Node.js apps and Node-RED flows, show them on the kiosk, see their log and data |
 | **Roomwire** | Import projects of Roomwire Studio, connect them to the Q-SYS Core, show a room on the kiosk or load it at every start |
-| **Startup** | What loads at the start (a website or an app), and when the kiosk returns to it |
+| **Startup** | What loads at the start (a website, a stream or an app), and when the kiosk returns to it |
 | **Schedule** | Times at which the page is loaded again, time server |
 | **Display and input** | Mouse pointer, touch, keyboard, test picture. On the Linux kiosk also the screensaver: a clock with your own logo and full-screen backgrounds |
 | **Network** | Name and addresses to copy, IP settings (Linux; the desktop app needs NetworkManager for them) |
@@ -140,6 +142,28 @@ The desktop app also looks after what it shows: a page that crashes, or does not
 Some pages need more and more memory over the weeks. When AVAkiOSC with its pages uses more than half of the memory (4 GB at most) and has run for a day, the desktop app starts again. The Debian kiosk starts the browser again when less than 7 % of the memory is free, at most every 6 hours.
 
 A page that cannot be loaded, or that never answers, is tried again until it is there. When two devices take a Roomwire room from each other again and again, the **Roomwire** page says so: each room can only be shown by one device.
+
+---
+
+## Streams
+
+Enter the address of an HLS or WebRTC stream wherever AVAkiOSC takes an address: as the start page, under **Open a page or stream**, or with `goto` over OSC and UDP. It plays full screen, and needs no website, app or internet connection.
+
+| Stream | Address |
+|---|---|
+| HLS | ends in `.m3u8`: `http://10.0.0.5:8888/hall/index.m3u8` |
+| WebRTC | the WHEP address of the server, ends in `/whep`: `http://10.0.0.5:8889/hall/whep` |
+| Another address | with `hls://` or `whep://` instead of `http://`, and `hlss://` or `wheps://` instead of `https://`: `whep://10.0.0.5:1984/api/webrtc?src=hall` |
+
+WebRTC has the shorter delay. HLS is some seconds behind, and also plays recordings, which start again at their end.
+
+- **Login:** `http://user:password@10.0.0.5/hall/whep`. Characters such as `@`, `:` and `#` have to be encoded: `%40`, `%3A`, `%23`.
+- **Without sound:** add `#muted`. **Fill the screen**, and cut off what does not fit: add `#cover`. Both: `#muted&cover`.
+- **Interruptions:** AVAkiOSC connects again until the stream is back, also when the picture stands still without an error. After some seconds the screen says what is wrong.
+- A stream that is the start page is not interrupted by the return to the start page, and the Linux kiosk shows no screensaver over a stream.
+- **Formats:** H.264 plays everywhere. H.265 depends on the computer and does not play in the Chromium of Debian. The sound of HLS can be AAC or Opus. Browsers have no AAC in WebRTC: such a stream needs Opus, or has no sound.
+- Browsers cannot play RTSP, SRT, RTMP or multicast. A server such as [MediaMTX](https://github.com/bluenviron/mediamtx) turns them into HLS and WebRTC.
+- **Linux kiosk:** with the WPE browser, which the installer chooses for weak hardware, only HLS plays, and without sound. The server of the stream has to allow other websites (CORS), as most streaming servers do. The desktop app has neither limit.
 
 ---
 
@@ -223,7 +247,7 @@ Default port: **9000 UDP**
 
 | Address | Arguments | Action |
 |---|---|---|
-| `/goto` | `string url` | Navigate to URL |
+| `/goto` | `string url` | Navigate to URL, or play a [stream](#streams) |
 | `/start` | *(optional)* `string url` | Navigate to URL (or home if no arg) |
 | `/home` | — | Navigate to home URL |
 | `/stop` | — | Navigate to `about:blank` |
@@ -246,7 +270,7 @@ The **Commands** page of the web admin panel lists them ready to copy.
 - Target: `<hostname>.local` port `9000`
 - Message: `/goto` with string arg `https://my-show-page.com`
 
-**URLs** can start with `http://`, `https://` or `file://`. Without one of these, `http://` is added, so `example.com` and `localhost:3000` work. Everything else except `about:blank` is refused. This also applies to UDP, the web admin panel and `start_url`.
+**URLs** can start with `http://`, `https://` or `file://`. Without one of these, `http://` is added, so `example.com` and `localhost:3000` work. [Streams](#streams) can also start with `hls://`, `hlss://`, `whep://` or `wheps://`. Everything else except `about:blank` is refused. This also applies to UDP, the web admin panel and `start_url`.
 
 OSC itself has no signature or password: `allowed_ips` in the [configuration](#configuration-file) is what protects it.
 
@@ -327,7 +351,7 @@ If none is found, built-in defaults are used. A file that is damaged is kept as 
 ### Full config reference
 
 ```yaml
-# What to load on startup and after auto-reset: website (start_url) or app (start_app)
+# What to load on startup and after auto-reset: website (start_url, also a stream) or app (start_app)
 start_mode: website
 start_url: "https://example.com"
 start_app: ""            # name of an uploaded app

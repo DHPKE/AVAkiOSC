@@ -66,7 +66,7 @@ CHROMIUM_FORCE_GPU_DRIVERS=" i915 xe amdgpu v3d vc4 panfrost "
 CHROMIUM_BASE_FLAGS="--no-first-run --disable-infobars --noerrdialogs --disable-session-crashed-bubble --kiosk --start-maximized --force-renderer-accessibility --remote-debugging-port={debug}"
 CHROMIUM_LOWMEM_FLAGS="--renderer-process-limit=2 --disable-site-isolation-trials --disk-cache-size=52428800 --disable-features=Translate,MediaRouter"
 CAGE_PACKAGES="cage wlr-randr dbus-user-session libgl1-mesa-dri libegl-mesa0 libgbm1"
-WPE_PACKAGES="cog dbus-user-session libgl1-mesa-dri libegl-mesa0 libgbm1 gstreamer1.0-plugins-base gstreamer1.0-plugins-good"
+WPE_PACKAGES="cog dbus-user-session libgl1-mesa-dri libegl-mesa0 libgbm1 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav"
 
 driver_of() {  # driver name behind a /sys/class/drm entry, or nothing
   local link
@@ -306,7 +306,7 @@ STATE_DIR="${AVK_STATE_DIR:-/var/lib/avakiosc-install}"
 REPO_RAW="${AVK_REPO_RAW:-https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main}"
 UNIT_SRC="Debian-installer"
 INSTALLER_SRC="Debian-installer/setup-avakiosc.sh"
-APP_FILES="app/avakiosc.py app/webadmin.py app/screensaver.html app/nodeapps.py app/install-node.sh electron/webadmin/pke-logo.svg nodeapps/app-tool.js nodeapps/app-source.js nodeapps/app-flows.js nodeapps/app-data.js nodeapps/app-install.js nodeapps/app-launcher.js nodeapps/app-roomwire.js nodeapps/unzip.js nodeapps/unpack-folder.js"
+APP_FILES="app/avakiosc.py app/webadmin.py app/screensaver.html player/player.html player/hls.min.js player/hls.LICENSE app/nodeapps.py app/install-node.sh electron/webadmin/pke-logo.svg nodeapps/app-tool.js nodeapps/app-source.js nodeapps/app-flows.js nodeapps/app-data.js nodeapps/app-install.js nodeapps/app-launcher.js nodeapps/app-roomwire.js nodeapps/unzip.js nodeapps/unpack-folder.js"
 BASE_PACKAGES="ca-certificates wget curl sudo dbus fonts-dejavu-core python3 python3-venv python3-yaml python3-flask python3-requests python3-websocket python3-click"
 # Chromium/Chrome need an X session; WPE does not
 X_PACKAGES="xserver-xorg xserver-xorg-legacy xinit openbox x11-xserver-utils unclutter xdotool x11-utils xinput xprintidle dbus-x11"
@@ -1027,6 +1027,11 @@ do_update() {
   rm -rf "$tmp"
   setup_mdns
   setup_console
+  if grep -q '^browser_engine: *"\?wpe' "${CONFIG_FILE}" && ! dpkg -s gstreamer1.0-plugins-bad gstreamer1.0-libav >/dev/null 2>&1; then
+    log_step "Installing what WPE needs to play videos and streams"
+    apt-get update -qq || true
+    apt_install gstreamer1.0-plugins-bad gstreamer1.0-libav || echo "NOTE: that did not work. Everything else is updated, but WPE cannot play streams yet." >&2
+  fi
   for f in /etc/chromium/policies/managed /etc/opt/chrome/policies/managed; do
     if [ -f "$f/avakiosc_policies.json" ]; then quiet_policies "$f"; fi
   done

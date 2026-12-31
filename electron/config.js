@@ -49,14 +49,17 @@ function parseBool (v) {
   return !!v
 }
 
-/** Returns the address as the kiosk loads it. Without a scheme it is http, as in localhost:3000. */
+/** Returns the address as the kiosk loads it. Without a scheme it is http, as in localhost:3000. Streams: see streams.js. */
 function checkUrl (value) {
   const text = typeof value === 'string' ? value.trim() : ''
   if (text === 'about:blank') return text
   const [, scheme] = /^([a-z][a-z\d+.-]*):\/\//i.exec(text) || []
+  if (/^(rtsps?|rtmps?|srt|udp|rtp|mms)$/i.test(scheme)) {
+    throw new Error(`A browser cannot play ${scheme.toUpperCase()}. Use the HLS (….m3u8) or WebRTC (…/whep) address of the stream`)
+  }
   const url = scheme ? text : `http://${text}`
-  if (!/^(https?|file):/i.test(url) || !URL.canParse(url)) {
-    throw new Error(`Not an address that the kiosk can load: ${JSON.stringify(value)}. It has to be http, https or file`)
+  if (!/^(https?|file|(hls|whep)s?):/i.test(url) || !URL.canParse(url.replace(/^(hls|whep)(s?):/i, 'http$2:'))) {
+    throw new Error(`Not an address that the kiosk can load: ${JSON.stringify(value)}. It has to be http, https or file, or a stream`)
   }
   return url
 }

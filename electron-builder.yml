@@ -8,6 +8,7 @@ directories:
 files:
   - "electron/**"
   - "nodeapps/**"
+  - "player/**"
   - "package.json"
   - "!electron/webadmin/pke-logo.svg" # for the Debian kiosk
   - "!node_modules/js-yaml/dist"

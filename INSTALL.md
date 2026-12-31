@@ -217,6 +217,7 @@ If the install or the check fails (a missing package, a browser that crashes on 
 
 - The on-screen keyboard (onboard) is not available.
 - Rotation is passed to cog at launch: changing it in the WebAdmin restarts the browser.
+- It plays HLS [streams](README.md#streams) without sound, and has no WebRTC.
 - The screensaver measures idle time from `/dev/input` (the kiosk user is in the `input` group).
 - Clear Cache restarts cog with empty cache and data folders.
 - `wpe_platform_params` in `config.yaml` (default `renderer=gles`) and `wpe_extra_args` are passed to cog.
@@ -289,7 +290,7 @@ How it works:
 - Turning the feature off in the WebAdmin stops all apps and keeps them from starting at boot.
 - `node`, `npm` and `npx` are on the `PATH` for login shells (`/etc/profile.d/avakiosc-node.sh`). **Install / Retry Node.js runtime** in the WebAdmin downloads the runtime again; this needs internet access.
 
-> After an update from a version without Node-RED support or without Roomwire (all before 0.2.4, including the older 2.x), run `--update` a second time: the first run still uses the old list of files.
+> After an update from a version that cannot play streams (0.2.4 and all before it, including the older 2.x), run `--update` a second time: the first run still uses the old list of files.
 
 > Uploaded apps run with the kiosk user's permissions. Only upload code you trust, and protect the WebAdmin with a strong password.
 

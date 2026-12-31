@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Stream</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  video { width: 100vw; height: 100vh; object-fit: contain; display: block; }
+  .cover video { object-fit: cover; }
+  #note {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: #000; color: #e5e7eb; font: 1.8vw system-ui, sans-serif; text-align: center; user-select: none;
+  }
+  #note[hidden] { display: none; }
+  #note p { margin: 1vh 0; max-width: 70vw; overflow-wrap: anywhere; }
+  #address { font-size: 1.2vw; color: #7d9ab5; }
+</style>
+</head>
+<body>
+<video playsinline></video>
+<div id="note" hidden><div><p id="text"></p><p id="address"></p></div></div>
+<script src="hls.min.js"></script>
+<script>
+'use strict'
+
+// Plays one stream for as long as the page is open: HLS, or WebRTC from a server with WHEP. The desktop app and the
+// Linux kiosk open it as player.html?<encoded address>. Whatever happens to the stream, it is tried again until it plays.
+const CHECK = 2000
+const NO_PICTURE = 10 * 1000
+const NO_CONNECTION = 4000    // WebRTC says that it has lost the server
+const NOTE_DELAY = 4000       // a short interruption keeps the last picture
+const MAX_DELAY = 5000
+const REQUEST_TIMEOUT = 10 * 1000
+
+const address = decodeURIComponent(location.search.slice(1))
+let source
+try {
+  source = new URL(address.replace(/^(?:hls|whep)(s?):/i, 'http$1:'))
+} catch (e) {
+  document.getElementById('text').textContent = 'This is not the address of a stream'
+  document.getElementById('note').hidden = false
+  throw e
+}
+const isWhep = /^wheps?:/i.test(address) || (!/^hlss?:/i.test(address) && /\/whep\/?$/i.test(source.pathname))
+const options = source.hash.slice(1).toLowerCase().split('&') // muted, cover
+source.hash = ''
+const NO_START = isWhep ? 15 * 1000 : 30 * 1000 // HLS needs a few segments first, which can be long
+
+const decode = (text) => { try { return decodeURIComponent(text) } catch { return text } } // such as the password 100%
+// fetch() refuses addresses with a login
+const login = source.username && 'Basic ' + btoa(String.fromCharCode(...new TextEncoder().encode(`${decode(source.username)}:${decode(source.password)}`)))
+source.username = source.password = ''
+/** The login is only for the server that it was entered for. */
+const loginFor = (url) => login && new URL(url).origin === source.origin ? { Authorization: login } : {}
+
+const video = document.querySelector('video')
+const note = document.getElementById('note')
+document.body.classList.toggle('cover', options.includes('cover'))
+let isSilent = options.includes('muted')
+video.muted = isSilent
+document.getElementById('address').textContent = source.origin + source.pathname // a key may follow
+
+let stop = () => {}          // ends the connection that there is now
+let getProgress = null       // a number that grows as long as there are new pictures
+let isLost = false
+let hasPlayed = false
+let wasLive = false
+let newest = ''              // the last part of a live HLS stream that the server had
+let failures = 0
+let since = 0                // the last time that there was a new picture
+let playingSince = 0
+let progress = 0
+let retryTimer = null
+let noteTimer = null
+let noteText = ''
+
+function say (text) {
+  noteText = text
+  document.getElementById('text').textContent = text
+  if (!text) {
+    clearTimeout(noteTimer)
+    noteTimer = null
+    note.hidden = true
+  } else if (note.hidden && !noteTimer) {
+    noteTimer = setTimeout(() => { note.hidden = false }, NOTE_DELAY)
+  }
+}
+
+/** The text must not burn into the screen while a stream is off for days. */
+setInterval(() => { note.firstElementChild.style.transform = `translate(${Math.random() * 16 - 8}vw, ${Math.random() * 60 - 30}vh)` }, 60 * 1000)
+
+function again (reason) {
+  stop()
+  stop = () => {}
+  getProgress = null
+  clearTimeout(retryTimer)
+  // Not all screens at the same moment, when the server is back
+  const delay = Math.min(1000 * 2 ** failures++, MAX_DELAY) * (0.8 + Math.random() * 0.4)
+  if (reason !== noteText) console.warn(`[player] ${reason}`)
+  say(reason)
+  retryTimer = setTimeout(start, delay)
+}
+
+async function start () {
+  hasPlayed = isLost = false
+  since = performance.now()
+  progress = 0
+  let isStopped = false
+  const parts = []
+  const session = { get isStopped () { return isStopped }, onStop: (part) => parts.push(part) }
+  stop = () => {
+    isStopped = true
+    for (const part of parts) part()
+  }
+  if (!noteText) say('Connecting…')
+  try {
+    await (isWhep ? playWhep(session) : playHls(session))
+    if (!isStopped) await play()
+  } catch (e) {
+    if (!isStopped) again(describe(e))
+  }
+}
+
+async function play () {
+  try {
+    await video.play()
+  } catch (e) {
+    if (e.name !== 'NotAllowedError' || isSilent) return // the check below notices when nothing plays
+    console.warn('[player] the browser does not allow sound, playing without it')
+    isSilent = video.muted = true
+    await video.play().catch(() => {})
+  }
+}
+
+// WPE takes the mute back at the first picture, and then stops because of the sound. A key of the keyboard can stop it too
+video.addEventListener('volumechange', () => { if (isSilent && !video.muted) video.muted = true })
+video.addEventListener('pause', () => setTimeout(() => { if (getProgress && video.paused && !video.ended) play() }, 200))
+
+function describe (e) {
+  if (e.isFinal) return e.message
+  const { status } = e
+  if (status === 401 || status === 403) return login ? 'The server refuses the user or the password' : 'The server asks for a user and password'
+  if (status === 404) return 'Waiting for the stream'
+  if (status) return `The server answers with error ${status}`
+  return e.name === 'TypeError' || e.name === 'TimeoutError' ? 'The server cannot be reached' : `The stream cannot be played: ${e.message}`
+}
+
+const withStatus = (status) => Object.assign(new Error(`error ${status}`), { status })
+
+// ── HLS ──────────────────────────────────────────────────────────────────────
+
+async function playHls (session) {
+  getProgress = () => video.videoWidth ? video.getVideoPlaybackQuality().totalVideoFrames : video.currentTime
+  if (!Hls.isSupported()) return playNative(session)
+  const hls = new Hls({
+    backBufferLength: 10, // the default keeps everything that was played
+    maxBufferLength: 20,
+    maxMaxBufferLength: 60,
+    liveSyncDurationCount: 3,
+    liveMaxLatencyDurationCount: 10,
+    maxLiveSyncPlaybackRate: 1.05, // the clock of the sender is never exactly the one of this computer
+    xhrSetup: (xhr, url) => {
+      const { Authorization: value } = loginFor(url)
+      if (!value) return
+      xhr.open('GET', url, true)
+      xhr.setRequestHeader('Authorization', value)
+    }
+  })
+  session.onStop(() => hls.destroy())
+  let isFirst = true
+  hls.on(Hls.Events.LEVEL_LOADED, (_event, { details }) => {
+    // When a live stream is over, or its camera stands still, the server still has the last seconds. Not again and again
+    const last = [details.endSN, details.lastPartSn, details.lastPartIndex, details.fragments.at(-1)?.url.split('?')[0]].join() // a session may follow
+    if (isFirst && wasLive && (!details.live || last === newest)) return again('Waiting for the stream')
+    isFirst = false
+    if (hasPlayed) newest = last
+    wasLive ||= details.live
+  })
+  let repairs = 0
+  hls.on(Hls.Events.ERROR, (_event, { fatal, type, details, response, error }) => {
+    if (!fatal || session.isStopped) return
+    if (type === Hls.ErrorTypes.MEDIA_ERROR && repairs++ < 2) return hls.recoverMediaError()
+    const status = response?.code
+    if (type !== Hls.ErrorTypes.NETWORK_ERROR) return again(describe(new Error(error?.message || details)))
+    if (status >= 400) return again(describe(withStatus(status)))
+    again('The server cannot be reached') // or it does not allow other pages to read the stream
+  })
+  hls.loadSource(source.href)
+  hls.attachMedia(video)
+}
+
+function playNative (session) {
+  const onError = () => again('The server cannot be reached')
+  video.addEventListener('error', onError)
+  session.onStop(() => {
+    video.removeEventListener('error', onError)
+    video.removeAttribute('src')
+    video.load()
+  })
+  video.src = source.href
+}
+
+video.addEventListener('ended', () => {
+  if (isWhep || wasLive) return again('Waiting for the stream')
+  video.currentTime = 0 // a recording
+  play()
+})
+
+// ── WebRTC ───────────────────────────────────────────────────────────────────
+
+const request = (url, init) => fetch(url, { ...init, headers: { ...init.headers, ...loginFor(url) }, signal: AbortSignal.timeout(REQUEST_TIMEOUT) })
+
+/** STUN and TURN servers, for a server that is not in this network: Link: <turn:host>; rel="ice-server"; username="…" */
+function readIceServers (link) {
+  return (link || '').split(/,\s*(?=<)/).filter((part) => /rel="?ice-server"?/i.test(part)).map((part) => {
+    const get = (name) => new RegExp(`${name}="((?:[^"\\\\]|\\\\.)*)"`, 'i').exec(part)?.[1].replace(/\\(.)/g, '$1')
+    return { urls: /<([^>]*)>/.exec(part)[1], username: get('username'), credential: get('credential') }
+  }).filter(({ urls }) => /^(stun|turn)s?:/i.test(urls))
+}
+
+async function playWhep (session) {
+  if (!window.RTCPeerConnection) {
+    throw Object.assign(new Error('The browser of this kiosk (WPE) has no WebRTC. Use the HLS address of the stream'), { isFinal: true })
+  }
+  const iceServers = await request(source.href, { method: 'OPTIONS' }).then((answer) => readIceServers(answer.headers.get('Link')), () => [])
+  if (session.isStopped) return
+  const connection = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' })
+  session.onStop(() => connection.close())
+  const stream = new MediaStream()
+  connection.ontrack = ({ track }) => {
+    stream.addTrack(track)
+    video.srcObject = stream
+  }
+  connection.onconnectionstatechange = () => {
+    if (session.isStopped) return
+    const { connectionState: state } = connection
+    if (state === 'failed') again(hasPlayed ? 'Waiting for the stream' : 'There is no connection for the picture. A firewall may block UDP')
+    else isLost = state === 'disconnected' || state === 'closed'
+  }
+  getProgress = async () => {
+    const parts = [...(await connection.getStats()).values()].filter(({ type }) => type === 'inbound-rtp')
+    const picture = parts.find(({ kind }) => kind === 'video')
+    return picture ? picture.framesDecoded || 0 : parts.reduce((sum, { packetsReceived }) => sum + packetsReceived, 0)
+  }
+  connection.addTransceiver('video', { direction: 'recvonly' })
+  connection.addTransceiver('audio', { direction: 'recvonly' })
+  const { sdp } = await connection.createOffer()
+  // Chromium only plays both channels of the sound when it is asked to
+  await connection.setLocalDescription({ type: 'offer', sdp: sdp.replace(/(useinbandfec=1)(?!;stereo)/g, '$1;stereo=1') })
+  await new Promise((resolve) => {
+    if (connection.iceGatheringState === 'complete') return resolve()
+    connection.onicegatheringstatechange = () => { if (connection.iceGatheringState === 'complete') resolve() }
+    setTimeout(resolve, 2000)
+  })
+  if (session.isStopped) return
+  const answer = await request(source.href, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/sdp', Accept: 'application/sdp' },
+    body: connection.localDescription.sdp
+  })
+  if (!answer.ok) throw withStatus(answer.status)
+  const place = answer.headers.get('Location')
+  if (place) {
+    const url = new URL(place, answer.url).href
+    const end = () => { fetch(url, { method: 'DELETE', headers: loginFor(url), keepalive: true }).catch(() => {}) }
+    if (session.isStopped) return end()
+    session.onStop(end)
+  }
+  const text = await answer.text()
+  if (!session.isStopped) await connection.setRemoteDescription({ type: 'answer', sdp: text })
+}
+
+// ── Check ────────────────────────────────────────────────────────────────────
+
+// A picture can stop, or never come, without any error. The time of a WebRTC stream goes on without pictures, so they are counted
+let isChecking = false
+setInterval(async () => {
+  const count = getProgress
+  if (!count || isChecking) return
+  isChecking = true
+  const now = await Promise.race([Promise.resolve().then(count).catch(() => progress), new Promise((resolve) => setTimeout(() => resolve(progress), CHECK))])
+  isChecking = false
+  if (count !== getProgress) return // another connection
+  const time = performance.now()
+  if (document.hidden) { // nobody sees it, and browsers do not decode then
+    since = time
+    return
+  }
+  if (now !== progress) {
+    if (!hasPlayed) playingSince = time
+    hasPlayed = true
+    since = time
+    progress = now
+    if (noteText) say('')
+    if (time - playingSince > MAX_DELAY) failures = 0
+  } else if (time - since > (isLost ? NO_CONNECTION : hasPlayed ? NO_PICTURE : NO_START)) {
+    again('Waiting for the stream')
+  }
+}, CHECK)
+
+window.addEventListener('pagehide', () => stop()) // the server need not wait for a viewer who is gone
+start()
+</script>
+</body>
+</html>

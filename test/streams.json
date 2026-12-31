@@ -1,0 +1,27 @@
+{
+  "streams": [
+    "http://10.0.0.5:8888/live/index.m3u8",
+    "https://example.com/a/b.M3U8?token=x/y",
+    "http://user:secret@10.0.0.5/x.m3u8#muted",
+    "http://10.0.0.5:8889/live/whep",
+    "http://10.0.0.5/rtc/hall/whep?key=1",
+    "https://example.com/whep/",
+    "whep://10.0.0.5:1984/api/webrtc?src=camera",
+    "wheps://example.com/play",
+    "hls://10.0.0.5/live",
+    "HLSS://example.com/live#cover"
+  ],
+  "pages": [
+    "about:blank",
+    "http://localhost:3000/",
+    "http://10.0.0.5:8889/live",
+    "http://10.0.0.5/player?src=http://10.0.0.6/x.m3u8",
+    "http://10.0.0.5/#/whep",
+    "http://10.0.0.5/x.m3u8.html",
+    "http://10.0.0.5/nowhep",
+    "https://whep",
+    "file:///srv/x.m3u8",
+    "data:text/html,/x.m3u8",
+    ""
+  ]
+}

@@ -220,7 +220,7 @@
     </div>
     <h3>Control</h3>
     <div class="group">
-      <div class="row"><label for="nav-url">Open a page</label><form class="control" onsubmit="sendNav();return false"><input type="url" id="nav-url" placeholder="https://…" autocomplete="off"><button class="btn btn-primary">Open</button></form></div>
+      <div class="row"><label for="nav-url">Open a page or stream</label><form class="control" onsubmit="sendNav();return false"><input type="url" id="nav-url" placeholder="https://…" autocomplete="off"><button class="btn btn-primary">Open</button></form></div>
       <div class="actions">
         <button class="btn" onclick="cmd('home', 'Start page')">Start page</button>
         <button class="btn" onclick="cmd('reload', 'Loading again')">Reload</button>
@@ -272,11 +272,11 @@
     <div class="group">
       <div class="row"><span>Load at start</span>
         <div class="segments" role="radiogroup" aria-label="Load at start">
-          <label><input type="radio" name="start-mode" value="website" checked onchange="showStartMode()"><span>Website</span></label>
+          <label><input type="radio" name="start-mode" value="website" checked onchange="showStartMode()"><span>Website or stream</span></label>
           <label><input type="radio" name="start-mode" value="app" onchange="showStartMode()"><span>App</span></label>
         </div>
       </div>
-      <div class="row" id="start-website"><label for="cfg-start-url">Website</label><div class="control"><input type="url" id="cfg-start-url" placeholder="https://example.com"></div></div>
+      <div class="row" id="start-website"><label for="cfg-start-url">Address<small>Of a page, or of an HLS (….m3u8) or WebRTC (…/whep) stream</small></label><div class="control"><input type="url" id="cfg-start-url" placeholder="https://example.com"></div></div>
       <div class="part" id="start-app" hidden>
         <div class="row"><label for="cfg-start-app">App</label><div class="control"><select id="cfg-start-app" onchange="showStartPage()"></select></div></div>
         <div class="row"><label for="cfg-start-page">Page of the app<small id="start-app-hint"></small></label><div class="control"><input type="text" id="cfg-start-page" placeholder="/dashboard" autocomplete="off"></div></div>
@@ -515,7 +515,7 @@
   // ── End of the same part ───────────────────────────────────────────────
 
   const COMMANDS = [
-    { group: 'Pages', cmd: 'goto', param: 'url', title: 'Show a page', text: 'Stays until the next command or the return to the start page.' },
+    { group: 'Pages', cmd: 'goto', param: 'url', title: 'Show a page or stream', text: 'A stream is HLS (….m3u8) or WebRTC (…/whep). Stays until the next command or the return to the start page.' },
     { group: 'Pages', cmd: 'app', param: 'name', title: 'Show an app', text: 'One of the uploaded apps, by its name.' },
     { group: 'Pages', cmd: 'home', title: 'Start page', text: 'What loads at the start.' },
     { group: 'Pages', cmd: 'reload', title: 'Reload', text: 'Loads the page again.' },

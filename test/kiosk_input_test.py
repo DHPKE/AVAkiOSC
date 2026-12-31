@@ -1,5 +1,5 @@
 """Pointer, touch, keyboard and Cage settings of the Linux kiosk: python3 test/kiosk_input_test.py"""
-import importlib.util, os, sys, tempfile, threading, time, types, unittest
+import importlib.util, json, logging, os, sys, tempfile, threading, time, types, unittest
 from unittest import mock
 
 for name in ('pythonosc', 'pythonosc.dispatcher', 'pythonosc.osc_server', 'pychrome', 'websocket', 'nodeapps'):
@@ -184,6 +184,106 @@ class Commands(unittest.TestCase):
                             ({'enabled': True, 'time': '08:06'}, False), ({'enabled': True, 'time': '08:05', 'type': 'weekly', 'days': [1]}, True),
                             ({'enabled': True, 'time': '08:05', 'type': 'weekly', 'days': [0, 2]}, False), ({'enabled': True, 'time': None}, False), ('x', False)):
             self.assertIs(bool(avk.schedule_is_due(entry, monday)), want, entry)
+
+
+class Streams(unittest.TestCase):
+    HOME = 'http://10.0.0.5/live/index.m3u8'
+
+    def setUp(self):
+        self.opened, self.timers = [], []
+        avk.state['config'] = {**avk.DEFAULT_CONFIG, 'reset_time': 60}
+        avk.state.update(chrome_process=mock.MagicMock(), chrome_tab=mock.MagicMock(), wanted_url='http://website/', on_test_picture=False, test_picture=None,
+                         on_screensaver=False, screensaver_active=False, screensaver_overlay=False, screensaver_at=None, reset_timer=None, browser_wanted=True)
+        avk.state['chrome_process'].poll.return_value = None
+        self.player = os.path.join(tempfile.mkdtemp(), 'player.html')
+        open(self.player, 'w').close()
+        for name, new in (('PLAYER_PAGE', self.player), ('home_url', lambda: self.HOME), ('lay_screensaver', mock.MagicMock()),
+                          ('tab_command', lambda method, url='': self.opened.append(url) or True),
+                          ('cogctl', lambda verb, url: self.opened.append(url) or True)):
+            patch = mock.patch.object(avk, name, new)
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch.object(avk.threading, 'Timer', lambda seconds, f: self.timers.append(f) or mock.MagicMock())
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_are_told_apart_from_pages(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'streams.json')) as f:   # the desktop app has the same list
+            addresses = json.load(f)
+        for url in addresses['streams']:
+            self.assertTrue(avk.is_stream(url), url)
+            self.assertEqual(avk.short(avk.page_of(url)), url)
+        for url in (*addresses['pages'], None):
+            self.assertFalse(avk.is_stream(url), url)
+            self.assertEqual(avk.page_of(url), url)
+
+    def test_open_in_the_player(self):
+        for engine in ('chromium', 'wpe'):
+            avk.state['config']['browser_engine'] = engine
+            avk.dispatch_command('goto', {'url': self.HOME})
+            self.assertEqual(self.opened.pop(), avk.page_of(self.HOME))
+            self.assertEqual((avk.state['wanted_url'], avk.state['page_pending']), (self.HOME, False))   # and is not waited for
+
+    def test_wpe_gets_the_player_from_a_server(self):
+        avk.state['config']['browser_engine'] = 'wpe'
+        address = avk.page_of(self.HOME)
+        self.assertEqual((address, avk.short(address)), (avk.page_of(self.HOME), self.HOME))
+        with open(self.player, 'w') as f:
+            f.write('the player')
+        with avk.urlopen(address, timeout=5) as answer:
+            self.assertEqual((answer.headers['Content-Type'], answer.read()), ('text/html; charset=utf-8', b'the player'))
+        for path in ('/', '/avakiosc.py', '/../avakiosc.py', '/hls.min.js'):   # the last one is not there
+            with self.assertRaises(avk.HTTPError) as error:
+                avk.urlopen(address.split('/player')[0] + path, timeout=5)
+            self.assertEqual(error.exception.code, 404)
+            error.exception.close()
+
+    def test_open_without_the_player_when_it_is_missing(self):
+        os.remove(self.player)
+        self.assertEqual(avk.page_of(self.HOME), self.HOME)
+
+    def test_are_not_interrupted_by_the_return_to_the_start_page(self):
+        avk.goto_url('http://other/')
+        self.timers.pop()()
+        self.assertEqual(self.opened, ['http://other/', avk.page_of(self.HOME)])
+        for _ in range(3):
+            self.assertEqual(len(self.timers), 1)
+            self.timers.pop()()
+        self.assertEqual(len(self.opened), 2)
+        avk.goto_url('http://10.0.0.5/other/whep')
+        self.timers.pop()()
+        self.assertEqual(self.opened[-1], avk.page_of(self.HOME))
+
+    def watch(self, idle):
+        with mock.patch.object(avk, 'get_idle_seconds', return_value=idle), mock.patch.object(avk.time, 'sleep'), \
+                mock.patch.object(avk.input_activity, 'fds', {}):
+            for _ in range(4):
+                avk.watch_screensaver()
+        opened, self.opened[:] = list(self.opened), []
+        return opened
+
+    def test_take_the_place_of_the_screensaver(self):
+        for engine in ('chromium', 'wpe'):
+            for home in (self.HOME, 'http://website/'):
+                avk.state.update(wanted_url='http://website/', screensaver_active=False, woken_at=float('-inf'))
+                avk.state['config']['browser_engine'] = engine
+                with mock.patch.object(avk, 'home_url', lambda: home):
+                    if home == self.HOME:   # nobody is at the website any more
+                        self.assertEqual(self.watch(idle=999), [avk.page_of(home)])
+                    else:
+                        avk.dispatch_command('goto', {'url': self.HOME})
+                        self.assertEqual(self.watch(idle=999), [avk.page_of(self.HOME)])   # only what was asked for
+                    self.assertFalse(avk.state['on_screensaver'] or avk.state['screensaver_overlay'])
+                    avk.dispatch_command('goto', {'url': 'http://remote/'})
+                    self.assertEqual(self.watch(idle=999), ['http://remote/'])   # stays, though nobody touches the screen
+                    self.assertEqual(self.watch(idle=0), [])                     # somebody does
+                    self.assertFalse(avk.state['screensaver_active'])
+        avk.lay_screensaver.assert_not_called()
+
+    def test_do_not_write_their_login_into_the_log(self):
+        record = logging.LogRecord('', logging.INFO, '', 0, "Cmd: goto {'url': 'http://user:p@ss@10.0.0.5/x.m3u8'} %s", ('a@b',), None)
+        avk.HideLogins().filter(record)
+        self.assertEqual(record.getMessage(), "Cmd: goto {'url': 'http://…@10.0.0.5/x.m3u8'} a@b")
 
 
 class Screensaver(unittest.TestCase):

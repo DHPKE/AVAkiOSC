@@ -13,6 +13,7 @@ const { Bonjour } = require('bonjour-service')
 const { AppManager } = require('./apps/manager')
 const { PageLoader, escape } = require('./apps/page-loader')
 const { createAppRoutes } = require('./apps/routes')
+const { hideLogin, isStream } = require('./streams')
 const { endWhenHung } = require('./page-health')
 const { watch } = require('./watchdog')
 const { DEFAULTS, parseBool, checkUrl, cleanConfig, loadConfig, saveConfig: writeConfig, isSame, checkSignature } = require('./config')
@@ -247,7 +248,7 @@ function navigate (address) {
   currentUrl = url
   scheduleReset()
   pages.show(url)
-  console.log(`[nav] → ${url}`)
+  console.log(`[nav] → ${hideLogin(url)}`)
 }
 
 /** Shows again what should be on the screen. Leaves the reset timer alone, so that it also ends a page that keeps crashing. */
@@ -301,6 +302,8 @@ function scheduleReset () {
   clearTimeout(resetTimer)
   if (cfg.test_mode || !cfg.reset_time) return // navigate() would end the test mode
   resetTimer = setTimeout(() => {
+    // It connects again by itself, and would only be interrupted
+    if (isStream(currentUrl) && currentUrl === getHomeUrl()) return scheduleReset()
     console.log('[reset] auto-reset to home')
     navigate(getHomeUrl())
   }, Math.min(cfg.reset_time * 1000, MAX_TIMEOUT))
@@ -682,12 +685,12 @@ function dispatch (cmd, params = {}) {
       saveConfig()
       break
     case 'status':
-      console.log('[status]', JSON.stringify(getStatus()))
+      console.log('[status]', hideLogin(JSON.stringify(getStatus())))
       break
     default:
       return warnOnce(`[cmd] unknown command: ${JSON.stringify(cmd)}`)
   }
-  console.log(`[cmd] ${cmd}`, params)
+  console.log(`[cmd] ${cmd}`, hideLogin(JSON.stringify(params)))
 }
 
 function isAllowed (source, address) {
@@ -1085,7 +1088,7 @@ function createWindow () {
   showCurrent()
   scheduleReset()
   applyWindowBehavior()
-  console.log(`[window] kiosk=${useKiosk}, loading ${currentUrl}`)
+  console.log(`[window] kiosk=${useKiosk}, loading ${hideLogin(currentUrl)}`)
 }
 
 let gpuCrashes = 0

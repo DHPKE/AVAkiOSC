@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 from functools import wraps
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 from urllib.error import HTTPError
 from urllib.request import urlopen
 from xml.sax.saxutils import escape
@@ -159,6 +159,8 @@ def get_shown_url(cfg):
         return None
     if not pages:
         return None
+    if re.match(r'file://[^?]*/player\.html\?', pages[0]):   # a stream
+        return unquote(pages[0].split('?', 1)[1])
     return 'Test picture' if pages[0].startswith('data:') else pages[0]
 
 
@@ -539,7 +541,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     </div>
     <h3>Control</h3>
     <div class="group">
-      <div class="row"><label for="nav-url">Open a page</label><form class="control" onsubmit="sendNav();return false"><input type="url" id="nav-url" placeholder="https://…" autocomplete="off"><button class="btn btn-primary">Open</button></form></div>
+      <div class="row"><label for="nav-url">Open a page or stream</label><form class="control" onsubmit="sendNav();return false"><input type="url" id="nav-url" placeholder="https://…" autocomplete="off"><button class="btn btn-primary">Open</button></form></div>
       <div class="actions">
         <button class="btn" onclick="cmd('reload', 'Loading again')">Reload</button>
         <button class="btn" onclick="cmd('start', 'Starting the browser')">Start browser</button>
@@ -596,11 +598,11 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     <div class="group">
       <div class="row"><span>Load at start</span>
         <div class="segments" role="radiogroup" aria-label="Load at start">
-          <label><input type="radio" name="start-mode" value="website" checked onchange="showStartMode()"><span>Website</span></label>
+          <label><input type="radio" name="start-mode" value="website" checked onchange="showStartMode()"><span>Website or stream</span></label>
           <label><input type="radio" name="start-mode" value="app" onchange="showStartMode()"><span>App</span></label>
         </div>
       </div>
-      <div class="row" id="start-website"><label for="cfg-start-url">Website</label><div class="control"><input type="url" id="cfg-start-url" placeholder="https://example.com"></div></div>
+      <div class="row" id="start-website"><label for="cfg-start-url">Address<small>Of a page, or of an HLS (….m3u8) or WebRTC (…/whep) stream</small></label><div class="control"><input type="url" id="cfg-start-url" placeholder="https://example.com"></div></div>
       <div class="part" id="start-app" hidden>
         <div class="row"><label for="cfg-start-app">App</label><div class="control"><select id="cfg-start-app" onchange="showStartPage()"></select></div></div>
         <div class="row"><label for="cfg-start-page">Page of the app<small id="start-app-hint"></small></label><div class="control"><input type="text" id="cfg-start-page" placeholder="/dashboard" autocomplete="off"></div></div>
@@ -856,7 +858,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   // ── End of the same part ───────────────────────────────────────────────
 
   const COMMANDS = [
-    { group: 'Pages', cmd: 'goto', param: 'url', title: 'Show a page', text: 'Stays until the next command or the return to the start page.' },
+    { group: 'Pages', cmd: 'goto', param: 'url', title: 'Show a page or stream', text: 'A stream is HLS (….m3u8) or WebRTC (…/whep). Stays until the next command or the return to the start page.' },
     { group: 'Pages', cmd: 'app', param: 'name', title: 'Show an app', text: 'One of the uploaded apps, by its name.' },
     { group: 'Pages', cmd: 'home', title: 'Start page', text: 'What loads at the start.' },
     { group: 'Pages', cmd: 'reload', title: 'Reload', text: 'Loads the page again.' },
@@ -1830,6 +1832,7 @@ def command():
     if cmd == 'sync_ntp':
         run_ntp_tool('sync')
         return jsonify({'ok': True})
+    check_address(params.get('url'))
     args = [params['url']] if cmd in ('start', 'restart', 'goto') and params.get('url') else []
     if cmd in SWITCHES and 'value' in params:
         args = [str(params['value'])]
@@ -1844,12 +1847,21 @@ def command():
     return jsonify({'ok': True})
 
 
+def check_address(url):
+    """People try the address that they use in other players"""
+    scheme = re.match(r'(rtsps?|rtmps?|srt|udp|rtp|mms)://', str(url or '').strip(), re.I)
+    if scheme:
+        raise nodeapps.AppError(f'A browser cannot play {scheme[1].upper()}. Use the HLS (….m3u8) or WebRTC (…/whep) address of the stream')
+
+
 def set_home(cfg, body, force=False):
     """Returns the settings for what loads at the start. An app has to have a page, and starts at boot from now on."""
     home = {key: body.get(key, cfg.get(key, default))
             for key, default in (('start_mode', 'website'), ('start_app', ''), ('start_url', ''))}
     if home['start_mode'] not in ('website', 'app'):
         raise nodeapps.AppError('start_mode must be website or app')
+    if home['start_mode'] == 'website':
+        check_address(home['start_url'])
     changed = force or any(home[key] != cfg.get(key) for key in ('start_mode', 'start_app'))
     if home['start_mode'] == 'app' and (changed or 'start_page' in body):
         name = home['start_app']
