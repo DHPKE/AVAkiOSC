@@ -14,6 +14,8 @@
 #   --appimage-file PATH Install from a local AppImage file on the Pi instead of downloading
 #   --desktop-bg HEX    Desktop background color (default: #000000)
 #   --no-autostart      Skip XDG autostart entry
+#   --no-slim           Leave the packages and services of the system as they are
+#   --no-dsi            Switch off a display on the DSI connector, for a kiosk on HDMI only
 #   --help              Show this help
 #
 # What this script does:
@@ -25,7 +27,9 @@
 #   6. Writes a starter config.yaml if none exists
 #   7. Sets a non-default desktop background color for pcmanfm (user profile)
 #   8. Hides Raspberry Pi OS panel/taskbar desktop chrome in labwc session
-#   9. Disables Raspberry Pi boot splash welcome screen (plymouth)
+#   9. Disables Raspberry Pi boot splash welcome screen (plymouth) and the boot text
+#  10. Removes what a kiosk does not need: office, camera, printer, developer and VNC programs. Stays: compiler and
+#      git (Node.js apps can need them), Wi-Fi, Bluetooth, sound. The list is in /var/lib/avakiosc-slim/removed-packages
 
 set -euo pipefail
 
@@ -36,6 +40,8 @@ BINARY="avakiosc"
 KIOSK_URL="https://example.com"
 RESOLUTION=""
 AUTOSTART=true
+SLIM=true
+DSI=true
 APPIMAGE_URL_OVERRIDE=""
 APPIMAGE_FILE_OVERRIDE=""
 DESKTOP_BG="#000000"
@@ -52,8 +58,10 @@ while [[ $# -gt 0 ]]; do
     --appimage-file) APPIMAGE_FILE_OVERRIDE="$2"; shift 2 ;;
     --desktop-bg)  DESKTOP_BG="$2"; shift 2 ;;
     --no-autostart) AUTOSTART=false; shift ;;
+    --no-slim)     SLIM=false; shift ;;
+    --no-dsi)      DSI=false; shift ;;
     --help)
-      sed -n '/^# /s/^# //p' "$0" | head -30
+      sed -n '/^# /s/^# //p' "$0" | head -28
       exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
@@ -130,7 +138,10 @@ chmod +x "$APPIMAGE_FILE"
 # ── Extract AppImage ───────────────────────────────────────────────────────────
 echo "Extracting..."
 cd "$TMPDIR_WORK"
-"$APPIMAGE_FILE" --appimage-extract >/dev/null
+# The AppImage asks for libz.so, which only the developer package of zlib has. libz.so.1 is the same and always there
+LIBZ="$(/sbin/ldconfig -p | awk '/libz\.so\.1 .*AArch64/{ print $NF; exit }')"
+if [[ -n "$LIBZ" ]]; then ln -s "$LIBZ" "$TMPDIR_WORK/libz.so"; fi
+LD_LIBRARY_PATH="$TMPDIR_WORK" "$APPIMAGE_FILE" --appimage-extract >/dev/null
 cd - >/dev/null
 
 # ── Install to /opt/AVAkiOSC ──────────────────────────────────────────────
@@ -178,23 +189,25 @@ DESKTOP
 fi
 
 # ── labwc kiosk shell cleanup (remove panel/taskbar) ─────────────────────────
-LABWC_USER_DIR="$HOME/.config/labwc"
-LABWC_USER_AUTOSTART="${LABWC_USER_DIR}/autostart"
-mkdir -p "$LABWC_USER_DIR"
-cat > "$LABWC_USER_AUTOSTART" <<'EOF'
-/usr/bin/lwrespawn /usr/bin/pcmanfm-pi &
-/usr/bin/kanshi &
-/usr/bin/lxsession-xdg-autostart
-EOF
-chmod 0644 "$LABWC_USER_AUTOSTART"
-
+# labwc runs the autostart file of the system AND the one of the user ("labwc -m"). A copy for the user would start
+# everything twice, AVAkiOSC too. So only the file of the system is changed.
+LABWC_USER_AUTOSTART="$HOME/.config/labwc/autostart"
 LABWC_SYSTEM_AUTOSTART="/etc/xdg/labwc/autostart"
+OLD_USER_AUTOSTART='/usr/bin/lwrespawn /usr/bin/pcmanfm-pi &
+/usr/bin/kanshi &
+/usr/bin/lxsession-xdg-autostart'
 if [[ -f "$LABWC_SYSTEM_AUTOSTART" ]]; then
-  # Some images still execute the system autostart file directly in the current
-  # session. Disable wf-panel there too so the taskbar cannot respawn.
-  if grep -q '^/usr/bin/lwrespawn /usr/bin/wf-panel-pi &$' "$LABWC_SYSTEM_AUTOSTART"; then
-    sudo sed -i 's|^/usr/bin/lwrespawn /usr/bin/wf-panel-pi &$|# disabled by AVAkiOSC: /usr/bin/lwrespawn /usr/bin/wf-panel-pi \&|' "$LABWC_SYSTEM_AUTOSTART"
+  # written by earlier versions of this script
+  if [[ -f "$LABWC_USER_AUTOSTART" && "$(cat "$LABWC_USER_AUTOSTART")" == "$OLD_USER_AUTOSTART" ]]; then
+    rm -f "$LABWC_USER_AUTOSTART"
   fi
+  sudo sed -i 's|^/usr/bin/lwrespawn /usr/bin/wf-panel-pi &$|# disabled by AVAkiOSC: &|' "$LABWC_SYSTEM_AUTOSTART"
+  if [[ "$SLIM" == "true" ]]; then   # the desktop with its icons; without it the screen is black
+    sudo sed -i 's|^/usr/bin/lwrespawn /usr/bin/pcmanfm-pi &$|# disabled by AVAkiOSC: &|' "$LABWC_SYSTEM_AUTOSTART"
+  fi
+else
+  mkdir -p "$(dirname "$LABWC_USER_AUTOSTART")"
+  echo "$OLD_USER_AUTOSTART" > "$LABWC_USER_AUTOSTART"
 fi
 
 if pgrep -x wf-panel-pi >/dev/null 2>&1; then
@@ -349,8 +362,17 @@ if [[ -n "$CMDLINE" ]]; then
   if ! grep -q 'plymouth.enable=0' "$CMDLINE"; then
     sudo sed -i -e 's|$| plymouth.enable=0|' "$CMDLINE"
   fi
-  if ! grep -q 'logo.nologo' "$CMDLINE"; then
-    sudo sed -i -e 's|$| logo.nologo|' "$CMDLINE"
+  for arg in logo.nologo loglevel=0 vt.global_cursor_default=0 systemd.show_status=false; do
+    grep -qw -- "$arg" "$CMDLINE" || sudo sed -i -e "s|\$| $arg|" "$CMDLINE"
+  done
+  sudo sed -i 's/console=tty1/console=tty3/' "$CMDLINE"   # nobody sees that one
+  CONFIG_TXT="$(dirname "$CMDLINE")/config.txt"
+  if [[ -f "$CONFIG_TXT" ]] && ! grep -q '^disable_splash=1' "$CONFIG_TXT"; then
+    printf '\n[all]\n# AVAkiOSC: no rainbow picture\ndisable_splash=1\n' | sudo tee -a "$CONFIG_TXT" >/dev/null
+  fi
+  if [[ "$DSI" == "false" && -f "$CONFIG_TXT" ]]; then
+    sudo sed -i -E 's/^(dtoverlay=vc4-kms-dsi-.*)$/# disabled by AVAkiOSC: \1/; s/^display_auto_detect=1/display_auto_detect=0/' "$CONFIG_TXT"
+    echo "Display on the DSI connector: off after the next restart"
   fi
   AFTER_CMDLINE="$(cat "$CMDLINE")"
   if [[ "$BEFORE_CMDLINE" != "$AFTER_CMDLINE" ]]; then
@@ -358,6 +380,89 @@ if [[ -n "$CMDLINE" ]]; then
     echo "  --> Reboot required for boot-screen change to take effect."
   fi
 fi
+
+# ── Slim down ─────────────────────────────────────────────────────────────────
+# All of it was tried on a Raspberry Pi 4 with Raspberry Pi OS (Debian 13, desktop image).
+SLIM_REMOVE="
+  agnostics apt-listchanges browser-choice cifs-utils cups cups-browsed cups-daemon cups-pk-helper eom evince
+  ffmpeg firmware-atheros firmware-libertas firmware-mediatek firmware-realtek galculator gdb geany
+  gstreamer1.0-libav gstreamer1.0-plugins-bad gstreamer1.0-x gui-screenshot libwidevinecdm0 linux-headers-rpi-2712
+  linux-headers-rpi-v8 lxpanel-pi lxtask man-db manpages-dev merp mesa-vulkan-drivers meson mkvtoolnix mousepad
+  openocd p7zip-full piclone pi-package pipanel pi-printer-support pished piwiz python3-mypy python3-opengl
+  python3-pgzero python3-picamera2 python3-pygame python3-pyqt5 raindrop rasputin rc-gui realvnc-vnc-server rp-
+  bookshelf rpcc rpd-applications rpd-developer rpd-graphics rpd-preferences rpd-utilities rpd-wallpaper rpd-
+  wallpaper-trixie rpd-wayland-extras rpd-x-core rpd-x-extras rpicam-apps rpicam-apps-lite rpi-chromium-mods rpi-
+  connect rpi-firefox-mods rpi-imager rpinters rpi-usb-gadget rpi-userguide rp-prefapps scrot sense-hat
+  squeekboard strace thonny vlc vulkan-tools wayvnc xarchiver
+"
+SLIM_KEEP="
+  wlr-randr grim pipewire pipewire-pulse wireplumber alsa-utils libspa-0.2-bluetooth libnss-mdns libegl1 libegl-
+  mesa0 libgles2 libgbm1 libva2 libva-drm2 mesa-va-drivers libpulse0 libnotify4 libsecret-1-0 libxss1 libxtst6
+  xdg-utils xdg-user-dirs v4l-utils build-essential gcc g++ make git python3 python3-venv curl wget unzip rsync
+  polkitd dbus-user-session shared-mime-info adwaita-icon-theme cloud-init rpi-eeprom raspi-config ca-certificates
+  systemd-timesyncd labwc lightdm rpd-common rpd-wayland-core pcmanfm kanshi xwayland network-manager netplan.io
+  wpasupplicant avahi-daemon libgl1-mesa-dri
+"
+# The system or the kiosk would not work without these. Nothing is removed if apt wants to take one along
+SLIM_PROTECTED='^(systemd.*|udev|dbus.*|openssh-server|sudo|network-manager|netplan.*|wpasupplicant|firmware-brcm80211|bluez-firmware|linux-image.*|raspi-(firmware|config|utils.*)|raspberrypi-(sys-mods|net-mods)|initramfs-tools|labwc|lightdm|pi-greeter.*|rpd-(common|wayland-core)|kanshi|xwayland|libgl1-mesa-dri|mesa-libgallium|libgtk-3-0t64|libnss3|python3|avahi-daemon|build-essential|git)$'
+
+installed_of() { dpkg-query -W -f='${db:Status-Status} ${Package}\n' "$@" 2>/dev/null | awk '/^installed/{ print $2 }' | sort -u; }
+
+slim_down() {
+  local libs keep remove marks removed hit unit name
+  # shellcheck disable=SC2086
+  remove="$(installed_of $SLIM_REMOVE || true)"
+  if [[ -n "$remove" ]]; then
+    libs="$( (ldd "$INSTALL_DIR/$BINARY" "$INSTALL_DIR"/*.so* || true) 2>/dev/null | awk '/=> \//{ print $3 }' | sort -u \
+      | xargs -r -n1 readlink -f | sort -u | (xargs -r dpkg -S 2>/dev/null || true) | cut -d: -f1 | sort -u)"
+    # shellcheck disable=SC2086
+    keep="$(installed_of $libs $SLIM_KEEP 'fonts-*' || true)"
+    # First on a copy of the marks of apt, without changing anything
+    marks="$TMPDIR_WORK/extended_states"
+    cp /var/lib/apt/extended_states "$marks"
+    # shellcheck disable=SC2086
+    apt-mark -o Dir::State::extended_states="$marks" manual $keep >/dev/null
+    # shellcheck disable=SC2086
+    removed="$(apt-get -o Dir::State::extended_states="$marks" -s purge --autoremove $remove 2>/dev/null | awk '/^(Purg|Remv) /{ print $2 }' | sort -u)"
+    hit="$( (grep -E "$SLIM_PROTECTED" <<<"$removed"; comm -12 <(echo "$keep") <(echo "$removed")) | sort -u | tr '\n' ' ')"
+    if [[ -n "$hit" || -z "$removed" ]]; then
+      echo "WARNING: no packages removed, apt would also remove: ${hit:-(no answer from apt)}" >&2
+    else
+      echo "Removing $(wc -l <<<"$removed") packages that a kiosk does not need. This takes some minutes..."
+      sudo mkdir -p /var/lib/avakiosc-slim
+      echo "$removed" | sudo tee -a /var/lib/avakiosc-slim/removed-packages >/dev/null
+      # shellcheck disable=SC2086
+      sudo apt-mark manual $keep >/dev/null
+      # shellcheck disable=SC2086
+      if ! sudo env DEBIAN_FRONTEND=noninteractive apt-get purge -y --autoremove $remove </dev/null >"$TMPDIR_WORK/apt.log" 2>&1; then
+        tail -n 20 "$TMPDIR_WORK/apt.log" >&2
+        echo "WARNING: apt could not remove the packages" >&2
+      fi
+      sudo apt-get clean
+    fi
+  fi
+
+  for unit in NetworkManager-wait-online.service nfs-blkmap.service rpcbind.socket rpcbind.service nfs-client.target e2scrub_all.timer e2scrub_reap.service; do
+    if systemctl cat "$unit" >/dev/null 2>&1; then sudo systemctl disable --now "$unit" >/dev/null 2>&1 || true; fi
+  done
+  # It only sets the Pi up at the very first start
+  if [[ -d /etc/cloud ]]; then sudo touch /etc/cloud/cloud-init.disabled; fi
+  # In memory, because the SD card wears out
+  sudo mkdir -p /etc/systemd/journald.conf.d
+  printf '# AVAkiOSC: in memory, because the SD card wears out\n[Journal]\nStorage=volatile\nRuntimeMaxUse=32M\n' | sudo tee /etc/systemd/journald.conf.d/zz-avakiosc.conf >/dev/null
+
+  # Windows for passwords and permissions, which nobody can answer at a kiosk
+  mkdir -p "$HOME/.config/autostart" "$HOME/.config/systemd/user"
+  for name in gnome-keyring-pkcs11 gnome-keyring-secrets gnome-keyring-ssh lxpolkit polkit-mate-authentication-agent-1 pprompt; do
+    printf '[Desktop Entry]\nType=Application\nName=%s\nHidden=true\n' "$name" > "$HOME/.config/autostart/$name.desktop"
+  done
+  for unit in xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-wlr xdg-document-portal mpris-proxy; do
+    ln -sfn /dev/null "$HOME/.config/systemd/user/$unit.service"
+  done
+  echo "Slimmed down. Effective after the next restart."
+}
+
+if [[ "$SLIM" == "true" ]]; then slim_down; fi
 
 # ── Done ──────────────────────────────────────────────────────────────────────
 echo ""
