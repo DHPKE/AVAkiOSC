@@ -164,6 +164,7 @@ WebRTC has the shorter delay. HLS is some seconds behind, and also plays recordi
 - **Formats:** H.264 plays everywhere. H.265 depends on the computer and does not play in the Chromium of Debian. The sound of HLS can be AAC or Opus. Browsers have no AAC in WebRTC: such a stream needs Opus, or has no sound.
 - Browsers cannot play RTSP, SRT, RTMP or multicast. A server such as [MediaMTX](https://github.com/bluenviron/mediamtx) turns them into HLS and WebRTC.
 - **Linux kiosk:** with the WPE browser, which the installer chooses for weak hardware, only HLS plays, and without sound. The server of the stream has to allow other websites (CORS), as most streaming servers do. The desktop app has neither limit.
+- **Small ARM boards:** Chromium decodes the video without the help of the hardware there. A Tinker Board (RK3288) shows only about 27 to 38 of the 60 pictures per second of a 1080p60 stream. Use a stream with 1080p30 or 720p.
 
 ---
 
