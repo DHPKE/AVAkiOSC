@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AVAkiOSC · Test Mode</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#000;color:#fff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+  width:100vw;height:100vh;display:flex;flex-direction:column;align-items:center;
+  justify-content:center;overflow:hidden;user-select:none}
+.badge{position:fixed;top:4vh;right:4vw;background:#fbbf24;color:#000;
+  padding:.5em 1.4em;border-radius:2em;font-size:clamp(12px,1.2vw,18px);
+  font-weight:800;letter-spacing:.12em;text-transform:uppercase;
+  animation:pulse 1.8s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+.label{font-size:clamp(11px,1.1vw,16px);text-transform:uppercase;letter-spacing:.25em;
+  color:#34d399;margin-bottom:3vh}
+.name{font-size:clamp(40px,10vw,160px);font-weight:800;letter-spacing:-.02em;
+  color:#fff;margin-bottom:5vh;word-break:break-all;text-align:center;
+  line-height:1;padding:0 4vw}
+.ips{display:flex;flex-direction:column;align-items:center;gap:1vh}
+.ip{font-size:clamp(14px,2vw,32px);color:#9ca3af;font-family:monospace;letter-spacing:.05em}
+.clock{position:fixed;bottom:4vh;font-size:clamp(20px,4vw,64px);color:#34d399;
+  font-family:monospace;letter-spacing:.1em}
+.version{position:fixed;top:4vh;left:4vw;font-size:clamp(10px,.9vw,14px);
+  color:#6b7280;font-family:monospace}
+</style>
+</head>
+<body>
+<div class="badge">Test Mode</div>
+<div class="version">AVAkiOSC 0.3.0</div>
+<div class="label">Kiosk Name</div>
+<div class="name">__NAME__</div>
+<div class="ips">__ADDRESSES__</div>
+<div class="clock" id="clk"></div>
+<script>
+function tick(){
+  var n=new Date()
+  document.getElementById('clk').textContent=n.toTimeString().slice(0,8)
+  setTimeout(tick,1000-n.getMilliseconds())
+}
+tick()
+</script>
+</body>
+</html>

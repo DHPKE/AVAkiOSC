@@ -18,7 +18,7 @@ beforeEach(() => {
   fs.writeFileSync(log, '')
   fs.writeFileSync(script, `
     const fs = require('fs'), dir = ${JSON.stringify(dir)}
-    const end = require(${JSON.stringify(path.join(__dirname, '../electron/watchdog.js'))}).watch({ dir, command: process.execPath, args: [__filename], log () {}, times: ${JSON.stringify(TIMES)} })
+    const end = require(${JSON.stringify(path.join(__dirname, '../electron/watchdog.js'))}).watch({ dir, command: process.execPath, args: [__filename], log () {}, times: ${JSON.stringify(TIMES)}, hangs: () => !fs.existsSync(dir + '/rest') })
     fs.appendFileSync(dir + '/log', process.pid + ' ' + (process.env.AVAKIOSC_CRASHES || 0) + '\\n')
     setInterval(() => {
       let todo; try { todo = fs.readFileSync(dir + '/todo', 'utf8'); fs.rmSync(dir + '/todo') } catch { return }
@@ -82,4 +82,16 @@ test('does not start it again when it was closed on purpose', async () => {
   await until(() => !isRunning(), 'end')
   await sleep(1500)
   assert.equal(starts().length, 1)
+})
+
+test('while switched off, leaves one that hangs alone, and still starts it after a crash', async () => {
+  fs.writeFileSync(path.join(dir, 'rest'), '')
+  await until(() => starts().length === 1, 'start')
+  await sleep(700)
+  const [[pid]] = starts()
+  tell('hang')
+  await sleep(2500)
+  assert.equal(starts().length, 1)
+  process.kill(pid, 'SIGKILL') // a crash
+  await until(() => starts().length === 2, 'second start')
 })

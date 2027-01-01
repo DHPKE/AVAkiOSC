@@ -49,7 +49,8 @@ function killTree (child, signal = 'SIGTERM') {
 
 class AppManager extends EventEmitter {
   /**
-   * Emits 'started' (name) whenever the process of an app starts, and 'port' (old, new) when its page moves.
+   * Emits 'started' (name) whenever the process of an app starts, and 'port' (old, new) when its page moves. The item
+   * of list() has started_at, which changes with every start.
    * @param {{ dir: string, bundledNode?: string, isEnabled: () => boolean, getReservedPorts: () => number[], beat?: number, portGrace?: number }} options
    */
   constructor ({ dir, bundledNode, isEnabled, getReservedPorts, beat = BEAT, portGrace = PORT_GRACE }) {
@@ -75,7 +76,7 @@ class AppManager extends EventEmitter {
       const meta = this.readMeta(name)
       if (meta.installing || (meta.current && meta.newPort)) {
         Object.assign(meta, { installing: false, error: 'The installation was interrupted' })
-        if (meta.current) Object.assign(meta, { candidate: null, newPort: undefined }) // retry() needs them otherwise
+        if (meta.current) Object.assign(meta, { candidate: null, newPort: undefined, copied: undefined }) // retry() needs them otherwise
         try { this.writeMeta(name, meta) } catch (e) { console.error(`[apps] ${name}: ${e.message}`) } // the disk may be full
       }
       if (!meta.current && !meta.candidate) {
@@ -131,7 +132,7 @@ class AppManager extends EventEmitter {
   checkReady (name) {
     const meta = this.check(name)
     if (!this.mayRun(name)) throw new Error('Apps are switched off')
-    if (!meta.current) throw new Error(`${name} is not installed`)
+    if (!meta.current) throw new Error(meta.installing ? `${name} is still being installed` : `${name} is not installed`)
     if (!this.runtime) throw new Error('Node.js is not installed')
     return meta
   }
@@ -220,7 +221,7 @@ class AppManager extends EventEmitter {
     if (meta.installing) throw new Error(`${name} is still being installed`)
     const newPort = await this.pickPort(name, port, meta.port, spec.port)
     const old = meta.candidate
-    this.writeMeta(name, { ...meta, port: meta.current ? meta.port : newPort, newPort, candidate: id, error: null, uploaded: new Date().toISOString() })
+    this.writeMeta(name, { ...meta, port: meta.current ? meta.port : newPort, newPort, candidate: id, copied: undefined, error: null, uploaded: new Date().toISOString() })
     if (old) remove(path.join(this.versions, old))
     this.install(name)
     return { name, port: newPort, replaced: !!meta.current }
@@ -247,30 +248,30 @@ class AppManager extends EventEmitter {
     const work = path.join(this.versions, candidate)
     this.runTool(['install', work], work, { logFile: this.file(name, '.install.log'), onStart: (child) => this.installs.set(name, child) })
       .then(() => this.useCandidate(name, candidate))
-      .catch((e) => {
-        if (!fs.existsSync(this.file(name, '.json'))) return // deleted meanwhile
-        const { current } = this.readMeta(name)
-        if (current) {
-          remove(work) // first, because the disk may be full
-          this.changeMeta(name, { installing: false, candidate: null, newPort: undefined, error: `Update failed: ${e.message}. The previous version stays` })
-        } else {
-          this.changeMeta(name, { installing: false, error: e.message })
-        }
-      })
+      .catch((e) => this.installFailed(name, work, e))
       .catch((e) => console.error(`[apps] ${name}: ${e.message}`))
       .finally(() => this.installs.delete(name))
+  }
+
+  installFailed (name, work, error) {
+    if (!fs.existsSync(this.file(name, '.json'))) return remove(work) // deleted meanwhile
+    const { current } = this.readMeta(name)
+    if (!current) return this.changeMeta(name, { installing: false, error: error.message })
+    remove(work) // first, because the disk may be full
+    this.changeMeta(name, { installing: false, candidate: null, newPort: undefined, copied: undefined, error: `Update failed: ${error.message}. The previous version stays` })
   }
 
   /** Replaces the version in use by the installed candidate. Only throws an error while the old one is still in use. */
   async useCandidate (name, candidate) {
     if (!fs.existsSync(this.file(name, '.json'))) return // deleted meanwhile
-    const { current, port, newPort, autostart } = this.readMeta(name)
+    const { current, port, newPort, autostart, copied } = this.readMeta(name)
     const wasWanted = this.isWanted(name)
     await this.stop(name)
     if (!fs.existsSync(this.file(name, '.json'))) return // deleted while it stopped
     const startAgain = () => { if (this.mayRun(name) && (current ? wasWanted : autostart)) this.start(name) }
     try {
-      this.changeMeta(name, { installing: false, current: candidate, candidate: null, port: newPort, newPort: undefined, error: null })
+      if (copied) this.carryOver(current, candidate, copied)
+      this.changeMeta(name, { installing: false, current: candidate, candidate: null, port: newPort, newPort: undefined, copied: undefined, error: null })
     } catch (e) {
       if (current) startAgain()
       throw e
@@ -284,14 +285,57 @@ class AppManager extends EventEmitter {
     }
   }
 
-  /** Tries a failed first installation again, for example when the internet is back. */
-  retry (name) {
+  /**
+   * Installs an app again, also called retry. A version that works is copied and stays until that has worked, so
+   * without internet it is still there.
+   */
+  reinstall (name) {
     const meta = this.check(name)
     if (!this.mayRun(name)) throw new Error('Apps are switched off')
     if (!this.runtime) throw new Error('Node.js is not installed')
     if (meta.installing) throw new Error(`${name} is still being installed`)
-    if (!meta.candidate) throw new Error('There is nothing to install. Upload the app again')
-    this.install(name)
+    if (!meta.current) {
+      if (!meta.candidate) throw new Error('There is nothing to install. Upload the app again')
+      return this.install(name)
+    }
+    const id = crypto.randomBytes(6).toString('hex')
+    const copied = Date.now()
+    this.changeMeta(name, { installing: true, candidate: id, newPort: meta.port, copied, error: null })
+    const work = path.join(this.versions, id)
+    this.copyVersion(meta.current, id)
+      .then(() => {
+        const now = fs.existsSync(this.file(name, '.json')) && this.readMeta(name)
+        if (now && now.candidate === id) this.install(name)
+        else remove(work) // deleted meanwhile
+      })
+      .catch((e) => this.installFailed(name, work, e))
+      .catch((e) => console.error(`[apps] ${name}: ${e.message}`))
+  }
+
+  retry (name) { return this.reinstall(name) }
+
+  /** A version without the modules that npm gets again. */
+  async copyVersion (from, to) {
+    const source = path.join(this.versions, from)
+    const { warning, ...spec } = this.readSpec(from) // the installation finds it again if it still applies
+    const modules = spec.prebuilt ? null : path.join(source, 'app', 'node_modules')
+    await fs.promises.cp(path.join(source, 'app'), path.join(this.versions, to, 'app'), { recursive: true, verbatimSymlinks: true, filter: (file) => file !== modules })
+    writeFile(path.join(this.versions, to, 'spec.json'), JSON.stringify(spec, null, 2))
+  }
+
+  /** Files that the app has written while it was installed again, such as what the Studio changes in a project. */
+  carryOver (from, to, since, folder = '') {
+    const source = path.join(this.versions, from, 'app', folder)
+    for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
+      const file = path.join(folder, entry.name)
+      if (file === 'node_modules') continue
+      if (entry.isDirectory()) this.carryOver(from, to, since, file)
+      else if (entry.isFile() && fs.statSync(path.join(source, entry.name)).mtimeMs >= since) {
+        const target = path.join(this.versions, to, 'app', file)
+        fs.mkdirSync(path.dirname(target), { recursive: true })
+        fs.copyFileSync(path.join(source, entry.name), target)
+      }
+    }
   }
 
   async delete (name) {
@@ -368,7 +412,7 @@ class AppManager extends EventEmitter {
         setTimeout(() => finish(code, signal), 500) // another process may still have its output open
       })
     })
-    this.log(name, `── ${new Date().toLocaleString()} started ──\n`)
+    this.log(name, `── ${timestamp()} started ──\n`)
     // There are none when too many files are open. The error follows
     child.stdout?.on('data', (chunk) => this.log(name, chunk))
     child.stderr?.on('data', (chunk) => this.log(name, chunk))
@@ -421,7 +465,8 @@ class AppManager extends EventEmitter {
       entry.crashes++
     }
     const delay = isRequested ? 0 : Math.min(1000 * 2 ** entry.crashes, MAX_DELAY)
-    this.log(name, `── ended (${signal || `exit ${code}`}), starts again in ${delay / 1000} s ──\n`)
+    entry.isListening = undefined
+    this.log(name, `── ${timestamp()} ended (${signal || `exit ${code}`}), starts again in ${delay / 1000} s ──\n`)
     entry.timer = setTimeout(() => {
       try { this.spawn(name) } catch (e) { this.log(name, `${e.message}\n`) }
     }, delay)
@@ -526,31 +571,60 @@ class AppManager extends EventEmitter {
   // ── What the WebAdmin shows ──────────────────────────────────────────────
 
   getState (name) {
-    const { child, crashes = 0, isWanted, startsAgain } = this.processes.get(name) || {}
+    const { child, crashes = 0, isWanted, startsAgain, startedAt } = this.processes.get(name) || {}
     if (!isWanted) return startsAgain ? 'activating' : 'inactive'
-    const isStable = child && Date.now() - this.processes.get(name).startedAt > 10000
+    const isStable = child && Date.now() - startedAt > 10000
     if (crashes >= CRASHES && !isStable) return 'failed'
-    return child ? 'active' : 'activating'
+    if (child) return 'active'
+    return crashes ? 'restarting' : 'activating'
+  }
+
+  /** The port of an app that runs: true when it listens there. */
+  isListening (name, meta, state) {
+    const entry = this.processes.get(name)
+    if (state !== 'active' || !meta.port) return null
+    const { listening = [] } = readJson(this.file(name, '.run.json'), {})
+    if (listening.some((l) => l.port === meta.port)) return true
+    if (Date.now() - entry.startedAt < this.portGrace) return null // still starting
+    // The launcher does not see the ports of other processes, such as of a start script, so ask the port itself.
+    // The answer is there for the next list()
+    const socket = net.connect({ port: meta.port, host: 'localhost' })
+    socket.on('connect', () => { entry.isListening = true; socket.destroy() })
+    socket.on('error', () => { entry.isListening = false })
+    return entry.isListening ?? null
   }
 
   list () {
     return this.names().map((name) => {
       const meta = this.readMeta(name)
-      const spec = this.readSpec(meta.current || meta.candidate)
+      const version = meta.current || meta.candidate
+      const spec = this.readSpec(version)
       const url = this.getUrl(name) // may find out the port
       const { pagePort } = this.readMeta(name)
+      const state = this.getState(name)
+      const listening = pagePort ? false : this.isListening(name, meta, state)
+      const roomwire = spec.roomwire && this.describeRooms(name, meta)
+      const note = pagePort
+        ? `The app ignores PORT=${meta.port} and listens on ${pagePort}.`
+        : listening === false && `Nothing listens on port ${meta.port} (the app should use process.env.PORT).`
+      const { child, startedAt } = this.processes.get(name) || {}
       return {
         name,
+        title: (roomwire && roomwire.title) || name,
         kind: spec.kind,
-        roomwire: spec.roomwire && this.describeRooms(name, meta),
+        roomwire,
+        package: readJson(path.join(this.versions, `${version}`, 'app', 'package.json'), {}).name,
         version: spec.version,
         description: spec.description,
         port: meta.port,
+        page: meta.page || spec.page || '',
         autostart: meta.autostart !== false,
         status: meta.installing ? 'installing' : meta.current ? 'ready' : 'failed',
         error: meta.error,
-        state: this.getState(name),
-        note: [spec.warning, pagePort && `The app ignores PORT=${meta.port} and listens on ${pagePort}.`].filter(Boolean).join(' ') || null,
+        state,
+        started_at: child ? startedAt : null,
+        listening,
+        note: [spec.warning, note].filter(Boolean).join(' ') || null,
         url: meta.current ? url : null
       }
     })
@@ -597,6 +671,12 @@ class AppManager extends EventEmitter {
       console.error(`[apps] ${name}: ${e.message}`)
     }
   }
+}
+
+/** The same as the Debian kiosk writes into the logs. */
+function timestamp (date = new Date()) {
+  const two = (number) => String(number).padStart(2, '0')
+  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`
 }
 
 function toName (text) {

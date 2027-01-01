@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """AVAkiOSC WebAdmin - HTTP admin panel for the AVAkiOSC service"""
 
+import glob
 import hmac
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -20,6 +22,8 @@ from xml.sax.saxutils import escape
 import yaml
 from flask import Flask, Request, Response, jsonify, request
 from pythonosc.udp_client import SimpleUDPClient
+from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
+from werkzeug.serving import WSGIRequestHandler
 
 import nodeapps
 
@@ -29,8 +33,28 @@ NETWORK_TOOL = '/usr/local/sbin/avakiosc-network'
 # from setup-avakiosc.sh, for avahi-daemon; the service user may write into them
 MDNS_FILES = {'osc': '/etc/avahi/services/avakiosc-osc.service', 'http': '/etc/avahi/services/avakiosc-admin.service'}
 CONFIG_FILE = os.environ.get('AVAKIOSC_CONFIG', '/etc/avakiosc/config.yaml')
+STATE_FILE_NAME = 'avakiosc-state.json'   # the kiosk service writes there what is on the screen
+MAX_JSON_BYTES = 1024 * 1024
 MAX_PICTURE_BYTES = 20 * 1024 * 1024
 MAX_UPLOAD_BYTES = 1024 * 1024 * 1024  # Node.js app tarballs may ship node_modules
+MAX_SECONDS = 999999999
+
+# What the kiosk service does when a setting is missing in the file
+DEFAULTS = {
+    'start_mode': 'website', 'start_url': '', 'start_app': '', 'autostart': True, 'reset_time': 0,
+    'osc_bind': '0.0.0.0', 'osc_port': 9000, 'udp_text_bind': '0.0.0.0', 'udp_text_port': 9100,
+    'web_bind': '0.0.0.0', 'web_port': 8080, 'web_user': 'admin', 'debug_port': 9222, 'allowed_ips': [],
+    'browser_engine': 'chromium', 'display_server': 'x11', 'screen_rotation': 'normal', 'virtual_keyboard': True,
+    'screensaver_enabled': True, 'screensaver_timeout': 120, 'screensaver_interval': 60,
+    'hide_cursor': False, 'disable_touch': False, 'disable_keyboard': False, 'suppress_dialogs': True,
+    'test_mode': False, 'always_on_top': False, 'launch_at_login': True, 'watchdog': True, 'hardware_video': True,
+    'ntp_server': '', 'reload_schedules': [], 'node_apps_enabled': False,
+}
+SECRETS = ('web_pass', 'hmac_secret')
+
+ALWAYS_STARTS = 'This device always starts AVAkiOSC'
+ALWAYS_RUNS = 'This device always runs AVAkiOSC'
+NOT_WITH_THIS_BROWSER = 'Not available with the browser of this device'
 
 
 class UploadRequest(Request):
@@ -44,13 +68,102 @@ app.request_class = UploadRequest
 app.config['MAX_CONTENT_LENGTH'] = MAX_UPLOAD_BYTES
 
 
+def body_limit(path):
+    if path == '/api/apps':
+        return MAX_UPLOAD_BYTES
+    return MAX_PICTURE_BYTES if path.startswith('/api/screensaver/') else MAX_JSON_BYTES
+
+
+def too_large_text(path):
+    if path == '/api/apps':
+        return f'Upload too large (max {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)'
+    if path.startswith('/api/screensaver/'):
+        return f'The picture is too large, {MAX_PICTURE_BYTES // (1024 * 1024)} MB at most'
+    return 'The request is too long'
+
+
+class RequestHandler(WSGIRequestHandler):
+    """Refuses a body that is too large before it is sent or read. Werkzeug would read all of it first."""
+
+    def is_too_large(self):
+        length = self.headers.get('Content-Length', '')
+        return length.isdigit() and int(length) > body_limit(urlparse(self.path).path)
+
+    def handle_expect_100(self):
+        if self.is_too_large():
+            self.refuse()
+            return False
+        return super().handle_expect_100()
+
+    def run_wsgi(self):
+        if self.is_too_large():
+            return self.refuse()
+        return super().run_wsgi()
+
+    def refuse(self):
+        body = json.dumps({'error': too_large_text(urlparse(self.path).path)}).encode()
+        self.close_connection = True
+        self.send_response(413)
+        for name, value in (('Content-Type', 'application/json'), ('Content-Length', str(len(body))), ('Connection', 'close')):
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+        # a little of what is on the way already, so that the answer arrives and not only a broken connection
+        try:
+            self.connection.settimeout(0.5)
+            for _ in range(128):
+                if not self.rfile.read1(65536):
+                    break
+        except OSError:
+            pass
+
+
+_config_cache = (None, {})
+
+
 def read_config():
-    with open(CONFIG_FILE) as f:
-        return yaml.safe_load(f) or {}
+    """The settings as they are in the file. Read again only after it changed."""
+    global _config_cache
+    info = os.stat(CONFIG_FILE)
+    stamp = (CONFIG_FILE, info.st_mtime_ns, info.st_size, info.st_ino)
+    known, cfg = _config_cache
+    if known != stamp:
+        with open(CONFIG_FILE) as f:
+            cfg = yaml.safe_load(f) or {}
+        _config_cache = (stamp, cfg)
+    return dict(cfg)
 
 
 def change_config(changes):
     return nodeapps.change_config(CONFIG_FILE, changes)
+
+
+# The page asks every few seconds, on small computers: what seldom changes is only looked up now and then
+_cache = {}
+
+
+def cached(key, seconds, look):
+    at, value = _cache.get(key, (None, None))
+    if at is None or time.monotonic() - at >= seconds:
+        value = look()
+        _cache[key] = (time.monotonic(), value)
+    return value
+
+
+def short_hostname():
+    return socket.gethostname().split('.')[0]
+
+
+def settings(cfg):
+    """Every setting with the value that counts, without the secrets"""
+    result = {**DEFAULTS, **{key: value for key, value in cfg.items() if value is not None and key not in SECRETS}}
+    for key, default in DEFAULTS.items():
+        if isinstance(default, bool):
+            result[key] = bool(result[key])
+    result['launch_at_login'] = True   # the service is started with the device
+    result['mdns_name'] = cfg.get('mdns_name') or short_hostname()
+    result['allowed_ips'] = nodeapps.ip_list(result['allowed_ips'])
+    return result
 
 
 def send_osc(command, *args):
@@ -67,13 +180,41 @@ def restart_avakiosc_service():
     subprocess.run(['sudo', 'systemctl', 'restart', 'avakiosc.service'], check=False)
 
 
+def restart_apps():
+    """The apps that start with AVAkiOSC start anew with it, as in the desktop app"""
+    try:
+        restart_autostart = getattr(nodeapps, 'restart_autostart', None)
+        if restart_autostart:
+            return restart_autostart()
+        for entry in nodeapps.list_apps():
+            if entry['autostart'] and entry['status'] == 'ready':
+                try:
+                    nodeapps.restart(entry['name'])
+                except nodeapps.AppError as e:
+                    print(f"Restart {entry['name']}: {e}", flush=True)
+    except (nodeapps.AppError, OSError, subprocess.SubprocessError) as e:
+        print(f'Restart the apps: {e}', flush=True)
+
+
+def restart_all():
+    restart_apps()
+    restart_avakiosc_service()
+
+
 def run_root_tool(tool, *args):
     if not os.path.exists(tool):
-        raise nodeapps.AppError(f'Run setup-avakiosc.sh --update on the device first: it brings {os.path.basename(tool)}, which is needed for this')
-    r = subprocess.run(['sudo', '-n', tool, *args], capture_output=True, text=True, timeout=90)
+        raise nodeapps.AppError(missing_tool_text(tool))
+    try:
+        r = subprocess.run(['sudo', '-n', tool, *args], capture_output=True, text=True, timeout=90)
+    except subprocess.TimeoutExpired:
+        raise nodeapps.AppError(f'{os.path.basename(tool)} did not finish in time')
     if r.returncode:
         raise nodeapps.AppError((r.stderr or r.stdout).strip() or f'{os.path.basename(tool)} failed')
     return r.stdout
+
+
+def missing_tool_text(tool):
+    return f'Run setup-avakiosc.sh --update on the device first: it brings {os.path.basename(tool)}, which is needed for this'
 
 
 def run_ntp_tool(*args):
@@ -98,7 +239,7 @@ def mdns_service(kind, name, cfg):
 def announce(cfg):
     """Writes the name and ports for mDNS. avahi-daemon notices a changed file by itself."""
     for kind, path in MDNS_FILES.items():
-        text = mdns_service(kind, cfg.get('mdns_name') or socket.gethostname(), cfg)
+        text = mdns_service(kind, cfg.get('mdns_name') or short_hostname(), cfg)
         try:
             with open(path, 'r+') as f:
                 if f.read() != text:
@@ -134,9 +275,9 @@ def answer_watchdog(cfg):
 def is_clock_synchronized():
     try:
         out = subprocess.check_output(['timedatectl', 'show', '-p', 'NTPSynchronized', '--value'], text=True, timeout=3)
-        return out.strip() == 'yes'
     except (OSError, subprocess.SubprocessError):
         return None
+    return {'yes': True, 'no': False}.get(out.strip())
 
 
 def get_service_restarts():
@@ -148,28 +289,13 @@ def get_service_restarts():
         return None
 
 
-def get_shown_url(cfg):
-    """The page on the screen, None if it cannot be told"""
-    if is_wpe(cfg):
-        return None
-    try:
-        with urlopen(f"http://127.0.0.1:{int(cfg.get('debug_port', 9222))}/json", timeout=2) as r:
-            pages = [target.get('url', '') for target in json.load(r) if target.get('type') == 'page']
-    except (OSError, ValueError):
-        return None
-    if not pages:
-        return None
-    if re.match(r'file://[^?]*/player\.html\?', pages[0]):   # a stream
-        return unquote(pages[0].split('?', 1)[1])
-    return 'Test picture' if pages[0].startswith('data:') else pages[0]
-
-
 def get_ip_addresses():
+    """IPv4 only, as the desktop app: an IPv6 address would need brackets in every address made with it"""
     try:
-        out = subprocess.check_output(['hostname', '-I'], text=True, timeout=2).strip()
-        return out.split() if out else []
-    except Exception:
+        out = subprocess.check_output(['hostname', '-I'], text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
         return []
+    return [ip for ip in out.split() if re.fullmatch(r'(\d{1,3}\.){3}\d{1,3}', ip) and not ip.startswith('127.')]
 
 
 def is_wpe(cfg):
@@ -190,18 +316,74 @@ def has_keyboard(cfg):
     return has_x11(cfg) and shutil.which('onboard') is not None
 
 
+def can_block_input():
+    """The kiosk service blocks a device with its file 'inhibited', which Linux has since 5.11"""
+    devices = glob.glob('/sys/class/input/input*')
+    if devices:
+        return any(os.path.exists(os.path.join(device, 'inhibited')) for device in devices)
+    return tuple(int(number) for number in re.findall(r'\d+', os.uname().release)[:2]) >= (5, 11)
+
+
+def features(cfg):
+    """True, or why this device does not have it. The same names as in the desktop app."""
+    result = dict.fromkeys(('launch_at_login', 'quit', 'always_on_top', 'hide_cursor', 'disable_touch', 'disable_keyboard',
+                            'screensaver', 'rotation', 'keyboard', 'network', 'hardware_video', 'install_node'), True)
+    result.update(launch_at_login=ALWAYS_STARTS, quit=ALWAYS_RUNS)
+    if not has_x11(cfg):
+        result.update(always_on_top='There are no other windows on this device', keyboard=NOT_WITH_THIS_BROWSER)
+    elif not has_keyboard(cfg):
+        result['keyboard'] = 'Not installed, because no touchscreen was connected'
+    if is_wpe(cfg):
+        result['hide_cursor'] = NOT_WITH_THIS_BROWSER
+    if not can_block_input():
+        result.update(dict.fromkeys(('disable_touch', 'disable_keyboard'), 'The system of this device is too old for this'))
+    if not (has_x11(cfg) and nodeapps.has_video_decoder()):
+        result['hardware_video'] = 'The browser decides this by itself here'
+    if not os.path.exists(NETWORK_TOOL):
+        result['network'] = missing_tool_text(NETWORK_TOOL)
+    if not re.match(r'x86_64|amd64|aarch64|arm64|armv7', os.uname().machine):   # see install-node.sh
+        result['install_node'] = 'Node.js is not available for the processor of this device'
+    return result
+
+
+# Settings that switch a feature on
+FEATURE_OF = {'hide_cursor': 'hide_cursor', 'disable_touch': 'disable_touch', 'disable_keyboard': 'disable_keyboard',
+              'always_on_top': 'always_on_top', 'hardware_video': 'hardware_video', 'screensaver_enabled': 'screensaver'}
+
+
+def check_available(cfg, key, value):
+    """Refuses to switch on what this device does not have. What is on already may be sent again."""
+    if key == 'launch_at_login' and not value:
+        raise nodeapps.AppError(ALWAYS_STARTS)
+    if value and key in FEATURE_OF and not settings(cfg)[key]:
+        reason = features(cfg)[FEATURE_OF[key]]
+        if reason is not True:
+            raise nodeapps.AppError(reason)
+
+
+def running_commands():
+    """The command lines of all programs, without starting one to look for them"""
+    for path in glob.glob('/proc/[0-9]*/cmdline'):
+        try:
+            with open(path, 'rb') as f:
+                yield f.read().split(b'\0')
+        except OSError:
+            pass   # ended just now
+
+
+def is_running(program):
+    return any(os.path.basename(command[0]) == program.encode() for command in running_commands())
+
+
 def is_video_decoder_used():
     """Whether the browser was started with it. The kiosk service leaves it out when it crashed."""
-    return subprocess.run(['pgrep', '-f', '--', '--enable-features=[^ ]*AcceleratedVideoDecoder,PreferV4L2'], stdout=subprocess.DEVNULL).returncode == 0
+    pattern = re.compile(rb'--enable-features=[^ ]*AcceleratedVideoDecoder,PreferV4L2')
+    return any(pattern.match(part) for command in running_commands() for part in command)
 
 
 def is_chrome_active(cfg):
     if is_wpe(cfg):
-        try:
-            subprocess.check_output(['pgrep', '-x', 'cog'], timeout=2)
-            return True
-        except Exception:
-            return False
+        return is_running('cog')
     try:
         with socket.create_connection(('127.0.0.1', cfg.get('debug_port', 9222)), timeout=0.3):
             return True
@@ -209,7 +391,115 @@ def is_chrome_active(cfg):
         return False
 
 
+def devtools(cfg, what):
+    with urlopen(f"http://127.0.0.1:{int(cfg.get('debug_port', 9222))}/json{what}", timeout=2) as r:
+        return json.load(r)
+
+
+def read_service_state():
+    """{url, screen} as the kiosk service wrote it, None without the file"""
+    run = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'   # avakiosc.py has the same expression
+    try:
+        with open(os.path.join(run if os.path.isdir(run) else os.path.expanduser('~/.cache'), STATE_FILE_NAME), encoding='utf-8') as f:
+            found = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return found if isinstance(found, dict) and 'screen' in found else None
+
+
+def typed_address(url):
+    """The address as a person would type it: of a stream not that of the player, and never the test picture"""
+    if not isinstance(url, str) or not url or url.startswith('data:'):
+        return None
+    if re.match(r'(file://|http://127\.0\.0\.1:\d+/)[^?]*player\.html\?', url):
+        return unquote(url.split('?', 1)[1])
+    return url
+
+
+def look_at_browser(cfg):
+    """(url, screen) from the browser itself, for a kiosk service that does not write them down"""
+    if is_wpe(cfg):
+        return None, 'test' if cfg.get('test_mode') else 'page'
+    try:
+        pages = [target.get('url', '') for target in devtools(cfg, '') if target.get('type') == 'page']
+    except (OSError, ValueError):
+        return None, None
+    if not pages:
+        return None, None
+    if pages[0].startswith('data:'):
+        return None, 'test'
+    if pages[0] == 'about:blank':
+        return pages[0], 'black'
+    if re.match(r'file://[^?]*/screensaver\.html', pages[0]):
+        return home_address(cfg), 'screensaver'
+    return typed_address(pages[0]), 'page'
+
+
+def shown(cfg):
+    state = read_service_state()
+    if state is None:
+        return look_at_browser(cfg)
+    return typed_address(state.get('url')), state.get('screen')
+
+
+def home_address(cfg):
+    """For an app it takes several systemctl calls"""
+    key = ('home', cfg.get('start_mode'), cfg.get('start_app'), cfg.get('start_url'))
+    return cached(key, 10, lambda: nodeapps.home_url(cfg))
+
+
+def browser_program(cfg):
+    try:
+        return shlex.split(cfg.get('chrome_cmd_template') or 'chromium')[0]
+    except (ValueError, IndexError):
+        return 'chromium'
+
+
+_browser_names = {}
+
+
+def browser_name(cfg):
+    """Such as 'Chromium 148'. Looked up once, and again after an update of the browser."""
+    program = 'cog' if is_wpe(cfg) else browser_program(cfg)
+    files = []
+    # the program is often only a script
+    for path in (shutil.which(program), '/usr/lib/chromium/chromium', '/usr/lib/chromium-browser/chromium-browser'):
+        try:
+            files.append(os.stat(path).st_mtime_ns if path else 0)
+        except OSError:
+            files.append(0)
+    key = (program, *files)
+    if key not in _browser_names:
+        name = 'WPE WebKit' if is_wpe(cfg) else 'Google Chrome' if 'google-chrome' in program else 'Chromium'
+        version = read_browser_version(cfg, program)
+        if not version:
+            return name
+        _browser_names[key] = f'{name} {version}'
+    return _browser_names[key]
+
+
+def read_browser_version(cfg, program):
+    if not is_wpe(cfg):
+        try:
+            return re.search(r'/(\d+)', devtools(cfg, '/version')['Browser'])[1]   # without starting a program
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    # a program that does not tell it is not asked again with every request
+    return cached(('version', program), 600, lambda: program_version(program, is_wpe(cfg)))
+
+
+def program_version(program, is_cog):
+    try:
+        out = subprocess.run([program, '--version'], capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r'WPE\D*?(\d+\.\d+)' if is_cog else r'(\d+)\.\d+\.\d+', out)
+    return found[1] if found else None
+
+
 VALID_ROTATIONS = {'normal', 'left', 'right', 'inverted'}
+# wlr-randr counts counter-clockwise, like "left" of xrandr. The same as in avakiosc.py
+WAYLAND_ROTATION = {'normal': 'normal', 'left': '90', 'inverted': '180', 'right': '270'}
 
 
 def get_xrandr_output(option='--query'):
@@ -231,12 +521,22 @@ def apply_rotation(rotation):
     nodeapps.apply_touch_rotation(rotation)
 
 
+def apply_wayland_rotation(cfg, rotation):
+    """On Cage, in the Wayland session of the kiosk user. The touch input follows the output."""
+    env = os.environ.copy()
+    env['XDG_RUNTIME_DIR'] = env.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+    env['WAYLAND_DISPLAY'] = cfg.get('wayland_display') or 'wayland-0'
+    env.pop('DISPLAY', None)
+    listing = subprocess.check_output(['wlr-randr'], env=env, text=True, timeout=5)
+    outputs = [line.split()[0] for line in listing.splitlines() if line and not line[0].isspace()]
+    if not outputs:
+        raise RuntimeError('No connected display output found')
+    for output in outputs:
+        subprocess.run(['wlr-randr', '--output', output, '--transform', WAYLAND_ROTATION[rotation]], env=env, check=True, timeout=5)
+
+
 def is_onboard_running():
-    try:
-        subprocess.check_output(['pgrep', '-x', 'onboard'], timeout=2)
-        return True
-    except Exception:
-        return False
+    return is_running('onboard')
 
 
 def start_onboard():
@@ -264,6 +564,12 @@ def same_secret(given, expected):
     return hmac.compare_digest(str(given).encode(), str(expected).encode())
 
 
+def login(cfg):
+    """A settings file without them has the login of the desktop app. An empty file lets nobody in."""
+    return tuple(cfg.get(key) if cfg.get(key) is not None or not cfg else default
+                 for key, default in (('web_user', 'admin'), ('web_pass', 'changeme')))
+
+
 @app.before_request
 def refuse_other_sites():
     """A browser sends the saved login along with requests of other pages too: those may not change anything"""
@@ -271,21 +577,54 @@ def refuse_other_sites():
     if request.method not in ('GET', 'HEAD', 'OPTIONS') and origin is not None \
             and urlparse(origin).netloc != request.host:
         return jsonify({'error': 'Request from another site refused'}), 403
+    if (request.content_length or 0) > body_limit(request.path):
+        raise RequestEntityTooLarge()
+
+
+@app.after_request
+def forget_what_may_have_changed(response):
+    if request.method != 'GET':
+        _cache.clear()
+    return response
 
 
 def require_auth(handler):
     @wraps(handler)
     def wrapped(*args, **kwargs):
-        cfg = read_config()
+        user, password = login(read_config())
         auth = request.authorization
-        if not auth or not same_secret(auth.username, cfg.get('web_user')) \
-                or not same_secret(auth.password, cfg.get('web_pass')):
-            return Response(
-                'Unauthorized', 401,
-                {'WWW-Authenticate': 'Basic realm="AVAkiOSC Admin"'}
-            )
+        if not auth or not same_secret(auth.username, user) or not same_secret(auth.password, password):
+            answer = jsonify({'error': 'Wrong user name or password'}) if request.path.startswith('/api/') else Response('Unauthorized')
+            answer.status_code = 401
+            answer.headers['WWW-Authenticate'] = 'Basic realm="AVAkiOSC Admin"'
+            return answer
         return handler(*args, **kwargs)
     return wrapped
+
+
+def read_body(limit):
+    """The body, also of a request that does not say how long it is"""
+    chunks, size = [], 0
+    while size <= limit:
+        chunk = request.stream.read(min(65536, limit + 1 - size))
+        if not chunk:
+            return b''.join(chunks)
+        chunks.append(chunk)
+        size += len(chunk)
+    raise RequestEntityTooLarge()
+
+
+def json_body(is_optional=False):
+    data = read_body(MAX_JSON_BYTES)
+    if is_optional and not data.strip():
+        return {}
+    try:
+        body = json.loads(data)
+    except (ValueError, RecursionError):
+        raise nodeapps.AppError('The request is not valid JSON')
+    if not isinstance(body, dict):
+        raise nodeapps.AppError('The request must be a JSON object')
+    return body
 
 
 PAGE_TEMPLATE = """<!DOCTYPE html>
@@ -1786,7 +2125,6 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 </html>
 """
 
-
 @app.route('/')
 @require_auth
 def index():
@@ -1797,84 +2135,148 @@ def index():
 @require_auth
 def status():
     cfg = read_config()
-    safe = {k: v for k, v in cfg.items() if k not in ('web_pass', 'hmac_secret')}
-    safe['needs_signature'] = bool(cfg.get('hmac_secret'))
-    safe['hostname'] = socket.gethostname()
-    safe['ip_addresses'] = get_ip_addresses()
-    safe['active'] = is_chrome_active(cfg)
-    safe['home'] = nodeapps.home_url(cfg)
-    safe['url'] = get_shown_url(cfg) if safe['active'] else None
-    safe['restarts'] = get_service_restarts()
-    safe['mdns'] = is_announced()
-    safe['mdns_name'] = cfg.get('mdns_name') or safe['hostname']
-    safe['watchdog'] = cfg.get('watchdog', True)
-    safe['can_be_on_top'] = has_x11(cfg)
-    safe['has_video_decoder'] = has_x11(cfg) and nodeapps.has_video_decoder()
-    if safe['has_video_decoder']:
-        safe['hardware_video'] = cfg.get('hardware_video', True)
-        safe['hardware_video_active'] = is_video_decoder_used()
-        safe['has_video_helper'] = os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'video-decoder.so'))
-    safe['clock_synchronized'] = is_clock_synchronized()
-    return jsonify(safe)
+    result = settings(cfg)
+    active = is_chrome_active(cfg)
+    url, screen = shown(cfg) if active else (None, None)
+    available = features(cfg)
+    has_decoder = available['hardware_video'] is True
+    restarts = cached('restarts', 30, get_service_restarts)
+    result.update(
+        version=nodeapps.VERSION,
+        platform='kiosk',
+        browser=browser_name(cfg),
+        active=active,
+        url=url,
+        screen=screen,
+        home=home_address(cfg) or None,
+        reset_interval=result['reset_time'],
+        mdns=is_announced(),
+        hostname=short_hostname(),
+        ip_addresses=cached('ip_addresses', 10, get_ip_addresses),
+        needs_signature=bool(cfg.get('hmac_secret')),
+        crashes=restarts,
+        restarts=restarts,
+        clock_synchronized=cached('clock', 30, is_clock_synchronized),
+        hardware_video_active=bool(has_decoder and active and cached('video', 10, is_video_decoder_used)),
+        features=available,
+        # read by the page
+        can_be_on_top=has_x11(cfg),
+        has_video_decoder=has_decoder,
+    )
+    if has_decoder:
+        result['has_video_helper'] = os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'video-decoder.so'))
+    return jsonify(result)
+
+
+# Commands that the kiosk service carries out, without anything to check
+PLAIN_COMMANDS = ('home', 'stop', 'reload', 'clear', 'status')
+ADDRESS_COMMANDS = ('goto', 'start', 'restart')
+INPUT_OPTIONS = ('hide_cursor', 'disable_touch', 'disable_keyboard')
+SWITCHES = (*INPUT_OPTIONS, 'test_mode', 'always_on_top', 'hardware_video')
 
 
 @app.route('/api/command', methods=['POST'])
 @require_auth
 def command():
-    body = request.get_json(force=True, silent=True) or {}
+    body = json_body()
     cmd = body.get('cmd')
     if not isinstance(cmd, str):
-        return jsonify({'error': 'cmd must be a string'}), 400
-    params = body.get('params') or {}
-    # Not through the kiosk service: it may hang, and would not say whether this worked
-    if cmd == 'restart_app':
-        restart_avakiosc_service()
+        raise nodeapps.AppError('cmd must be a string')
+    params = body.get('params')
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        raise nodeapps.AppError('params must be an object')
+    args = []
+    if cmd == 'quit_app':
+        raise nodeapps.AppError(ALWAYS_RUNS)
+    elif cmd == 'launch_at_login':
+        check_available(read_config(), cmd, nodeapps.is_on(params.get('value')))
         return jsonify({'ok': True})
-    if cmd == 'sync_ntp':
+    # Not through the kiosk service: it may hang, and would not say whether this worked
+    elif cmd == 'watchdog':
+        change_config({'watchdog': nodeapps.is_on(params.get('value'))})
+        cmd = 'reload_config'
+    elif cmd == 'restart_app':
+        # stopping an app can take a while, and the answer must not wait for that
+        threading.Thread(target=restart_all, daemon=True).start()
+        return jsonify({'ok': True})
+    elif cmd == 'sync_ntp':
         run_ntp_tool('sync')
         return jsonify({'ok': True})
-    check_address(params.get('url'))
-    args = [params['url']] if cmd in ('start', 'restart', 'goto') and params.get('url') else []
-    if cmd in SWITCHES and 'value' in params:
-        args = [str(params['value'])]
-    if cmd == 'app':
-        nodeapps.url(str(params.get('name') or ''))  # refuses an app that is not there, or has no page
-        args = [str(params['name'])]
-    if cmd == 'set_reset_time':
+    elif cmd in ADDRESS_COMMANDS:
+        if params.get('url') not in (None, ''):
+            args = [nodeapps.check_url(params['url'])]
+    elif cmd == 'app':
+        name = str(params.get('name') or '')
+        if not name:
+            raise nodeapps.AppError('app needs the name of an app')
+        nodeapps.url(name)  # refuses an app that is not there, or has no page
+        args = [name]
+    elif cmd == 'set_reset_time':
         if not re.fullmatch(r'\d{1,9}', str(params.get('seconds'))):
-            return jsonify({'error': 'set_reset_time needs a number of seconds'}), 400
+            raise nodeapps.AppError('set_reset_time needs a number of seconds')
         args = [int(params['seconds'])]
+    elif cmd in SWITCHES:
+        value = nodeapps.is_on(params.get('value'))
+        check_available(read_config(), cmd, value)
+        args = [int(value)]
+    elif cmd not in PLAIN_COMMANDS:
+        raise nodeapps.AppError(f'Unknown command: {cmd}')
     send_osc(cmd, *args)
     return jsonify({'ok': True})
 
 
-def check_address(url):
-    """People try the address that they use in other players"""
-    scheme = re.match(r'(rtsps?|rtmps?|srt|udp|rtp|mms)://', str(url or '').strip(), re.I)
-    if scheme:
-        raise nodeapps.AppError(f'A browser cannot play {scheme[1].upper()}. Use the HLS (….m3u8) or WebRTC (…/whep) address of the stream')
+HOME_KEYS = ('start_mode', 'start_url', 'start_app', 'start_page')
 
 
-def set_home(cfg, body, force=False):
-    """Returns the settings for what loads at the start. An app has to have a page, and starts at boot from now on.
-    The one that loaded there before no longer does, unless the address of the website is its page."""
-    home = {key: body.get(key, cfg.get(key, default))
-            for key, default in (('start_mode', 'website'), ('start_app', ''), ('start_url', ''))}
+def loads_new_app(cfg, home, body, force):
+    return home['start_mode'] == 'app' and (force or 'start_page' in body
+                                            or any(home[key] != cfg.get(key) for key in ('start_mode', 'start_app')))
+
+
+def check_page(name, new_page):
+    """Refuses an app that is not there, or has no page with this one. Changes nothing."""
+    old_page = nodeapps.page(name)
+    try:
+        if new_page is not None:
+            nodeapps.set_page(name, new_page)
+        nodeapps.url(name)
+    except nodeapps.AppError as e:
+        if 'has no page' in str(e):
+            raise nodeapps.AppError(f'{name} has no page. Enter one, such as /dashboard')
+        raise
+    finally:
+        if new_page is not None:
+            nodeapps.set_page(name, old_page)
+
+
+def check_home(cfg, body, force=False):
+    """The settings for what loads at the start, without changing anything yet"""
+    for key in HOME_KEYS:
+        if key in body and not isinstance(body[key], str):
+            raise nodeapps.AppError(f'{key} must be text')
+    home = {key: body.get(key, cfg.get(key, DEFAULTS[key])) for key in ('start_mode', 'start_app')}
+    home['start_url'] = cfg.get('start_url', DEFAULTS['start_url'])
     if home['start_mode'] not in ('website', 'app'):
         raise nodeapps.AppError('start_mode must be website or app')
-    if home['start_mode'] == 'website':
-        check_address(home['start_url'])
-    changed = force or any(home[key] != cfg.get(key) for key in ('start_mode', 'start_app'))
-    if home['start_mode'] == 'app' and (changed or 'start_page' in body):
+    # The form also sends the address while an app is chosen, and it may be empty then
+    if 'start_url' in body and (home['start_mode'] == 'website' or body['start_url'].strip()):
+        home['start_url'] = nodeapps.check_url(body['start_url'])
+    if loads_new_app(cfg, home, body, force):
+        if not home['start_app']:
+            raise nodeapps.AppError('Choose an app')
+        check_page(home['start_app'], body.get('start_page'))
+    return home
+
+
+def apply_home(cfg, home, body, force=False):
+    """An app that loads at the start starts at boot from now on. The one that loaded there before no longer
+    does, unless the address of the website is its page."""
+    if loads_new_app(cfg, home, body, force):
         name = home['start_app']
-        old_page = nodeapps.page(name)
         if 'start_page' in body:
             nodeapps.set_page(name, body['start_page'])
-        try:
-            nodeapps.url(name)  # refuses an app without a page
-        except nodeapps.AppError:
-            nodeapps.set_page(name, old_page)
-            raise
         nodeapps.set_autostart(name, True)
         if nodeapps.may_run(name):
             try:
@@ -1885,6 +2287,11 @@ def set_home(cfg, body, force=False):
     after = home['start_app'] if home['start_mode'] == 'app' else nodeapps.find(home['start_url'])
     if before and before != after and nodeapps.exists(before):
         nodeapps.set_autostart(before, False)
+
+
+def set_home(cfg, body, force=False):
+    home = check_home(cfg, body, force)
+    apply_home(cfg, home, body, force)
     return home
 
 
@@ -1903,52 +2310,101 @@ def check_schedules(entries):
         if not isinstance(time, str) or not re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d', time):
             raise nodeapps.AppError('Every schedule needs a time such as 08:00')
         days = entry.get('days') or []
-        if entry.get('type', 'daily') not in ('daily', 'weekly') or not all(type(day) is int and 0 <= day <= 6 for day in days):
+        if entry.get('type', 'daily') not in ('daily', 'weekly') or not isinstance(days, list) \
+                or not all(type(day) is int and 0 <= day <= 6 for day in days):
             raise nodeapps.AppError('A schedule is daily, or weekly with days from 0 (Sunday) to 6')
         clean.append({'enabled': bool(entry.get('enabled')), 'time': time, 'type': entry.get('type', 'daily'), 'days': sorted(set(days))})
     return clean
 
 
-# Changes of these need a restart of the kiosk; the times and the time server do not
-RESTART_KEYS = ('start_mode', 'start_url', 'start_app', 'start_page', 'reset_time', 'screensaver_enabled', 'screensaver_timeout', 'screensaver_interval')
+def config_view(cfg):
+    """What GET /api/config answers"""
+    result = settings(cfg)
+    result['start_page'] = ''
+    if result['start_app']:
+        try:
+            result['start_page'] = nodeapps.page(result['start_app'])
+        except nodeapps.AppError:
+            pass  # the app was deleted
+    return result
+
+
+CONFIG_SWITCHES = (*SWITCHES, 'launch_at_login', 'watchdog', 'screensaver_enabled')
+CONFIG_NUMBERS = {'reset_time': 0, 'screensaver_timeout': 10, 'screensaver_interval': 5}   # with the smallest
+CONFIG_KEYS = (*HOME_KEYS, *CONFIG_SWITCHES, *CONFIG_NUMBERS, 'mdns_name', 'ntp_server', 'reload_schedules')
+
+
+def check_config(cfg, body):
+    """The settings to save from a request, apart from what loads at the start. Refuses all for one wrong one."""
+    changes = {}
+    known = config_view(cfg)
+    for key, value in body.items():
+        if key in CONFIG_KEYS or (key in known and known[key] == value):   # what GET answered may come back
+            continue
+        if key == 'kiosk':   # a setting of the desktop app
+            if value is not True:
+                raise nodeapps.AppError(ALWAYS_RUNS)
+            continue
+        raise nodeapps.AppError(f'{key} cannot be changed here' if key in known else f'Unknown setting: {key}')
+    for key in CONFIG_SWITCHES:
+        if key in body:
+            if not isinstance(body[key], bool):
+                raise nodeapps.AppError(f'{key} must be true or false')
+            check_available(cfg, key, body[key])
+            if key != 'launch_at_login':   # always on, nothing to save
+                changes[key] = body[key]
+    for key, minimum in CONFIG_NUMBERS.items():
+        if key in body:
+            if type(body[key]) is not int or not minimum <= body[key] <= MAX_SECONDS:
+                raise nodeapps.AppError(f'{key} must be a whole number of at least {minimum}')
+            changes[key] = body[key]
+    if 'mdns_name' in body:
+        name = body['mdns_name']
+        if not isinstance(name, str) or len(name.strip().encode('utf-8', 'replace')) > 40 or not name.strip().isprintable():
+            raise nodeapps.AppError('The name is too long, or has characters that cannot be shown')   # 63 bytes with the text around it
+        if name.strip() != known['mdns_name']:
+            changes['mdns_name'] = name.strip()
+    if 'reload_schedules' in body:
+        changes['reload_schedules'] = check_schedules(body['reload_schedules'])
+    if 'ntp_server' in body:
+        server = body['ntp_server'].strip() if isinstance(body['ntp_server'], str) else None
+        if server is None or (server and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.:-]{0,252}', server)):
+            raise nodeapps.AppError('The time server must be a name or an IP address')
+        if server != (cfg.get('ntp_server') or ''):
+            changes['ntp_server'] = server
+    return changes
+
+
+@app.route('/api/config', methods=['GET'])
+@require_auth
+def get_config():
+    return jsonify(config_view(read_config()))
 
 
 @app.route('/api/config', methods=['POST'])
 @require_auth
 def update_config():
-    body = request.get_json(force=True, silent=True) or {}
-    for key, minimum in (('reset_time', 0), ('screensaver_timeout', 10), ('screensaver_interval', 5)):
-        if key in body and (type(body[key]) is not int or body[key] < minimum):
-            return jsonify({'error': f'{key} must be a whole number of at least {minimum}'}), 400
-    if not isinstance(body.get('screensaver_enabled', True), bool):
-        return jsonify({'error': 'screensaver_enabled must be a boolean'}), 400
-    if not isinstance(body.get('watchdog', True), bool):
-        return jsonify({'error': 'watchdog must be a boolean'}), 400
+    """Saves, and tells the kiosk service, which applies it without a restart"""
+    body = json_body()
     cfg = read_config()
-    changes = {key: body[key] for key in ('reset_time', 'screensaver_enabled', 'screensaver_timeout', 'screensaver_interval') if key in body}
-    if 'watchdog' in body:
-        changes['watchdog'] = body['watchdog']
+    changes = check_config(cfg, body)
+    has_home = any(key in body for key in HOME_KEYS)
+    home = check_home(cfg, body) if has_home else None
+    old_home = nodeapps.home_url(cfg) if has_home else None
+    if 'ntp_server' in changes:
+        run_ntp_tool('set', changes['ntp_server'])   # before anything else changes, because it can fail
+    if has_home:
+        apply_home(cfg, home, body)
+        changes.update(home)
+    saved = change_config(changes) if changes else cfg
     if 'mdns_name' in body:
-        name = str(body['mdns_name'] or '').strip()
-        if len(name.encode()) > 40 or not name.isprintable():   # 63 bytes with the text around it
-            return jsonify({'error': 'The name is too long, or has characters that cannot be shown'}), 400
-        changes['mdns_name'] = name
-    if 'reload_schedules' in body:
-        changes['reload_schedules'] = check_schedules(body['reload_schedules'])
-    if 'ntp_server' in body and str(body['ntp_server'] or '').strip() != (cfg.get('ntp_server') or ''):
-        server = str(body['ntp_server'] or '').strip()
-        if server and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.:-]{0,252}', server):
-            return jsonify({'error': 'The time server must be a name or an IP address'}), 400
-        run_ntp_tool('set', server)
-        changes['ntp_server'] = server
-    needs_restart = any(key in body for key in RESTART_KEYS)
-    if needs_restart:
-        changes.update(set_home(cfg, body))
-    cfg = change_config(changes)
-    if 'mdns_name' in body:
-        announce(cfg)
-    if needs_restart:
-        restart_avakiosc_service()
+        announce(saved)
+    if 'test_mode' in changes and changes['test_mode'] != bool(cfg.get('test_mode')):
+        send_osc('test_mode', int(changes['test_mode']))
+    if changes:
+        send_osc('reload_config')
+    if has_home and not saved.get('test_mode') and nodeapps.home_url(saved) != old_home:
+        send_osc('home')
     return jsonify({'ok': True})
 
 
@@ -1962,9 +2418,9 @@ def get_network():
 @require_auth
 def try_network():
     """Only a trial: without /api/network/keep the settings from before come back"""
-    body = request.get_json(force=True, silent=True) or {}
+    body = json_body()
     text = lambda key: str(body.get(key) or '').strip()
-    args = [text('device'), text('mode')]
+    args = [text('device') or text('connection'), text('mode')]
     if args[1] == 'manual':
         args += [f"{text('address')}/{text('prefix') or 24}", text('gateway'), text('dns')]
     return jsonify(json.loads(run_root_tool(NETWORK_TOOL, 'try', *args)))
@@ -1980,9 +2436,7 @@ def end_network_trial(action):
 # Files of their own, which the kiosk service looks at while it shows them: no restart needed
 
 def save_picture(path):
-    if (request.content_length or 0) > MAX_PICTURE_BYTES:
-        raise nodeapps.AppError('The picture is too large, 20 MB at most')
-    data = request.get_data()
+    data = read_body(MAX_PICTURE_BYTES)
     if not nodeapps.picture_type(data):
         raise nodeapps.AppError('Only PNG, JPEG and WebP pictures')
     os.makedirs(nodeapps.SCREENSAVER_DIR, exist_ok=True)
@@ -2066,16 +2520,23 @@ def get_screen():
 @app.route('/api/screen', methods=['POST'])
 @require_auth
 def set_screen():
-    body = request.get_json(force=True, silent=True) or {}
-    rotation = body.get('rotation')
-    if rotation not in VALID_ROTATIONS:
-        return jsonify({'error': f'rotation must be one of {sorted(VALID_ROTATIONS)}'}), 400
+    rotation = json_body().get('rotation')
+    if not isinstance(rotation, str) or rotation not in VALID_ROTATIONS:
+        raise nodeapps.AppError(f'rotation must be one of {sorted(VALID_ROTATIONS)}')
     cfg = read_config()
     change_config({'screen_rotation': rotation})
-    if not has_x11(cfg):
-        # WPE and Cage get the rotation when the browser is launched: restart it
-        restart_avakiosc_service()
+    send_osc('reload_config')   # for the next start of the browser
+    if is_wpe(cfg):
+        send_osc('restart')     # cog only turns when it starts
         return jsonify({'ok': True, 'warning': 'Rotation saved, restarting the browser'})
+    if is_wayland(cfg):
+        try:
+            apply_wayland_rotation(cfg, rotation)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            print(f'Screen rotation: {e}', flush=True)
+            restart_avakiosc_service()
+            return jsonify({'ok': True, 'warning': 'Rotation saved, restarting the browser'})
+        return jsonify({'ok': True})
     try:
         apply_rotation(rotation)
     except Exception as e:
@@ -2083,18 +2544,17 @@ def set_screen():
     return jsonify({'ok': True})
 
 
-INPUT_OPTIONS = ('hide_cursor', 'disable_touch', 'disable_keyboard')
-SWITCHES = (*INPUT_OPTIONS, 'test_mode', 'always_on_top', 'hardware_video')
-
-
 @app.route('/api/input', methods=['POST'])
 @require_auth
 def set_input():
     """Mouse pointer, touch and keyboard of the kiosk: saved, and applied without a restart"""
-    body = request.get_json(force=True, silent=True) or {}
+    body = json_body()
     changes = {key: body[key] for key in INPUT_OPTIONS if key in body}
     if not changes or not all(isinstance(value, bool) for value in changes.values()):
-        return jsonify({'error': f'send true or false for one of {", ".join(INPUT_OPTIONS)}'}), 400
+        raise nodeapps.AppError(f'send true or false for one of {", ".join(INPUT_OPTIONS)}')
+    cfg = read_config()
+    for key, value in changes.items():
+        check_available(cfg, key, value)
     change_config(changes)
     for key, value in changes.items():
         send_osc(key, int(value))
@@ -2105,9 +2565,11 @@ def set_input():
 @require_auth
 def get_keyboard():
     cfg = read_config()
+    reason = features(cfg)['keyboard']
     return jsonify({
-        'available': has_keyboard(cfg),
-        'enabled': cfg.get('virtual_keyboard', True) and has_keyboard(cfg),
+        'available': reason is True,
+        'reason': None if reason is True else reason,
+        'enabled': bool(cfg.get('virtual_keyboard', True)) and reason is True,
         'running': is_onboard_running()
     })
 
@@ -2115,17 +2577,17 @@ def get_keyboard():
 @app.route('/api/keyboard', methods=['POST'])
 @require_auth
 def set_keyboard():
-    body = request.get_json(force=True, silent=True) or {}
-    enabled = body.get('enabled')
+    enabled = json_body().get('enabled')
     if not isinstance(enabled, bool):
-        return jsonify({'error': 'enabled must be a boolean'}), 400
+        raise nodeapps.AppError('enabled must be a boolean')
     cfg = read_config()
-    if not has_keyboard(cfg):
-        return jsonify({'error': 'The on-screen keyboard is not installed on this device'}), 400
+    reason = features(cfg)['keyboard']
+    if enabled and reason is not True:
+        raise nodeapps.AppError(reason)
     change_config({'virtual_keyboard': enabled})
     if enabled:
         start_onboard()
-    else:
+    elif has_x11(cfg):
         stop_onboard()
     return jsonify({'ok': True})
 
@@ -2156,9 +2618,29 @@ def app_error(e):
     return jsonify({'error': str(e)}), 400
 
 
-@app.errorhandler(413)
-def too_large(e):
-    return jsonify({'error': f'Upload too large (max {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)'}), 413
+@app.errorhandler(HTTPException)
+def http_error(e):
+    """The API answers in JSON, also where Flask refuses by itself"""
+    if not request.path.startswith('/api/') or e.code < 400:
+        return e
+    text = {404: 'Not found', 405: f'This address does not take {request.method}',
+            413: too_large_text(request.path)}.get(e.code, e.description)
+    answer = e.get_response()   # keeps headers such as Allow
+    answer.data = json.dumps({'error': text})
+    answer.content_type = 'application/json'
+    return answer
+
+
+@app.errorhandler(Exception)
+def unexpected_error(e):
+    app.logger.exception(f'{request.method} {request.path}')
+    # not the text of the error: one about the settings file can quote the password in it
+    if isinstance(e, yaml.YAMLError):
+        text = 'The settings file of this device cannot be read'
+    else:
+        reason = f': {e.strerror}' if isinstance(e, OSError) and e.strerror else ''
+        text = f'Something went wrong on the device{reason}'
+    return jsonify({'error': text}), 500
 
 
 @app.route('/api/apps', methods=['GET'])
@@ -2172,18 +2654,20 @@ def apps_list():
     })
 
 
+# no app can have the name "-"; without it as before
+@app.route('/api/apps/-/enabled', methods=['POST'])
 @app.route('/api/apps/enabled', methods=['POST'])
 @require_auth
 def apps_set_enabled():
-    body = request.get_json(force=True, silent=True) or {}
-    enabled = body.get('enabled')
+    enabled = json_body().get('enabled')
     if not isinstance(enabled, bool):
-        return jsonify({'error': 'enabled must be a boolean'}), 400
+        raise nodeapps.AppError('enabled must be a boolean')
     change_config({'node_apps_enabled': enabled})
     nodeapps.apply_enabled(enabled)
     return jsonify({'ok': True})
 
 
+@app.route('/api/apps/-/runtime', methods=['POST'])
 @app.route('/api/apps/runtime', methods=['POST'])
 @require_auth
 def apps_install_runtime():
@@ -2191,36 +2675,70 @@ def apps_install_runtime():
     return jsonify({'ok': True})
 
 
+def spool_body():
+    """An upload that is the body itself, on the disk and not in the memory"""
+    size, spool = 0, None
+    try:
+        spool = tempfile.TemporaryFile(dir=nodeapps.upload_tmp_dir())
+        for chunk in iter(lambda: request.stream.read(1024 * 1024), b''):
+            size += len(chunk)
+            if size > MAX_UPLOAD_BYTES:
+                raise RequestEntityTooLarge()
+            spool.write(chunk)
+        if not size:
+            raise nodeapps.AppError('No file uploaded')
+        if request.content_length is not None and size != request.content_length:
+            raise nodeapps.AppError('The upload was interrupted')
+        spool.seek(0)
+        return spool
+    except BaseException as e:
+        if spool:
+            spool.close()
+        if isinstance(e, OSError):   # such as a full disk
+            raise nodeapps.AppError(f'The file could not be saved: {e.strerror or e}')
+        raise
+
+
 @app.route('/api/apps', methods=['POST'])
 @require_auth
 def apps_upload():
-    upload = request.files.get('file')
-    if upload is None or not upload.filename:
-        return jsonify({'error': 'No file uploaded'}), 400
-    port = request.form.get('port', '').strip()
-    if port and not port.isdigit():
-        return jsonify({'error': 'Port must be a number'}), 400
-    result = nodeapps.install_upload(upload.stream, upload.filename,
-                                     name=request.form.get('name', '').strip() or None,
-                                     port=int(port) if port else None,
-                                     is_roomwire=request.form.get('kind') == 'roomwire')
+    # a form as from the page of the kiosk, or the file itself as the desktop app takes it. The form parser
+    # would swallow such a body, so it is only asked for a form
+    is_form = request.mimetype == 'multipart/form-data'
+    fields = request.form if is_form else request.args
+    upload = request.files.get('file') if is_form else None
+    if is_form and (upload is None or not upload.filename):
+        raise nodeapps.AppError('No file uploaded')
+    filename = upload.filename if is_form else request.args.get('filename', '')
+    port = fields.get('port', '').strip()
+    if port and not re.fullmatch(r'[0-9]{1,9}', port):
+        raise nodeapps.AppError('Port must be a number')
+    is_roomwire = fields.get('kind') == 'roomwire'
+    if not is_roomwire and not node_apps_enabled():
+        raise nodeapps.AppError('Node.js apps are disabled')   # before the whole upload is read
+    with upload.stream if is_form else spool_body() as source:
+        result = nodeapps.install_upload(source, filename,
+                                         name=fields.get('name', '').strip() or None,
+                                         port=int(port) if port else None,
+                                         is_roomwire=is_roomwire)
     return jsonify(dict(result, ok=True))
 
 
 @app.route('/api/apps/<name>/<action>', methods=['POST'])
 @require_auth
 def apps_action(name, action):
-    body = request.get_json(force=True, silent=True) or {}
+    body = json_body(is_optional=True)
     if action == 'start':
         nodeapps.start(name)
     elif action == 'stop':
         nodeapps.stop(name)
     elif action == 'restart':
         nodeapps.restart(name)
-    elif action == 'reinstall':
+    elif action in ('reinstall', 'retry'):
         nodeapps.reinstall(name)
     elif action == 'autostart':
-        nodeapps.set_autostart(name, bool(body.get('enabled')))
+        enabled = body.get('enabled')
+        nodeapps.set_autostart(name, enabled is not None and nodeapps.is_on(enabled))
     elif action == 'inputs':
         nodeapps.set_inputs(name, body.get('inputs'))
     elif action == 'page':
@@ -2229,17 +2747,20 @@ def apps_action(name, action):
         send_osc('goto', nodeapps.url(name, body.get('page')))
     elif action == 'home' and body.get('enabled') is False:
         cfg = read_config()
-        if home_app(cfg) == name:   # from the next start on: what is on the screen now stays there
+        if home_app(cfg) == name:   # the home page is the website at once: what is on the screen stays
             change_config(set_home(cfg, {'start_mode': 'website'}))
+            send_osc('reload_config')
     elif action == 'home':
         home = {'start_mode': 'app', 'start_app': name}
         if body.get('page') is not None:
             nodeapps.url(name, body['page'])   # refuses what is not a page of the app
             home['start_page'] = body['page']
-        change_config(set_home(read_config(), home, force=True))
-        restart_avakiosc_service()
+        saved = change_config(set_home(read_config(), home, force=True))
+        send_osc('reload_config')
+        if not saved.get('test_mode'):
+            send_osc('home')
     else:
-        return jsonify({'error': f'Unknown action: {action}'}), 400
+        return jsonify({'error': f'Unknown action: {action}'}), 404
     return jsonify({'ok': True})
 
 
@@ -2266,4 +2787,4 @@ if __name__ == '__main__':
     cfg = read_config()
     announce(cfg)
     threading.Thread(target=answer_watchdog, args=(cfg,), daemon=True).start()
-    app.run(host=cfg.get('web_bind', '0.0.0.0'), port=cfg.get('web_port', 8080))
+    app.run(host=cfg.get('web_bind', '0.0.0.0'), port=cfg.get('web_port', 8080), request_handler=RequestHandler)

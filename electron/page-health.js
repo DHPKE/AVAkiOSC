@@ -6,7 +6,7 @@ const INTERVAL = 30 * 1000
 const MISSED = 4 // checks, so two minutes. Counted, because the time also goes on while the computer sleeps
 
 /** Ends the process of a page that does not answer for a while. 'render-process-gone' follows. */
-function endWhenHung (contents, { interval = INTERVAL, missed = MISSED, log = console.error } = {}) {
+function endWhenHung (contents, { interval = INTERVAL, missed = MISSED, log = console.error, isOn = () => true } = {}) {
   let question = 0
   let isWaiting = false
   let misses = 0
@@ -18,7 +18,7 @@ function endWhenHung (contents, { interval = INTERVAL, missed = MISSED, log = co
 
   const timer = setInterval(() => {
     if (contents.isDestroyed()) return clearInterval(timer)
-    if (contents.isDevToolsOpened()) return reset() // it may stand at a breakpoint
+    if (!isOn() || contents.isDevToolsOpened()) return reset() // switched off, or it may stand at a breakpoint
     if (isWaiting) {
       if (++misses < missed) return
       reset()

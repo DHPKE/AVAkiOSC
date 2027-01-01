@@ -6,7 +6,8 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const { after, describe, mock, test } = require('node:test')
-const { DEFAULTS, checkSignature, checkUrl, cleanConfig, isSame, loadConfig, saveConfig } = require('../electron/config.js')
+const { DEFAULTS, checkSettings, checkSignature, checkUrl, cleanConfig, isIpAllowed, isOn, isSame, loadConfig, readSeconds, saveConfig } = require('../electron/config.js')
+const shared = require('./shared.json')
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'avakiosc-config-'))
 after(() => fs.rmSync(root, { recursive: true, force: true }))
@@ -111,5 +112,79 @@ describe('checks', () => {
   test('passwords', () => {
     assert.ok(isSame('pässword', 'pässword'))
     assert.ok(!isSame('password', 'passwor'))
+  })
+})
+
+describe('the same as on the Linux kiosk (shared.json)', () => {
+  test('addresses', () => {
+    for (const [value, url] of shared.urls) {
+      if (url === null) assert.throws(() => checkUrl(value), undefined, String(value))
+      else assert.equal(checkUrl(value), url, value)
+    }
+  })
+
+  test('switches', () => {
+    for (const [value, on] of shared.switches) assert.equal(isOn(value), on, JSON.stringify(value))
+    assert.equal(isOn(undefined), true)
+  })
+
+  test('allowed addresses', () => {
+    for (const [list, address, allowed] of shared.allowed_ips) {
+      assert.equal(isIpAllowed(address, list), allowed, JSON.stringify(list))
+      assert.equal(isIpAllowed(address, cleanConfig({ allowed_ips: list }).allowed_ips), allowed, JSON.stringify(list))
+    }
+  })
+})
+
+describe('settings from the web admin', () => {
+  const current = { ...DEFAULTS, mdns_name: 'Foyer', start_page: '', hardware_video: true }
+  const features = { screensaver: 'Not here yet', hardware_video: 'The browser decides this by itself here' }
+  const check = (body) => checkSettings(body, current, features)
+
+  test('takes what is right', () => {
+    assert.deepEqual(check({ reset_time: 0, hide_cursor: true, start_url: 'example.com', mdns_name: ' Bar ', ntp_server: '', screensaver_timeout: 10 }),
+      { reset_time: 0, hide_cursor: true, start_url: 'http://example.com', mdns_name: 'Bar', screensaver_timeout: 10 })
+    assert.deepEqual(check({ mdns_name: '' }), { mdns_name: '' })
+    assert.deepEqual(check({ reload_schedules: [{ time: '08:00', days: [3, 1, 3], type: 'weekly', enabled: 1, extra: 1 }] }),
+      { reload_schedules: [{ enabled: true, time: '08:00', type: 'weekly', days: [1, 3] }] })
+    assert.deepEqual(check({ start_mode: 'app', start_app: 'x', start_url: '' }), { start_mode: 'app', start_app: 'x' })
+  })
+
+  test('ignores what comes back unchanged', () => {
+    assert.deepEqual(check({ ...current }), {})
+    assert.deepEqual(check({ screensaver_enabled: false, hardware_video: false }), { hardware_video: false })
+  })
+
+  test('keeps the page that is sent with another app', () => {
+    assert.deepEqual(check({ start_app: 'x', start_page: '' }), { start_app: 'x', start_page: '' })
+    assert.deepEqual(check({ start_app: '', start_page: '' }), {})
+  })
+
+  test('refuses everything else with a sentence', () => {
+    const wrong = [
+      [{ reset_time: -1 }, /at least 0/], [{ reset_time: '60' }, /whole number/], [{ reset_time: 1.5 }, /whole number/],
+      [{ screensaver_timeout: 9 }, /at least 10/], [{ screensaver_interval: 4 }, /at least 5/],
+      [{ hide_cursor: 'true' }, /true or false/], [{ watchdog: 1 }, /true or false/],
+      [{ start_mode: 'x' }, /website or app/], [{ start_url: '' }, /http, https or file/], [{ start_url: 5 }, /http, https or file/],
+      [{ mdns_name: 'ä'.repeat(21) }, /too long/], [{ mdns_name: 'a\nb' }, /cannot be shown/],
+      [{ ntp_server: '-x' }, /name or an IP/], [{ ntp_server: 'a b' }, /name or an IP/],
+      [{ reload_schedules: [{ time: '' }] }, /such as 08:00/], [{ reload_schedules: [{ time: '08:00', days: [7] }] }, /0 \(Sunday\) to 6/],
+      [{ reload_schedules: 'x' }, /must be a list/],
+      [{ osc_port: 9001 }, /config file/], [{ web_pass: 'x' }, /config file/], [{ screen_rotation: 'left' }, /Unknown setting/],
+      [{ screensaver_enabled: true }, /Not here yet/]
+    ]
+    for (const [body, message] of wrong) assert.throws(() => check(body), message, JSON.stringify(body))
+    assert.throws(() => check([]), /JSON object/)
+  })
+
+  test('the new settings of a file', () => {
+    const config = cleanConfig({ allowed_permissions: 'media, geolocation', screensaver_timeout: 5, screensaver_interval: '30' })
+    assert.deepEqual([config.allowed_permissions, config.screensaver_timeout, config.screensaver_interval], [['media', 'geolocation'], 120, 30])
+    assert.deepEqual([config.suppress_dialogs, config.screensaver_enabled], [true, false])
+  })
+
+  test('seconds', () => {
+    for (const [value, seconds] of [[0, 0], [300, 300], ['300', 300], ['0', 0]]) assert.equal(readSeconds(value), seconds)
+    for (const value of [undefined, null, '', -1, 1.5, '1.5', '300s', ' 300', '1234567890', true]) assert.equal(readSeconds(value), null, String(value))
   })
 })

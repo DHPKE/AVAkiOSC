@@ -1,8 +1,8 @@
 'use strict'
 
-// Starts AVAkiOSC again when it crashes or hangs. This file has both sides: watch() runs in AVAkiOSC, and the rest in a
+// Starts AVAkiOSC again when it crashes or hangs (after a hang only while the watchdog is switched on). This file has both sides: watch() runs in AVAkiOSC, and the rest in a
 // process of its own, because nothing inside AVAkiOSC survives a crash. They talk through a socket: AVAkiOSC sends a
-// beat every few seconds, and says goodbye when it is closed on purpose. Has no dependency on Electron.
+// beat every few seconds ("rest" instead while hangs are to be left alone), and says goodbye when it is closed on purpose. Has no dependency on Electron.
 const crypto = require('crypto')
 const fs = require('fs')
 const net = require('net')
@@ -25,22 +25,24 @@ const getSocketPath = (dir) => process.platform === 'win32'
 
 /**
  * Keeps a watchdog running for this process. Returns a function that ends it, for when AVAkiOSC is closed on purpose.
- * @param {{ dir: string, command: string, args: string[], log?: (message: string) => void, times?: object }} options
- *   dir: a folder that only this AVAkiOSC uses. command, args: start it again
+ * @param {{ dir: string, command: string, args: string[], log?: (message: string) => void, times?: object,
+ *   hangs?: () => boolean }} options
+ *   dir: a folder that only this AVAkiOSC uses. command, args: start it again. hangs: whether to do that after a hang too
  */
-function watch ({ dir, command, args, log = console.log, times = {} }) {
+function watch ({ dir, command, args, log = console.log, times = {}, hangs = () => true }) {
   const { beat } = { ...TIMES, ...times }
   const socketPath = getSocketPath(dir)
   const job = JSON.stringify({ socketPath, command, args, cwd: process.cwd(), times })
   let socket = null
   let isEnded = false
   let retry = null
+  const pulse = () => hangs() ? 'beat\n' : 'rest\n'
 
   const connect = (isRetry) => {
     socket = net.connect(socketPath)
     socket.on('connect', () => {
       log('[watchdog] running')
-      socket.write(`pid ${process.pid}\n`)
+      socket.write(`pid ${process.pid}\n${pulse()}`)
     })
     socket.on('error', () => {}) // is followed by close
     socket.on('close', () => {
@@ -66,7 +68,7 @@ function watch ({ dir, command, args, log = console.log, times = {} }) {
   }
 
   connect(false)
-  const timer = setInterval(() => { if (socket && !socket.connecting) socket.write('beat\n') }, beat)
+  const timer = setInterval(() => { if (socket && !socket.connecting) socket.write(pulse()) }, beat)
 
   return () => {
     isEnded = true
@@ -82,6 +84,7 @@ function run ({ socketPath, command, args, cwd, times }) {
   let current = null // the connection of the AVAkiOSC that runs
   let pid = null
   let missedBeats = 0
+  let isResting = false
   let since = 0
   let crashes = 0
   let quickCrashes = 0
@@ -100,10 +103,12 @@ function run ({ socketPath, command, args, cwd, times }) {
           pid = Number(line.slice(4))
           since = Date.now()
           failures = 0
+          isResting = false
           clearTimeout(timer)
         }
         if (socket !== current) continue
         missedBeats = 0
+        if (line === 'rest' || line === 'beat') isResting = line === 'rest'
         if (line === 'bye') process.exit()
       }
     })
@@ -142,7 +147,7 @@ function run ({ socketPath, command, args, cwd, times }) {
   const kill = (id) => { try { if (id) process.kill(id, 'SIGKILL') } catch { /* has ended */ } }
 
   setInterval(() => {
-    if (current && ++missedBeats > missed) kill(pid) // closes the connection, which starts it again
+    if (current && !isResting && ++missedBeats > missed) kill(pid) // closes the connection, which starts it again
   }, beat)
 
   server.on('error', () => {

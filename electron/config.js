@@ -5,6 +5,7 @@ const crypto = require('crypto')
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
+const { isDeepStrictEqual } = require('util')
 const yaml = require('js-yaml')
 const { retry } = require('../nodeapps/app-data.js')
 
@@ -35,19 +36,49 @@ const DEFAULTS = {
   watchdog:         true, // starts AVAkiOSC again when it crashes or hangs
   ntp_server:       '',
   reload_schedules: [],
-  node_apps_enabled: false
+  node_apps_enabled: false,
+  suppress_dialogs:     true, // message boxes of pages are answered at once
+  allowed_permissions:  [],   // such as ['media'], for pages that need the camera
+  screensaver_enabled:  false,
+  screensaver_timeout:  120,
+  screensaver_interval: 60
   // reload_schedules entries: { enabled, time: 'HH:MM', days: [0-6], type: 'daily'|'weekly' }
   // days: 0=Sun,1=Mon,...,6=Sat
 }
 
 const isMapping = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 
-function parseBool (v) {
-  if (typeof v === 'boolean') return v
-  if (typeof v === 'number')  return v !== 0
-  if (typeof v === 'string')  return ['1', 'true', 'on', 'yes'].includes(v.toLowerCase())
-  return !!v
+/** The value of a switch, the same as is_on in app/nodeapps.py. A command without a value switches on. */
+function isOn (value) {
+  if (value === undefined || value === null) return true
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'number') return value !== 0
+  const text = String(value).trim().toLowerCase()
+  if (/^[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/.test(text)) return Number(text) !== 0
+  return ['true', 'on', 'yes'].includes(text)
 }
+
+/** A list of whole entries, also from one text with commas or spaces. */
+const textList = (value) => [value].flat().filter((entry) => entry !== null && entry !== undefined)
+  .flatMap((entry) => String(entry).split(/[\s,;]+/)).filter(Boolean)
+
+/** allowed_ips, the same as ip_list in app/nodeapps.py */
+const ipList = textList
+
+/** Programs on this computer always may send: the apps do. An empty list allows everybody. */
+function isIpAllowed (address, value) {
+  const allowed = ipList(value)
+  return !allowed.length || allowed.includes(address) || address.startsWith('127.') || address === '::1'
+}
+
+/** The seconds of set_reset_time, or null. Only whole numbers. */
+function readSeconds (value) {
+  if (typeof value === 'number') return Number.isInteger(value) && value >= 0 && value <= 999999999 ? value : null
+  return typeof value === 'string' && /^\d{1,9}$/.test(value) ? Number(value) : null
+}
+
+/** The name or address of a time server. */
+const isServerName = (text) => /^[A-Za-z0-9:][A-Za-z0-9.:-]{0,252}$/.test(text)
 
 /** Returns the address as the kiosk loads it. Without a scheme it is http, as in localhost:3000. Streams: see streams.js. */
 function checkUrl (value) {
@@ -70,12 +101,14 @@ function cleanValue (key, value) {
   if (key === 'start_mode') return ['website', 'app'].includes(value) ? value : undefined
   if (key === 'start_url') try { return checkUrl(value) } catch { return undefined }
   // A single address without a list still has to protect the kiosk
-  if (key === 'allowed_ips') return [].concat(value).map((ip) => String(ip).trim()).filter(Boolean)
+  if (key === 'allowed_ips') return ipList(value)
+  if (key === 'allowed_permissions') return textList(value)
   if (key === 'reload_schedules') return Array.isArray(value) ? value.filter(isMapping) : undefined
-  if (typeof standard === 'boolean') return parseBool(value)
+  if (typeof standard === 'boolean') return isOn(value)
   if (typeof standard === 'number') {
     const number = Number(value)
-    const isValid = key === 'reset_time' ? number >= 0 : number >= 1 && number <= 65535
+    const minimum = { reset_time: 0, screensaver_timeout: 10, screensaver_interval: 5 }[key]
+    const isValid = minimum === undefined ? number >= 1 && number <= 65535 : number >= minimum
     return isValid && Number.isInteger(number) ? number : undefined
   }
   return typeof value === 'object' ? undefined : String(value)
@@ -93,6 +126,79 @@ function cleanConfig (config) {
     }
   }
   return clean
+}
+
+// ── Settings from the web admin ────────────────────────────────────────────
+// Unlike the file, which is read tolerantly, a request is refused as a whole: nothing is silently replaced
+
+const SWITCHES = ['hide_cursor', 'disable_touch', 'disable_keyboard', 'test_mode', 'always_on_top',
+  'launch_at_login', 'watchdog', 'screensaver_enabled', 'hardware_video', 'kiosk']
+const MINIMUMS = { reset_time: 0, screensaver_timeout: 10, screensaver_interval: 5 }
+const FEATURE_OF = { screensaver_enabled: 'screensaver', hardware_video: 'hardware_video' }
+
+function checkSchedules (entries) {
+  if (!Array.isArray(entries) || entries.length > 100) throw new Error('reload_schedules must be a list')
+  return entries.map((entry) => {
+    if (!isMapping(entry) || typeof entry.time !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(entry.time)) {
+      throw new Error('Every schedule needs a time such as 08:00')
+    }
+    const { time, type = 'daily' } = entry
+    const days = entry.days || []
+    if (!['daily', 'weekly'].includes(type) || !Array.isArray(days) || !days.every((day) => Number.isInteger(day) && day >= 0 && day <= 6)) {
+      throw new Error('A schedule is daily, or weekly with days from 0 (Sunday) to 6')
+    }
+    return { enabled: !!entry.enabled, time, type, days: [...new Set(days)].sort() }
+  })
+}
+
+function checkSetting (key, value) {
+  if (SWITCHES.includes(key)) {
+    if (typeof value !== 'boolean') throw new Error(`${key} must be true or false`)
+    return value
+  }
+  if (key in MINIMUMS) {
+    if (!Number.isInteger(value) || value < MINIMUMS[key] || value > 999999999) {
+      throw new Error(`${key} must be a whole number of at least ${MINIMUMS[key]}`)
+    }
+    return value
+  }
+  if (key === 'reload_schedules') return checkSchedules(value)
+  if (typeof value !== 'string') throw new Error(`${key} must be a text`)
+  const text = value.trim()
+  if (key === 'start_mode' && !['website', 'app'].includes(value)) throw new Error('start_mode must be website or app')
+  if (key === 'mdns_name' && (Buffer.byteLength(text) > 40 || /[\p{C}\p{Zl}\p{Zp}]/u.test(text))) {
+    throw new Error('The name is too long, or has characters that cannot be shown')
+  }
+  if (key === 'ntp_server' && text && !isServerName(text)) throw new Error('The time server must be a name or an IP address')
+  return ['mdns_name', 'ntp_server'].includes(key) ? text : value
+}
+
+const KEYS = [...SWITCHES, ...Object.keys(MINIMUMS), 'start_mode', 'start_url', 'start_app', 'start_page', 'mdns_name', 'ntp_server', 'reload_schedules']
+
+/**
+ * The changes that POST /api/config asks for, checked. Throws a sentence for a person if one of them is wrong.
+ * @param {object} current  the settings as GET /api/config gives them. What is sent back unchanged is not a change
+ * @param {object} features  true, or why something is not available here
+ */
+function checkSettings (body, current, features = {}) {
+  if (!isMapping(body)) throw new Error('Send the settings as a JSON object')
+  const changes = {}
+  const isSameAsNow = (key, value) => Object.hasOwn(current, key) && isDeepStrictEqual(value, current[key])
+  // The page belongs to the app: the same text for another app is a change
+  const isOtherApp = ['start_mode', 'start_app'].some((key) => key in body && !isSameAsNow(key, body[key]))
+  for (const [key, value] of Object.entries(body)) {
+    if (isSameAsNow(key, value) && !(key === 'start_page' && isOtherApp)) continue
+    if (!KEYS.includes(key)) {
+      const isOfFile = Object.hasOwn(current, key) || ['web_pass', 'hmac_secret'].includes(key)
+      throw new Error(isOfFile ? `${key} can only be changed in the config file` : `Unknown setting: ${key}`)
+    }
+    // The form sends the address also while an app is chosen, and it may be empty then
+    if (key === 'start_url' && value === '' && (body.start_mode ?? current.start_mode) === 'app') continue
+    changes[key] = key === 'start_url' ? checkUrl(value) : checkSetting(key, value)
+    const feature = features[FEATURE_OF[key] ?? key]
+    if (changes[key] === true && typeof feature === 'string') throw new Error(feature)
+  }
+  return changes
 }
 
 const unreadable = new Set()
@@ -165,4 +271,6 @@ function checkSignature (tokens, secret) {
   return isSame(tokens.at(-1).toLowerCase(), expected) ? signed : null
 }
 
-module.exports = { DEFAULTS, parseBool, checkUrl, cleanConfig, loadConfig, saveConfig, isSame, checkSignature }
+module.exports = {
+  DEFAULTS, isOn, ipList, isIpAllowed, readSeconds, isServerName, checkUrl, checkSettings, cleanConfig, loadConfig, saveConfig, isSame, checkSignature
+}

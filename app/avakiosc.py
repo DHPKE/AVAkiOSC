@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """AVAkiOSC Service - Browser remote control for kiosk systems"""
 
-import os, sys, time, base64, glob, hmac, hashlib, html, json, re, select, shlex, shutil, socket, subprocess, threading, signal, yaml, logging
-from http.client import HTTPConnection, HTTPException
+import os, sys, time, base64, glob, hmac, hashlib, html, json, re, select, shlex, shutil, socket, subprocess, tempfile, threading, signal, yaml, logging
+from http.client import HTTPConnection, HTTPException, InvalidURL
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 from xml.etree import ElementTree
 from urllib.error import HTTPError
-from urllib.parse import quote, unquote, urlencode, urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 from pythonosc.dispatcher import Dispatcher
 from pythonosc.osc_server import BlockingOSCUDPServer
@@ -59,6 +59,17 @@ state = {
     'on_test_picture': False,     # the test picture is the page shown (a remote goto can leave it)
     'test_picture': None,         # its address, which has the name and the IP addresses in it
     'before_test': None,          # the page that comes back after it
+    'stopped': False,             # after "stop": black until a command shows a page again
+    'stopped_below': False,       # the test picture covers a stopped screen, which comes back after it
+    'wait': None,                 # the waiting page is shown instead of wanted_url, until that can be loaded
+    'failures': 0,                # of wanted_url in a row: the pauses before the next try grow
+    'loading_since': None,        # a navigation that the browser has not got an answer to
+    'shown_url': None,            # the address that the browser shows, also after somebody went on from wanted_url
+    'app': None,                  # the app whose page is wanted: {name, port, started, checked}
+    'home_seen': None,            # the start page as last worked out
+    'bad_home': None,             # reported once
+    'crashed': False,             # the page did, and comes back also with the watchdog off
+    'published': None,            # what the state file says
     'on_screensaver': False,      # the screensaver is the page shown (a remote goto can leave it)
     'alive': time.monotonic(),    # the last time the browser monitor, or a start of the browser, got on
     'page_hangs': 0,              # so many times in a row the page did not answer
@@ -85,18 +96,37 @@ DEFAULT_CONFIG = {
 }
 
 
+def load_config(path):
+    """The settings of the file. None if it cannot be read; OSError and ValueError tell which of the two."""
+    with open(path, encoding='utf-8') as f:
+        config = yaml.safe_load(f)
+    if not isinstance(config, dict):
+        raise ValueError('empty or not a list of settings')
+    return config
+
+
 def read_yaml_config(path):
-    """Read configuration from YAML file"""
+    """Read configuration from YAML file. A damaged one is kept as config.yaml.bad, as the desktop app does."""
     try:
-        with open(path) as f:
-            config = yaml.safe_load(f)
-        if not isinstance(config, dict):
-            raise ValueError('empty or not a list of settings')
-        state['config'] = config
+        state['config'] = load_config(path)
         logger.info(f"Loaded config: {path}")
-    except Exception as e:
-        state['config'] = dict(DEFAULT_CONFIG)
+        return
+    except OSError as e:
         logger.warning(f"Using defaults, {path}: {e}")
+    except (ValueError, yaml.YAMLError) as e:
+        logger.warning(f"Using defaults, {path} is damaged: {e}")
+        keep_damaged(path)
+    state['config'] = dict(DEFAULT_CONFIG)
+
+
+def keep_damaged(path):
+    """The next save must not overwrite a file that somebody may want to repair. The WebAdmin needs a file."""
+    try:
+        os.replace(path, f'{path}.bad')
+        logger.warning(f"The damaged file is kept as {path}.bad")
+        nodeapps.write_config(path, DEFAULT_CONFIG)
+    except OSError as e:
+        logger.error(f"{path}: {e}")
 
 
 def config_path():
@@ -107,20 +137,16 @@ def save_setting(name, value):
     """Keeps a setting that came as a command, also after a restart. The WebAdmin saves its own first."""
     state['config'][name] = value
     try:
-        nodeapps.change_config(config_path(), {name: value}, DEFAULT_CONFIG)
+        # without reset_time in the file the kiosk never returns, so 3600 is not the same as nothing
+        nodeapps.change_config(config_path(), {name: value}, {k: v for k, v in DEFAULT_CONFIG.items() if k != 'reset_time'})
     except (OSError, yaml.YAMLError) as e:
         logger.error(f"Save {name}: {e}")
-
-
-def is_on(value):
-    """The value of a switch, from OSC, UDP or HTTP"""
-    return str(value).strip().lower() in ('1', 'true', 'on', 'yes', '1.0')
 
 
 # ── Watchdog ──────────────────────────────────────────────────────────────────
 
 HANG_SECONDS = 90   # together with WatchdogSec= of the unit two minutes
-PAGE_HANGS = 6      # checks in a row, each of which waits 5 s for an answer and comes 5 s after the last
+PAGE_HANGS = 12     # checks in a row, each of which waits 5 s for an answer and comes 5 s after the last: 2 minutes
 GPU_RETRY = 60 * 60
 MEMORY_MIN = 0.07
 MEMORY_RETRY = 6 * 60 * 60
@@ -147,8 +173,7 @@ def init_watchdog_thread():
 
 def validate_client_ip(ip):
     """Check if IP is in whitelist"""
-    whitelist = state['config'].get('allowed_ips', [])
-    return not whitelist or ip in whitelist
+    return nodeapps.is_ip_allowed(ip, state['config'].get('allowed_ips'))
 
 
 def validate_hmac_auth(message, signature):
@@ -157,7 +182,7 @@ def validate_hmac_auth(message, signature):
     if not secret:
         return True
     computed = hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(computed.encode(), signature.encode())
+    return hmac.compare_digest(computed.encode(), signature.lower().encode())
 
 
 def wait_for_local_url(url, timeout=60):
@@ -265,7 +290,21 @@ def wait_for_x(timeout=60):
 
 def home_url():
     """The page to load at the start and after a reset"""
-    return nodeapps.home_url(state['config'])
+    url = nodeapps.home_url(state['config'])
+    try:
+        url = nodeapps.check_url(url)
+    except nodeapps.AppError as e:
+        if state['bad_home'] != str(e):
+            state['bad_home'] = str(e)
+            logger.warning(f"Start page, using {DEFAULT_CONFIG['start_url']} instead: {e}")
+        url = DEFAULT_CONFIG['start_url']
+    state['home_seen'] = url
+    return url
+
+
+def is_black():
+    """Nothing is to be seen: no screensaver, no return to the start page, nothing that loads a page by itself"""
+    return state['stopped'] or state['wanted_url'] == 'about:blank'
 
 
 # ── Streams ───────────────────────────────────────────────────────────────────
@@ -336,27 +375,73 @@ logger.addFilter(HideLogins())
 # ── Test picture ──────────────────────────────────────────────────────────────
 
 def ip_addresses():
+    """IPv4 only, without the loopback ones"""
     try:
-        return subprocess.check_output(['hostname', '-I'], text=True, timeout=2).split()
+        found = subprocess.check_output(['hostname', '-I'], text=True, timeout=2).split()
     except (OSError, subprocess.SubprocessError):
         return []
+    return [ip for ip in found if ':' not in ip and not ip.startswith('127.')]
+
+
+# The text of electron/test-picture.html: older installers do not fetch a new file. A test compares the two.
+TEST_PICTURE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AVAkiOSC · Test Mode</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#000;color:#fff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+  width:100vw;height:100vh;display:flex;flex-direction:column;align-items:center;
+  justify-content:center;overflow:hidden;user-select:none}
+.badge{position:fixed;top:4vh;right:4vw;background:#fbbf24;color:#000;
+  padding:.5em 1.4em;border-radius:2em;font-size:clamp(12px,1.2vw,18px);
+  font-weight:800;letter-spacing:.12em;text-transform:uppercase;
+  animation:pulse 1.8s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+.label{font-size:clamp(11px,1.1vw,16px);text-transform:uppercase;letter-spacing:.25em;
+  color:#34d399;margin-bottom:3vh}
+.name{font-size:clamp(40px,10vw,160px);font-weight:800;letter-spacing:-.02em;
+  color:#fff;margin-bottom:5vh;word-break:break-all;text-align:center;
+  line-height:1;padding:0 4vw}
+.ips{display:flex;flex-direction:column;align-items:center;gap:1vh}
+.ip{font-size:clamp(14px,2vw,32px);color:#9ca3af;font-family:monospace;letter-spacing:.05em}
+.clock{position:fixed;bottom:4vh;font-size:clamp(20px,4vw,64px);color:#34d399;
+  font-family:monospace;letter-spacing:.1em}
+.version{position:fixed;top:4vh;left:4vw;font-size:clamp(10px,.9vw,14px);
+  color:#6b7280;font-family:monospace}
+</style>
+</head>
+<body>
+<div class="badge">Test Mode</div>
+<div class="version">AVAkiOSC 0.3.0</div>
+<div class="label">Kiosk Name</div>
+<div class="name">__NAME__</div>
+<div class="ips">__ADDRESSES__</div>
+<div class="clock" id="clk"></div>
+<script>
+function tick(){
+  var n=new Date()
+  document.getElementById('clk').textContent=n.toTimeString().slice(0,8)
+  setTimeout(tick,1000-n.getMilliseconds())
+}
+tick()
+</script>
+</body>
+</html>
+"""
 
 
 def test_picture_url():
     """A page with the name and the IP addresses of this kiosk. It needs neither a file nor a server."""
-    rows = ''.join(f'<p>{html.escape(ip)}</p>' for ip in ip_addresses()) or '<p>No network</p>'
-    page = (
-        '<!DOCTYPE html><meta charset="utf-8"><title>Test picture</title><style>'
-        '*{margin:0;box-sizing:border-box}'
-        'body{height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1vh;'
-        'background:#000;color:#fff;font-family:sans-serif;text-align:center;border:4px solid #fbbf24;overflow:hidden}'
-        'h1{font-size:10vw;line-height:1.1;word-break:break-all;padding:0 4vw}'
-        'p{font:3vw monospace;color:#9ca3af}time{position:fixed;bottom:4vh;font:4vw monospace;color:#34d399}'
-        '</style>'
-        f'<h1>{html.escape(state["config"].get("mdns_name") or socket.gethostname())}</h1>{rows}<time></time>'
-        '<script>setInterval(()=>{document.querySelector("time").textContent=new Date().toTimeString().slice(0,8)},500)</script>'
-    )
-    return 'data:text/html;charset=utf-8,' + quote(page)
+    values = {
+        '__ADDRESSES__': ''.join(f'<div class="ip">{html.escape(ip, quote=False)}</div>' for ip in ip_addresses() or ['No network']),
+        '__NAME__': html.escape(state['config'].get('mdns_name') or socket.gethostname().split('.')[0], quote=False),
+        '__VERSION__': nodeapps.VERSION,
+    }
+    # in one go: a name may contain one of the marks
+    page = re.sub('|'.join(values), lambda mark: values[mark[0]], TEST_PICTURE)
+    return 'data:text/html;charset=utf-8,' + quote(page, safe="!'()*")
 
 
 def start_page():
@@ -369,20 +454,26 @@ def start_page():
 
 def set_test_mode(value):
     was_on = bool(state['config'].get('test_mode'))
-    save_setting('test_mode', is_on(value))
-    if state['config']['test_mode']:
-        state['screensaver_active'] = False
+    value = nodeapps.is_on(value)
+    if not value and not was_on and not state['on_test_picture']:
+        return   # nothing changes
+    save_setting('test_mode', value)
+    if not state['chrome_process']:
+        return   # a closed browser stays closed, and starts with the picture
+    if value:
         if not was_on or not state['on_test_picture']:
             state['before_test'] = None if state['on_screensaver'] or state['on_test_picture'] else state['wanted_url']
-        goto_url(start_page())
+            state['stopped_below'] = state['stopped']
+        show_page(start_page())
     elif state['on_test_picture']:
-        goto_url(state['before_test'] or home_url())
+        state['stopped'] = state['stopped_below']
+        goto_url('about:blank' if state['stopped'] else state['before_test'] or home_url())
     schedule_auto_reset()
 
 
 def refresh_test_picture():
     """The network can come up, or the address change, while the picture is shown"""
-    if state['on_test_picture'] and test_picture_url() != state['test_picture']:
+    if state['on_test_picture'] and state['config'].get('test_mode') and test_picture_url() != state['test_picture']:
         goto_url(start_page())
 
 
@@ -390,7 +481,9 @@ def short(text):
     """For the log: the test picture is a whole page in one address, and the player has the one of the stream in its own"""
     if str(text).startswith((f'file://{quote(PLAYER_PAGE)}?', f"{state['player_address']}?")):
         return unquote(text.split('?', 1)[1])
-    return 'test picture' if str(text).startswith('data:') else text
+    if not str(text).startswith('data:'):
+        return text
+    return 'test picture' if text == state['test_picture'] else 'waiting page'
 
 
 # ── Video decoder of the device ───────────────────────────────────────────────
@@ -513,24 +606,22 @@ def _launch_browser(target_url=None):
         return
     state['screensaver_active'] = state['on_screensaver'] = state['screensaver_overlay'] = state['page_pending'] = False
     
-    url = target_url or start_page()
+    url = target_url or ('about:blank' if state['stopped'] else start_page())
     if url and url.lstrip().startswith('-'):
         # would be read as a browser option (Chromium has options that run programs)
         logger.error(f"Refusing URL that looks like a command-line option: {url}")
-        url = target_url = start_page()
-    deadline = time.monotonic() + state['config'].get('local_url_wait', 60)
-    while not wait_for_local_url(page_of(url), min(5, deadline - time.monotonic())):
-        if not state['running'] or time.monotonic() >= deadline:
-            logger.warning(f"{url} has no page yet, opening anyway")
-            state['page_pending'] = True
-            break
-        if not target_url:
-            url = start_page()  # an app that ignores its PORT is only found once it listens
+        url = start_page()
     state['on_test_picture'] = url == state['test_picture']
     state['wanted_url'] = url
+    state['failures'], state['loading_since'], state['shown_url'], state['crashed'] = 0, None, None, False
+    watch_app(url)
+    # the browser starts at once, with the waiting page when the app of the address is not there yet
+    problem = app_problem(url)
+    first = wait_for(url, problem) if problem else page_of(url)
+    state['wait'] = state['wait'] if problem else None
     if browser_engine() == 'wpe':
-        state['page_pending'] = state['page_pending'] or not can_connect(page_of(url))
-        launch_wpe(page_of(url))
+        state['page_pending'] = bool(problem) or not can_connect(page_of(url))
+        launch_wpe(first)
         return
     env = None
     if on_wayland():
@@ -546,7 +637,7 @@ def _launch_browser(target_url=None):
         debug=state['config'].get('debug_port', 9222),
         url=url_token
     )
-    cmd = [part.replace(url_token, page_of(url) or '') for part in shlex.split(template)]
+    cmd = [part.replace(url_token, first or '') for part in shlex.split(template)]
     if 'chrom' in os.path.basename(cmd[0]) and '--hide-scrollbars' not in cmd:
         cmd.insert(1, '--hide-scrollbars')  # would be a grey bar on the kiosk; pages still scroll by touch, wheel and keys
         cmd.insert(1, '--disable-domain-blocking-for-3d-apis')  # or no WebGL for a while after a crash of the graphics process
@@ -639,7 +730,34 @@ def close_extra_window(tab, target):
 
 def on_page_crash():
     logger.warning("The page crashed")
-    state['page_hangs'] = PAGE_HANGS   # the browser monitor starts the browser again
+    state['crashed'] = True   # the browser monitor starts the browser again
+
+
+def open_here(tab, url):
+    """The address of a new window or of a target=_blank link is loaded in the kiosk window"""
+    if not re.match(r'https?://', url or '', re.I):
+        return
+    logger.info(f"A new window is opened here: {url}")
+
+    def load():
+        try:
+            tab.call_method('Page.navigate', _timeout=NAVIGATE_TIMEOUT, url=url)
+        except Exception as e:
+            logger.warning(f"New window: {e}")
+    # not in the thread of the events: a message box of the page that is left would wait for it
+    threading.Thread(target=load, daemon=True).start()
+
+
+def on_frame_navigated(frame):
+    if not frame.get('parentId'):
+        state['main_frame'] = frame.get('id')
+        state['loading_since'] = None
+        state['shown_url'] = frame.get('unreachableUrl') or frame.get('url', '') + frame.get('urlFragment', '')
+
+
+def on_navigated_within_document(frame_id, url):
+    if frame_id == state.get('main_frame'):
+        state['shown_url'] = url
 
 
 def prepare_tab(tab):
@@ -647,7 +765,10 @@ def prepare_tab(tab):
     tab.set_listener('Inspector.targetCrashed', lambda **event: on_page_crash())
     if state['config'].get('suppress_dialogs', True):
         tab.set_listener('Page.javascriptDialogOpening', lambda **event: close_dialog(tab, event.get('type')))
-        tab.set_listener('Target.targetCreated', lambda **event: close_extra_window(tab, event.get('targetInfo', {})))
+    tab.set_listener('Target.targetCreated', lambda **event: close_extra_window(tab, event.get('targetInfo', {})))
+    tab.set_listener('Page.windowOpen', lambda **event: open_here(tab, event.get('url')))
+    tab.set_listener('Page.frameNavigated', lambda **event: on_frame_navigated(event.get('frame', {})))
+    tab.set_listener('Page.navigatedWithinDocument', lambda **event: on_navigated_within_document(event.get('frameId'), event.get('url')))
     tab.call_method('Inspector.enable', _timeout=5)
     tab.call_method('Page.enable', _timeout=5)
     tab.call_method('Target.setDiscoverTargets', _timeout=5, discover=True)
@@ -683,16 +804,33 @@ def tab_call(method, **params):
     with state['browser_lock']:
         if not state['chrome_process']:
             return None
+        is_navigation = method == 'Page.navigate'
         for retry in (False, True):
             try:
                 if retry or not state['chrome_tab']:
                     _connect_devtools()
-                return state['chrome_tab'].call_method(method, _timeout=5, **params) or {}
+                if is_navigation:
+                    state['loading_since'], state['shown_url'] = time.monotonic(), None
+                answer = state['chrome_tab'].call_method(method, _timeout=NAVIGATE_TIMEOUT if is_navigation else 5, **params) or {}
+                if is_navigation:
+                    state['loading_since'] = None
+                return answer
             except Exception as e:
                 error = e
+                # the server takes its time: the browser goes on loading, and loading it again would not help
+                if is_navigation and type(e).__name__ == 'TimeoutException' and devtools_answers():
+                    return {}
         _close_tab()   # the browser monitor connects again
         logger.error(f"{method}: {error}")
         return None
+
+
+def devtools_answers():
+    try:
+        state['chrome_tab'].call_method('Browser.getVersion', _timeout=5)
+        return True
+    except Exception:
+        return False
 
 
 # ── WPE WebKit (cog) ──────────────────────────────────────────────────────────
@@ -793,7 +931,7 @@ def check_browser():
                 if state['hardware_video'] and time.monotonic() - state['hardware_video'][1] < VIDEO_START_TIME:
                     video_crashed()
                 _terminate_browser()
-            _launch_browser()
+            _launch_browser(restart_url())
         elif browser_engine() != 'wpe' and not state['chrome_tab']:
             _connect_devtools()
             logger.info("Chrome connected")
@@ -812,61 +950,197 @@ def can_connect(url):
         return False
 
 
-# A page with which the server reports an error, such as while it starts again, counts as one of the browser
-PAGE_STATE = "(performance.getEntriesByType('navigation')[0]||{}).responseStatus>=500?'chrome-error:':location.protocol"
-BLACK_PAGE = "document.documentElement.replaceChildren(...document.querySelectorAll('#avk-screensaver'));document.documentElement.style.background='#000'"
+# The error page of the browser, and a page with which the server reports an error, such as while it starts again
+PAGE_STATE = ("location.protocol==='chrome-error:'?'chrome-error:':(s=>s===404||s>=500?'error:'+s:location.protocol)"
+              "((performance.getEntriesByType('navigation')[0]||{}).responseStatus)")
+NAVIGATE_TIMEOUT = 5     # then the browser is left to go on by itself, and commands do not wait any longer
+LOAD_TIMEOUT = 2 * 60
+MAX_PAUSE = 30
+PROBE_TIMEOUT = 5
+APP_CHECK = 5            # seconds between two looks at whether the app on the screen was started again
+WAITING_PAGE = ('<!DOCTYPE html><meta charset="utf-8"><title>__TITLE__</title>'
+                '<style>body{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2vh;'
+                'background:#0d1117;color:#e5e7eb;font-family:system-ui,sans-serif;text-align:center}'
+                'h1{margin:0;font-size:4vw;font-weight:600}p{margin:0;font-size:1.6vw;color:#7d9ab5}'
+                'i{width:4vw;height:4vw;border:.4vw solid #253040;border-top-color:#128FCF;border-radius:50%;'
+                'animation:t 1s linear infinite}@keyframes t{to{transform:rotate(1turn)}}</style>'
+                '<i></i><h1>__TITLE__</h1><p id="s">__REASON__</p>')
 
 
-def has_server_error(url):
-    if not url.startswith('http'):
-        return False
+def find_app(url):
+    """The uploaded app whose page this is, if one"""
+    if is_stream(url):
+        return None
     try:
-        with urlopen(Request(url, headers={'User-Agent': 'Mozilla/5.0', 'Accept': 'text/html,*/*;q=0.8'}), timeout=5):
-            return False
+        return nodeapps.find(url)
+    except (nodeapps.AppError, OSError):
+        return None
+
+
+def probe(url, who='The server'):
+    """'' when the page is there, as far as that can be told from here; otherwise what is wrong"""
+    if not re.match(r'https?://', url or '', re.I) or is_stream(url):
+        return ''
+    parts = urlsplit(url)
+    try:
+        headers = {'User-Agent': 'Mozilla/5.0', 'Accept': 'text/html,*/*;q=0.8'}
+        login, at, host = parts.netloc.rpartition('@')   # urlopen takes a login for a part of the host name
+        if at:
+            user, _, password = login.partition(':')
+            headers['Authorization'] = 'Basic ' + base64.b64encode(f'{unquote(user)}:{unquote(password)}'.encode()).decode()
+        address = quote(urlunsplit(parts._replace(netloc=host)), safe="/?&=%:#+,;@!$'()*-._~[]")
+        with urlopen(Request(address, headers=headers), timeout=PROBE_TIMEOUT):
+            return ''
     except HTTPError as e:
-        return e.code >= 500
-    except (OSError, HTTPException, ValueError):
-        return False   # the browser may do better
+        e.close()
+        return f'{who} answers with error {e.code} for {parts.path or "/"}' if e.code == 404 or e.code >= 500 else ''
+    except (InvalidURL, ValueError):
+        return ''   # an address that only the browser understands
+    except (OSError, HTTPException) as e:
+        if 'CERTIFICATE' in str(e):
+            return ''   # the browser may do better
+        return f'{who} does not answer yet'
 
 
-def recover_error_page():
-    """Chromium stays on its "This site can't be reached" page for good: show black instead, and
-    load the page again as soon as its server answers"""
-    with state['browser_lock']:
-        tab, url = state['chrome_tab'], state['wanted_url']
-        if not tab or not url:
-            return
-        r = tab.call_method('Runtime.evaluate', _timeout=5, expression=PAGE_STATE, returnByValue=True)
-        if r.get('result', {}).get('value') != 'chrome-error:' and not state['page_pending']:
-            state['page_error'] = False
-            return
-        tab.call_method('Runtime.evaluate', _timeout=5, expression=BLACK_PAGE)
-        if not state['page_error']:
-            logger.warning(f"{url} cannot be reached, trying until it works")
-            state['page_error'] = True
-    # Node-RED accepts connections before it has its pages, and "Cannot GET" would stay
-    page = page_of(url)
-    if can_connect(page) and wait_for_local_url(page, 1) and not has_server_error(page):
+def app_problem(url):
+    """Before a page of an app is loaded: Node-RED answers "Cannot GET" until its pages are there"""
+    name = find_app(url)
+    if not name:
+        return ''
+    problem = probe(url, 'The app')
+    if not problem:
+        return ''
+    try:
+        return nodeapps.waiting_reason(name, bool(state['config'].get('node_apps_enabled'))) or problem
+    except (nodeapps.AppError, OSError):
+        return problem
+
+
+def waiting_page(url, reason):
+    title = (state['app'] or {}).get('name') or urlsplit(url).netloc.rpartition('@')[2] or 'AVAkiOSC'
+    page = WAITING_PAGE.replace('__TITLE__', html.escape(title)).replace('__REASON__', html.escape(reason))
+    return 'data:text/html;charset=utf-8,' + quote(page)
+
+
+def wait_for(url, reason, pause=1):
+    """Notes that url is waited for; returns the page to show meanwhile"""
+    state['wait'] = {'url': url, 'next': time.monotonic() + pause, 'reason': reason}
+    return waiting_page(url, reason)
+
+
+def watch_app(url):
+    """Notes whose page is wanted, to load it again after that app was started again"""
+    name = find_app(url)
+    if not name:
+        state['app'] = None
+        return
+    try:
+        port = urlsplit(nodeapps.url(name)).port
+        started = nodeapps.started_at(name)
+    except (nodeapps.AppError, OSError, ValueError):
+        port, started = urlsplit(url).port, None
+    state['app'] = {'name': name, 'port': port, 'started': started, 'checked': time.monotonic()}
+
+
+def follow_app():
+    """After the app on the screen was started again or updated, its page is loaded again, on a new port too"""
+    app, url = state['app'], state['wanted_url']
+    if not app or is_black() or state['on_test_picture'] or not state['chrome_process'] or time.monotonic() - app['checked'] < APP_CHECK:
+        return
+    app['checked'] = time.monotonic()
+    try:
+        started = nodeapps.started_at(app['name'])
+        port = urlsplit(nodeapps.url(app['name'])).port
+    except (nodeapps.AppError, OSError, ValueError):
+        return
+    is_new = started is not None and app['started'] is not None and started != app['started']
+    app['started'] = started if started is not None else app['started']
+    parts = urlsplit(url)
+    if port and app['port'] and port != app['port'] and parts.port == app['port']:
+        url = urlunsplit(parts._replace(netloc=f'{parts.netloc.rpartition(":")[0]}:{port}'))
+        is_new = True
+    app['port'] = port
+    if is_new:
         with state['browser_lock']:
-            if state['chrome_tab'] is tab and state['wanted_url'] == url:
-                state['page_pending'] = False
-                tab.call_method('Page.navigate', _timeout=5, url=page)
+            if state['app'] is app and not is_black() and not state['on_test_picture']:
+                logger.info(f"{app['name']} was started again, loading its page")
+                goto_url(url, below_screensaver=state['screensaver_overlay'])
+
+
+def watch_page():
+    """One look at the page: waits for what is not there yet, and for errors, which Chromium would keep for good.
+    A screensaver over the page stays."""
+    if browser_engine() == 'wpe' or is_black() or state['on_test_picture'] or not state['chrome_tab'] or not state['wanted_url']:
+        return
+    tab, url, wait = state['chrome_tab'], state['wanted_url'], state['wait']
+    if not url.startswith(('http', 'file:')):
+        return
+    if wait and wait['url'] == url:
+        if time.monotonic() < wait['next']:
+            return
+        problem = app_problem(url) if state['app'] else probe(url)
+        with state['browser_lock']:
+            if state['wait'] is not wait or state['wanted_url'] != url or is_black():
+                return
+            if problem:
+                wait['next'] = time.monotonic() + 1
+                if problem != wait['reason']:
+                    wait['reason'] = problem
+                    tab_command('Runtime.evaluate', expression="{const s=document.getElementById('s');if(s&&location.protocol==='data:')"
+                                                               f"s.textContent={json.dumps(problem)}}}")
+            else:
+                state['wait'], state['page_pending'] = None, False
+                tab_command('Page.navigate', url=page_of(url))
+        return
+    with state['browser_lock']:
+        if state['chrome_tab'] is not tab or state['wanted_url'] != url:
+            return
+        if state['loading_since'] is not None:   # what is shown is still the page before
+            if time.monotonic() - state['loading_since'] < LOAD_TIMEOUT:
+                return
+            problem = 'The page does not load'
+        else:
+            value = tab.call_method('Runtime.evaluate', _timeout=5, expression=PAGE_STATE, returnByValue=True).get('result', {}).get('value')
+            if value == 'chrome-error:':
+                problem = probe(url) or 'The page cannot be loaded'
+            elif str(value).startswith('error:'):
+                problem = f"The {'app' if state['app'] else 'server'} answers with error {value[6:]}"
+            elif state['page_pending']:
+                problem = probe(url)
+                state['page_pending'] = bool(problem)
+            else:
+                state['failures'] = 0
+                return
+            if not problem:
+                return
+        state['failures'] += 1
+        if state['failures'] == 1:
+            logger.warning(f"{url}: {problem}, trying until it works")
+        state['loading_since'], state['page_pending'] = None, False
+        # through tab_call and not goto_url, which would take the screensaver away
+        tab_command('Page.navigate', url=wait_for(url, problem, min(2 ** state['failures'], MAX_PAUSE)))
+        state['loading_since'] = None
 
 
 def recover_wpe_page():
     """WPE cannot say whether it shows an error page. It does when the server could not be reached."""
     url = state['wanted_url']
     page = page_of(url)
-    if state['page_pending'] and browser_ready() and can_connect(page) and wait_for_local_url(page, 1):
+    if not is_black() and state['page_pending'] and browser_ready() and can_connect(page) and wait_for_local_url(page, 1):
         with state['browser_lock']:
             if state['wanted_url'] == url and cogctl('open', page):
                 logger.info(f"{short(url)} can be reached now")
-                state['page_pending'] = False
+                state['page_pending'], state['wait'] = False, None
+
+
+def restart_url():
+    """The page that a new browser shows instead of the present one; None for the usual one"""
+    return None if state['on_test_picture'] or state['on_screensaver'] else state['wanted_url']
 
 
 def restart_browser():
     """With the page that it shows now"""
-    url = None if state['on_test_picture'] or state['on_screensaver'] else state['wanted_url']
+    url = restart_url()
     _terminate_browser()
     _launch_browser(url)
 
@@ -874,7 +1148,15 @@ def restart_browser():
 def restart_hung_page():
     """A page that hangs answers nothing any more, and one that crashed never comes back by itself"""
     with state['browser_lock']:
-        if not state['was_connected'] or not state['config'].get('watchdog', True):
+        if state['crashed'] and state['was_connected']:   # whatever the watchdog switch says
+            state['crashed'], state['page_hangs'] = False, 0
+            logger.warning("Starting the browser again after the crash of the page")
+            restart_browser()
+            return
+        loading = state['loading_since']
+        # while a server takes its time, Chromium answers nothing either: that is watched as a load, not as a hang
+        is_loading = loading is not None and time.monotonic() - loading < LOAD_TIMEOUT
+        if not state['was_connected'] or not state['config'].get('watchdog', True) or is_loading:
             state['page_hangs'] = 0
             return
         if state['page_hangs'] < PAGE_HANGS:
@@ -1191,7 +1473,6 @@ def init_browser_monitor_thread():
                     recover_graphics()
                     limit_cache()
                     keep_on_top()
-                    recover_error_page()
                 refresh_test_picture()
             except Exception as e:
                 logger.error(f"Browser monitor error: {e}")
@@ -1237,25 +1518,43 @@ def _terminate_browser():
 
 def goto_url(url, below_screensaver=False):
     """Navigate to URL; True on success"""
+    problem = app_problem(url)   # outside the lock, as it can take seconds
+    # WPE shows nothing at all while a server cannot be reached
+    if not problem and browser_engine() == 'wpe' and not is_stream(url) and not can_connect(url):
+        problem = 'The server does not answer yet'
+    # in one go: nothing may see the new page with the address of the one before
+    with state['browser_lock']:
+        return _goto_url(url, problem, below_screensaver)
+
+
+def _goto_url(url, problem, below_screensaver):
     if state['screensaver_overlay'] and not below_screensaver:
         lift_screensaver(is_now=True)
         state['screensaver_overlay'] = False
+    state['wait'], state['failures'] = None, 0
+    watch_app(url)
+    page = wait_for(url, problem) if problem else page_of(url)
     if browser_engine() == 'wpe':
-        ok = browser_ready() and cogctl('open', page_of(url))
+        ok = browser_ready() and cogctl('open', page)
     else:
-        ok = tab_command("Page.navigate", url=page_of(url))
+        ok = tab_command("Page.navigate", url=page)
     if ok:
         state['on_screensaver'] = below_screensaver or url.startswith(f'file://{SCREENSAVER_PAGE}')
         state['on_test_picture'] = url == state['test_picture']
         state['wanted_url'] = url
-        state['page_pending'] = browser_engine() == 'wpe' and not can_connect(page_of(url))
+        state['page_pending'] = browser_engine() == 'wpe' and (bool(problem) or not can_connect(page_of(url)))
         logger.info(f"Navigated: {short(url)}")
         schedule_auto_reset()
+    else:
+        state['wait'] = None
     return ok
 
 
 def refresh_page():
     """Reload current page"""
+    if state['wait'] or state['page_pending']:
+        goto_url(state['wanted_url'], below_screensaver=state['screensaver_overlay'])
+        return
     if browser_engine() == 'wpe':
         ok = browser_ready() and cogctl('reload')
     else:
@@ -1265,18 +1564,34 @@ def refresh_page():
         schedule_auto_reset()
 
 
+def profile_dirs():
+    """The folders of Chromium with the data of the pages and with the cache"""
+    given = [part.split('=', 1)[1] for part in shlex.split(browser_command()) if part.startswith('--user-data-dir=')]
+    program = os.path.basename(shlex.split(browser_command())[0])
+    name = next((folder for folder in ('google-chrome', 'chromium-browser') if folder in program), 'chromium')
+    data = os.path.expanduser(given[-1] if given else f'~/.config/{name}')
+    # only what is Chromium's own, whatever the folder is
+    return [os.path.join(data, 'Default'), *map(os.path.expanduser, CHROMIUM_CACHES)]
+
+
 def purge_browser_data():
-    """Clear cache and cookies"""
-    if browser_engine() == 'wpe':
-        # cogctl has no clear-data command: restart cog with empty cache/data directories
-        terminate_chrome()
-        for d in WPE_DATA_DIRS:
-            shutil.rmtree(os.path.expanduser(d), ignore_errors=True)
+    """Clears the cache, cookies and all storage of all pages. The page stays."""
+    if browser_engine() != 'wpe' and state['chrome_process']:
+        if (tab_command('Network.clearBrowserCache') and tab_command('Network.clearBrowserCookies')
+                and tab_command('Storage.clearDataForOrigin', origin='*', storageTypes='all')):
+            logger.info("Data cleared")
+            return
+        logger.warning("The browser cannot clear its data now, starting it without them")
+    with state['browser_lock']:
+        # cogctl has no clear-data command: WPE always starts again with empty folders
+        is_running, url, wanted = state['chrome_process'] is not None, restart_url(), state['browser_wanted']
+        if is_running:
+            terminate_chrome()
+        for folder in WPE_DATA_DIRS if browser_engine() == 'wpe' else profile_dirs():
+            shutil.rmtree(os.path.expanduser(folder), ignore_errors=True)
         logger.info("Data cleared")
-        launch_chrome()
-        return
-    if tab_command("Network.clearBrowserCache") and tab_command("Network.clearBrowserCookies"):
-        logger.info("Data cleared")
+        if is_running:
+            launch_chrome(url)
 
 
 def query_status():
@@ -1294,25 +1609,104 @@ def schedule_auto_reset():
     """Schedule automatic reset timer"""
     if state['reset_timer']:
         state['reset_timer'].cancel()
-    if state['config'].get('test_mode'):
-        return  # the picture stays until it is switched off
+        state['reset_timer'] = None
+    if state['config'].get('test_mode') or state['stopped']:
+        return  # the picture stays until it is switched off, the black page until the next command
     
     interval = state['config'].get('reset_time', 0)
     if isinstance(interval, (int, float)) and interval > 0:
         def execute_reset():
-            if state['on_screensaver']:
-                return  # the screensaver stays until somebody is there
-            if is_stream(state['wanted_url']) and state['wanted_url'] == home_url():
-                schedule_auto_reset()   # it connects again by itself, and would only be interrupted
-                return
-            logger.info("Auto-reset")
-            state['screensaver_active'] = False   # a remote goto may have replaced it
-            if not goto_url(home_url()) and state['browser_wanted']:
-                schedule_auto_reset()
+            with state['browser_lock']:   # or a "stop" meanwhile would be undone
+                if state['on_screensaver'] or state['stopped']:
+                    return  # the screensaver stays until somebody is there
+                if is_stream(state['wanted_url']) and state['wanted_url'] == home_url():
+                    schedule_auto_reset()   # it connects again by itself, and would only be interrupted
+                    return
+                logger.info("Auto-reset")
+                state['screensaver_active'] = False   # a remote goto may have replaced it
+                if not goto_url(home_url()) and state['browser_wanted']:
+                    schedule_auto_reset()
         
         state['reset_timer'] = threading.Timer(interval, execute_reset)
         state['reset_timer'].start()
         logger.info(f"Reset timer: {interval}s")
+
+
+# ── State for the WebAdmin ────────────────────────────────────────────────────
+
+def state_file():
+    """Which page is shown or wanted, and what is on the screen. webadmin.py has the same expression."""
+    run = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+    return os.path.join(run if os.path.isdir(run) else os.path.expanduser('~/.cache'), 'avakiosc-state.json')
+
+
+def screen_state():
+    """'page', 'black', 'test', 'screensaver', or None when there is no browser"""
+    if not state['chrome_process']:
+        return None
+    if state['on_test_picture']:
+        return 'test'
+    if state['screensaver_overlay'] or state['on_screensaver']:
+        return 'screensaver'
+    return 'black' if is_black() else 'page'
+
+
+def shown_address():
+    """The address that a person would type: of the page under the test picture or the screensaver"""
+    url = state['wanted_url']
+    if not state['chrome_process']:
+        return None
+    if state['on_test_picture']:
+        return state['before_test'] or state['home_seen']
+    if url and url.startswith(f'file://{SCREENSAVER_PAGE}'):
+        return state['home_seen']
+    # where somebody went from the wanted page; the player, the waiting page and error pages are not addresses
+    shown = state['shown_url']
+    if url and not state['wait'] and not is_stream(url) and not is_black() and shown \
+            and shown.startswith(('http:', 'https:', 'file:')) and not shown.startswith(f'file://{quote(PLAYER_PAGE)}'):
+        return shown
+    return url
+
+
+publish_lock = threading.Lock()
+
+
+def publish_state():
+    """Writes the state file, only after a change"""
+    with publish_lock:
+        if not state['running']:
+            return   # the file is removed at the end
+        data = {'url': shown_address(), 'screen': screen_state()}
+        try:
+            path = state_file()
+            if data == state['published'] and os.path.exists(path):
+                return
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.avakiosc-state-')   # mode 0600: addresses can have logins
+            with open(fd, 'w') as f:
+                json.dump(data, f)
+            os.replace(tmp, path)
+            state['published'] = data
+        except (OSError, AttributeError) as e:
+            logger.debug(f"State file: {e}")
+
+
+def init_page_thread():
+    def loop():
+        last = None
+        while state['running']:
+            time.sleep(1)
+            try:
+                publish_state()
+                follow_app()
+                watch_page()
+                last = None
+            except Exception as e:
+                if str(e) != last:   # not every second while a browser starts
+                    last = str(e)
+                    logger.warning(f"Page check: {e}")
+
+    threading.Thread(target=loop, daemon=True).start()
 
 
 class InputActivity:
@@ -1413,7 +1807,7 @@ def apply_input_blocks(sys_root='/sys/class/input', udev_root='/run/udev/data'):
 
 def set_input_option(name, value):
     """hide_cursor, disable_touch, disable_keyboard: at once"""
-    save_setting(name, is_on(value))
+    save_setting(name, nodeapps.is_on(value))
     if name != 'hide_cursor':
         state['input_error'] = False
         apply_input_blocks()
@@ -1670,7 +2064,7 @@ def lift_screensaver(is_now=False):
 def activate_screensaver():
     """Protects the screen from burn-in while nobody is there"""
     with state['browser_lock']:
-        if state['screensaver_active'] or state['config'].get('test_mode'):
+        if state['screensaver_active'] or state['config'].get('test_mode') or is_black():
             return
         # A stream takes the place of the screensaver. So a page that is opened remotely after it stays, as after the screensaver
         if is_stream(state['wanted_url']) or is_stream(home_url()):
@@ -1725,6 +2119,10 @@ def watch_screensaver():
     input_activity.is_new.clear()
     if is_input and state['screensaver_active'] and has_x_idle():
         time.sleep(0.05)   # the X server hears of it a moment later
+    if not state['config'].get('screensaver_enabled', True) or is_black():
+        deactivate_screensaver()   # switched off while it was on the screen
+        state['screensaver_at'] = None
+        return 2
     timeout = state['config'].get('screensaver_timeout', 120)
     idle = get_idle_seconds()
     if idle is None or not browser_ready():
@@ -1744,9 +2142,21 @@ def watch_screensaver():
     return 1
 
 
+def end_screensaver():
+    """A command shows a page: the screensaver goes. screensaver_active stays, so the page stays until somebody
+    has been there. After the black page the idle time starts anew."""
+    with state['browser_lock']:
+        if state['screensaver_overlay']:
+            lift_screensaver(is_now=True)
+        state['screensaver_overlay'] = state['on_screensaver'] = False
+        state['screensaver_at'] = None
+        if is_black():
+            state['screensaver_active'] = False
+            state['woken_at'] = time.monotonic()
+
+
 def init_screensaver_thread():
-    if not state['config'].get('screensaver_enabled', True):
-        return
+    """Always there, because the screensaver can be switched on without a restart"""
     input_activity.start()
 
     def loop():
@@ -1802,7 +2212,7 @@ def init_scheduler_thread():
             try:
                 # not localtime() without a value: its clock can still be in the minute before
                 due = [entry for entry in read_schedules() if schedule_is_due(entry, time.localtime(minute * 60))]
-                if due and (state['screensaver_overlay'] or not state['on_screensaver']):
+                if due and not is_black() and (state['screensaver_overlay'] or not state['on_screensaver']):
                     logger.info(f"Reload, scheduled for {due[0].get('time')}")
                     refresh_page()
             except Exception as e:
@@ -1825,10 +2235,35 @@ def show_app(name):
 
 def show_page(url):
     """Opens the page, and the browser first if it is closed"""
+    end_screensaver()
+    state['stopped'] = False
     if state['chrome_process']:
         goto_url(url)
     else:
         launch_chrome(url)
+
+
+def stop_page():
+    """Black until the next command that shows a page. The browser keeps running."""
+    with state['browser_lock']:
+        state['stopped'] = True
+        if state['reset_timer']:
+            state['reset_timer'].cancel()
+            state['reset_timer'] = None
+        end_screensaver()
+        state['screensaver_active'] = False
+        if state['chrome_process']:
+            goto_url('about:blank')
+        state['wanted_url'], state['wait'], state['app'] = 'about:blank', None, None
+        state['on_test_picture'] = state['page_pending'] = False
+
+
+def reload_command():
+    if not state['chrome_process']:
+        launch_chrome()   # black again after "stop"
+    elif not state['stopped']:
+        end_screensaver()
+        refresh_page()
 
 
 def run_as_root(*command):
@@ -1843,49 +2278,122 @@ def run_as_root(*command):
     threading.Thread(target=run, daemon=True).start()
 
 
+def restart_everything():
+    """The apps that start with AVAkiOSC too, as with the desktop app, where they are part of the program"""
+    try:
+        nodeapps.restart_autostart(bool(state['config'].get('node_apps_enabled')))
+    except (nodeapps.AppError, OSError) as e:
+        logger.error(f"Restart the apps: {e}")
+    run_as_root('systemctl', 'restart', 'avakiosc.service')
+
+
+def seconds_of(value):
+    """Whole seconds of set_reset_time, or None. An OSC controller may send them as a float."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    return int(value) if re.fullmatch(r'\d{1,9}', str(value), re.ASCII) else None
+
+
 def dispatch_command(cmd_name, cmd_params):
     """Dispatch command to appropriate handler"""
     logger.info(f"Cmd: {cmd_name} {cmd_params}")
+    url = cmd_params.get('url')
+    if cmd_name in ('start', 'goto', 'restart') and url not in (None, ''):
+        try:
+            url = nodeapps.check_url(url)
+        except nodeapps.AppError as e:
+            logger.warning(f"{cmd_name}: {e}")
+            return
     
-    if cmd_name == 'start':
-        if state['chrome_process']:
-            goto_url(cmd_params.get('url') or home_url())
-        else:
-            launch_chrome(cmd_params.get('url'))
+    if cmd_name in ('start', 'goto'):
+        show_page(url or home_url())
     elif cmd_name == 'home':
         show_page(home_url())
     elif cmd_name == 'app':
         show_app(cmd_params.get('name'))
     elif cmd_name == 'test_mode':
-        set_test_mode(cmd_params.get('value', 1))
+        set_test_mode(cmd_params.get('value'))
     elif cmd_name == 'restart_app':
-        run_as_root('systemctl', 'restart', 'avakiosc.service')
+        threading.Thread(target=restart_everything, daemon=True).start()
     elif cmd_name == 'sync_ntp':
         run_as_root('/usr/local/sbin/avakiosc-ntp', 'sync')
     elif cmd_name == 'stop':
-        terminate_chrome()
+        stop_page()
     elif cmd_name == 'restart':
+        end_screensaver()
+        state['stopped'] = False
         terminate_chrome()
         time.sleep(1)
-        launch_chrome(cmd_params.get('url'))
+        launch_chrome(url or None)
     elif cmd_name == 'reload':
-        refresh_page()
-    elif cmd_name == 'goto':
-        if cmd_params.get('url'):
-            goto_url(cmd_params['url'])
+        reload_command()
     elif cmd_name == 'clear':
         purge_browser_data()
     elif cmd_name == 'status':
         logger.info(f"Status: {query_status()}")
     elif cmd_name == 'always_on_top':
-        save_setting('always_on_top', is_on(cmd_params.get('value', 1)))
+        save_setting('always_on_top', nodeapps.is_on(cmd_params.get('value')))
     elif cmd_name == 'hardware_video':
-        set_hardware_video(is_on(cmd_params.get('value', 1)))
+        set_hardware_video(nodeapps.is_on(cmd_params.get('value')))
     elif cmd_name in ('hide_cursor', 'disable_touch', 'disable_keyboard'):
-        set_input_option(cmd_name, cmd_params.get('value', 1))
+        set_input_option(cmd_name, cmd_params.get('value'))
+    elif cmd_name == 'launch_at_login':
+        if not nodeapps.is_on(cmd_params.get('value')):
+            logger.warning("launch_at_login: This device always starts AVAkiOSC")
+    elif cmd_name in ('watchdog', 'quit_app'):
+        logger.warning(f"{cmd_name} is refused from OSC and UDP: use the WebAdmin")
     elif cmd_name == 'set_reset_time':
-        save_setting('reset_time', max(int(cmd_params.get('seconds', 0)), 0))
+        seconds = seconds_of(cmd_params.get('seconds'))
+        if seconds is None:
+            logger.warning(f"set_reset_time needs a number of seconds, not {cmd_params.get('seconds')!r}")
+        else:
+            save_setting('reset_time', seconds)
+            schedule_auto_reset()
+    else:
+        logger.warning(f"Unknown command: {cmd_name}")
+    publish_state()
+
+
+def reload_config():
+    """Reads the file again after the WebAdmin has saved it, and applies what differs. Never opens another page."""
+    try:
+        config = load_config(config_path())
+    except (OSError, ValueError, yaml.YAMLError) as e:
+        logger.error(f"Reload config, keeping the present settings: {e}")
+        return
+    old = state['config']
+    changed = {key for key in {*old, *config} if old.get(key) != config.get(key)}
+    if 'hardware_video' in changed:
+        set_hardware_video(bool(config.get('hardware_video', True)))
+    state['config'] = config
+    logger.info(f"Reloaded config, changed: {', '.join(sorted(map(str, changed))) or 'nothing'}")
+    if changed & {'reset_time', 'test_mode'}:
         schedule_auto_reset()
+    if changed & {'screensaver_enabled', 'screensaver_timeout'}:
+        state['woken_at'] = time.monotonic()
+    state['input_error'] = False
+    apply_input_blocks()
+    if 'hide_cursor' in changed:
+        with state['browser_lock']:
+            if state['chrome_tab']:
+                try:
+                    apply_cursor(state['chrome_tab'])
+                except Exception as e:
+                    logger.error(f"Mouse pointer: {e}")
+    if 'screen_rotation' in changed and on_wayland():
+        apply_wayland_rotation()
+    publish_state()
+
+
+def on_reload_config(client, *unused):
+    """Only from this device. The WebAdmin sends from osc_bind when that is one address of it."""
+    ip = client[0]
+    if not (ip.startswith('127.') or ip == '::1' or ip == state['config'].get('osc_bind')):
+        logger.warning(f"reload_config is only for this device: {ip}")
+        return
+    reload_config()
 
 
 def keep_trying(name, listen):
@@ -1910,33 +2418,36 @@ class KioskOSCServer(BlockingOSCUDPServer):
     """OSC server that only takes commands from allowed_ips and from this device (the WebAdmin). One after the
     other, because a flood of them would otherwise need a thread for each."""
 
+    max_packet_size = 65535
+
     def verify_request(self, request, client_address):
         ip = client_address[0]
-        if ip not in ('127.0.0.1', state['config'].get('osc_bind')) and not validate_client_ip(ip):
+        if ip != state['config'].get('osc_bind') and not validate_client_ip(ip):
             logger.warning(f"Blocked: {ip}")
             return False
         return super().verify_request(request, client_address)
 
 
-SWITCHES = ('hide_cursor', 'disable_touch', 'disable_keyboard', 'test_mode', 'always_on_top', 'hardware_video')
+SWITCHES = ('hide_cursor', 'disable_touch', 'disable_keyboard', 'test_mode', 'always_on_top', 'hardware_video', 'launch_at_login',
+            'watchdog')
 
 
 def init_osc_protocol():
     """Initialize OSC protocol server"""
     disp = Dispatcher()
-    disp.map("/start", lambda a, *args: dispatch_command('start', {'url': args[0] if args else None}))
-    disp.map("/stop", lambda a, *args: dispatch_command('stop', {}))
-    disp.map("/restart", lambda a, *args: dispatch_command('restart', {'url': args[0] if args else None}))
-    disp.map("/reload", lambda a, *args: dispatch_command('reload', {}))
-    disp.map("/goto", lambda a, url: dispatch_command('goto', {'url': url}))
-    disp.map("/set_reset_time", lambda a, s: dispatch_command('set_reset_time', {'seconds': s}))
-    disp.map("/app", lambda a, name, *args: dispatch_command('app', {'name': name}))
-    for name in ('home', 'restart_app', 'sync_ntp'):
-        disp.map(f"/{name}", lambda a, *args: dispatch_command(a.lstrip('/'), {}))
-    for name in SWITCHES:
-        disp.map(f"/{name}", lambda a, value=1, *args: dispatch_command(a.lstrip('/'), {'value': value}))
-    disp.map("/clear", lambda a, *args: dispatch_command('clear', {}))
-    disp.map("/status", lambda a, *args: dispatch_command('status', {}))
+    def command(address, *args):
+        name = address.lstrip('/')
+        value = args[0] if args else None   # more arguments are ignored
+        key = {'start': 'url', 'goto': 'url', 'restart': 'url', 'set_reset_time': 'seconds', 'app': 'name'}.get(name)
+        if name in SWITCHES:
+            key = 'value'
+        dispatch_command(name, {key: value} if key else {})
+
+    for name in ('start', 'stop', 'restart', 'reload', 'goto', 'set_reset_time', 'app', 'home', 'restart_app', 'sync_ntp',
+                 'clear', 'status', 'quit_app', *SWITCHES):
+        disp.map(f"/{name}", command)
+    disp.map("/reload_config", lambda client, address, *args: on_reload_config(client), needs_reply_address=True)
+    disp.set_default_handler(lambda address, *args: logger.warning(f"Unknown command: {address}"))
     
     state['osc_server'] = KioskOSCServer(
         (state['config'].get('osc_bind', '0.0.0.0'), state['config'].get('osc_port', 9000)),
@@ -1959,7 +2470,7 @@ def init_udp_protocol():
     def udp_receiver_loop():
         while state['running']:
             try:
-                packet, sender = state['udp_socket'].recvfrom(4096)
+                packet, sender = state['udp_socket'].recvfrom(65535)
                 sender_ip = sender[0]
                 
                 if not validate_client_ip(sender_ip):
@@ -1984,7 +2495,7 @@ def init_udp_protocol():
                 if verb in ['start', 'restart', 'goto']:
                     params['url'] = arguments[0] if arguments else None
                 elif verb == 'set_reset_time':
-                    params['seconds'] = arguments[0] if arguments else 0
+                    params['seconds'] = arguments[0] if arguments else None
                 elif verb == 'app':
                     params['name'] = arguments[0] if arguments else ''
                 elif verb in SWITCHES and arguments:
@@ -2017,6 +2528,7 @@ def main():
     init_browser_monitor_thread()
     init_monitor_thread()
     init_scheduler_thread()
+    init_page_thread()
     
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
@@ -2034,6 +2546,11 @@ def main():
     
     logger.info("Shutdown")
     terminate_chrome()
+    with publish_lock:
+        try:
+            os.remove(state_file())
+        except OSError:
+            pass
     if state['osc_server']:
         state['osc_server'].shutdown()
     if state['udp_socket']:

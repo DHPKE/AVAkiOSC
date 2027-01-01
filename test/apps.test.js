@@ -543,7 +543,7 @@ describe('apps', { concurrency: 6 }, () => {
     fs.rmSync(file)
     fs.mkdirSync(file) // cannot be written now
     manager.setEnabled(true)
-    assert.deepEqual([manager.getState('a'), manager.getState('b')], ['activating', 'active'])
+    assert.deepEqual([manager.getState('a'), manager.getState('b')], ['restarting', 'active'])
     await until(() => manager.processes.get('a').crashes > 1, 'second attempt')
     fs.rmdirSync(file)
     await until(() => manager.getState('a') === 'active', 'start')
@@ -662,6 +662,139 @@ describe('apps', { concurrency: 6 }, () => {
     await new Promise((resolve) => setTimeout(resolve, 1200))
     assert.deepEqual(manager.names(), [])
     assert.equal(await get(url), '')
+  })
+
+  test('installs a working app again, and keeps what it writes meanwhile', async () => {
+    const manager = createManager()
+    const { name, port } = await install(manager, { 'package.json': '{"name":"demo"}', 'index.js': SERVER })
+    const url = `http://localhost:${port}/`
+    await until(async () => (await get(url)).startsWith('hello'), 'page')
+    const before = manager.readMeta(name).current
+    const [{ started_at: startedAt }] = manager.list()
+    const { runTool } = manager
+    manager.runTool = async (...args) => { // npm takes a while, and the app goes on
+      fs.writeFileSync(path.join(manager.versions, before, 'app', 'saved.json'), 'written by the app')
+      return runTool.apply(manager, args)
+    }
+    manager.reinstall(name)
+    assert.equal(manager.list()[0].status, 'installing')
+    assert.throws(() => manager.reinstall(name), /demo is still being installed/)
+    assert.match(await get(url), /hello/, 'the old version runs meanwhile')
+    await until(() => !manager.readMeta(name).installing, 'installation')
+    manager.runTool = runTool
+    const { current, error, port: after, copied } = manager.readMeta(name)
+    assert.deepEqual([current !== before, error, after, copied], [true, null, port, undefined])
+    assert.deepEqual(fs.readdirSync(manager.versions), [current])
+    assert.equal(fs.readFileSync(path.join(manager.versions, current, 'app', 'saved.json'), 'utf8'), 'written by the app')
+    await until(async () => (await get(url)).startsWith('hello'), 'page again')
+    assert.ok(manager.list()[0].started_at > startedAt)
+
+    // Without internet
+    await manager.stop(name)
+    manager.runTool = async () => { throw new Error('no internet') }
+    manager.retry(name)
+    await until(() => !manager.readMeta(name).installing, 'failure')
+    assert.deepEqual([manager.readMeta(name).current, manager.readMeta(name).error], [current, 'Update failed: no internet. The previous version stays'])
+    assert.deepEqual(fs.readdirSync(manager.versions), [current])
+    assert.equal(manager.getState(name), 'inactive', 'a stopped app stays stopped')
+    manager.runTool = runTool
+
+    // Deleted while it is copied
+    manager.reinstall(name)
+    await manager.delete(name)
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+    assert.deepEqual([manager.names(), fs.readdirSync(manager.versions), fs.readdirSync(manager.state)], [[], [], []])
+  })
+
+  test('an upload after an interrupted reinstall wins over what was written before', async () => {
+    const dir = createDir()
+    let manager = createManager(dir)
+    const { name } = await install(manager, { 'package.json': '{"name":"demo"}', 'index.js': 'setInterval(() => {}, 1000)', 'flows.txt': 'one' })
+    await manager.close()
+    const meta = manager.readMeta(name)
+    manager.writeMeta(name, { ...meta, installing: true, candidate: 'cut', newPort: meta.port, copied: 1 })
+    manager = createManager(dir)
+    assert.equal(manager.readMeta(name).copied, undefined)
+    manager.changeMeta(name, { copied: 1 })
+    await install(manager, { 'package.json': '{"name":"demo"}', 'index.js': 'setInterval(() => {}, 1000)', 'flows.txt': 'two' })
+    assert.equal(fs.readFileSync(path.join(manager.versions, manager.readMeta(name).current, 'app', 'flows.txt'), 'utf8'), 'two')
+  })
+
+  test('refuses a wrong name or port with the sentences of the Debian kiosk', async () => {
+    const manager = createManager()
+    const file = () => save('setInterval(() => {}, 1000)', 'a.js')
+    await assert.rejects(manager.upload(file(), { fileName: 'a.js', name: 'No Name' }), { message: 'Name: only lowercase letters, digits, - and _ (up to 40 characters)' })
+    await assert.rejects(manager.upload(file(), { fileName: 'a.js', port: 80 }), { message: 'The port must be between 1024 and 65535' })
+    await assert.rejects(manager.upload(file(), { fileName: 'a.js', port: 8080 }), { message: 'Port 8080 is used by another app or by AVAkiOSC' })
+  })
+
+  test('ends npm when an app is deleted during its installation', async () => {
+    const manager = createManager()
+    const marker = path.join(createDir(), 'building')
+    const build = `node -e "require('fs').writeFileSync(${JSON.stringify(marker).replaceAll('\\\\', '/').replaceAll('"', "'")}, String(process.pid)); setTimeout(() => {}, 60000)"`
+    const { name } = await manager.upload(save(zip({ 'package.json': JSON.stringify({ name: 'slow', scripts: { build } }), 'index.js': '' }), 'slow.zip'), { fileName: 'slow.zip', port: FIRST_PORT + ++count })
+    const pid = Number(await until(() => fs.existsSync(marker) && fs.readFileSync(marker, 'utf8'), 'build'))
+    await manager.delete(name)
+    const isRunning = () => { try { return process.kill(pid, 0) } catch { return false } }
+    await until(() => !isRunning(), 'end of the build', 5000)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    assert.deepEqual([manager.names(), fs.readdirSync(manager.versions), fs.readdirSync(manager.state)], [[], [], []])
+  })
+
+  test('shows an app that keeps crashing as restarting, then as failed, and writes both into its log', async () => {
+    const manager = createManager()
+    const { name } = await install(manager, Buffer.from('process.exit(3)'), { fileName: 'crash.js' })
+    await until(() => manager.getState(name) === 'restarting', 'restarting')
+    const stamp = '── \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d '
+    await until(() => manager.getState(name) === 'failed', 'failed')
+    assert.match(manager.getLog(name), new RegExp(`${stamp}started ──\n${stamp}ended \\(exit 3\\), starts again in 2 s ──\n${stamp}started ──\n${stamp}ended \\(exit 3\\), starts again in 4 s`))
+    assert.equal(manager.list()[0].started_at, null)
+  })
+
+  test('says when nothing listens on the port', async () => {
+    const manager = createManager(undefined, { portGrace: 0 })
+    const { name, port } = await install(manager, Buffer.from('setInterval(() => {}, 1000)'), { fileName: 'quiet.js' })
+    const item = () => manager.list()[0]
+    await until(() => item().listening === false, 'note')
+    assert.equal(item().note, `Nothing listens on port ${port} (the app should use process.env.PORT).`)
+    assert.deepEqual(['name', 'title', 'kind', 'status', 'state', 'port', 'url', 'page', 'autostart', 'error', 'note', 'started_at'].filter((key) => !(key in item())), [])
+    assert.deepEqual([item().title, item().page, item().name], [name, '/', name])
+  })
+
+  test('answers like the Debian kiosk', async () => {
+    const manager = createManager()
+    const switched = []
+    const shown = []
+    const handle = createAppRoutes(manager, { getHomeApp: () => '', setEnabled: (on) => switched.push(on), show: (url) => shown.push(url) })
+    const server = http.createServer((q, r) => handle(q, r, new URL(q.url, 'http://x'))).listen(0)
+    await once(server, 'listening')
+    const base = `http://127.0.0.1:${server.address().port}/api/apps`
+    const post = async (route, body) => {
+      const response = await fetch(base + route, { method: 'POST', headers: { 'X-AVAkiOSC': '1' }, body })
+      return [response.status, (await response.json()).error]
+    }
+    for (const route of ['/-/enabled', '/enabled']) assert.deepEqual(await post(route, '{"enabled":true}'), [200, undefined])
+    assert.deepEqual(await post('/enabled', '{"enabled":"false"}'), [400, 'enabled has to be true or false'])
+    assert.deepEqual(await post('/enabled', '{'), [400, 'The request is not valid JSON'])
+    assert.deepEqual(await post('/enabled', ' '.repeat(2 * 1024 * 1024)), [413, 'The request is too long'])
+    assert.deepEqual(switched, [true, true])
+    assert.deepEqual(await post('/nothing/dance', '{}'), [404, 'Not found'])
+    assert.deepEqual(await post('?filename=a.js&port=80x', 'x'), [400, 'The port must be a number'])
+    assert.deepEqual(await post('?filename=a.js', ''), [400, 'The file is empty'])
+    assert.equal((await (await fetch(base)).json()).home, null)
+    for (const action of ['reinstall', 'retry']) assert.deepEqual(await post(`/gone/${action}`, '{}'), [400, 'There is no such app'])
+
+    // An app without a page of its own shows the page that is asked for
+    const { name, port } = await install(manager, Buffer.from('setInterval(() => {}, 1000)'), { fileName: 'quiet.js' })
+    const work = path.join(manager.versions, manager.readMeta(name).current, 'spec.json')
+    fs.writeFileSync(work, JSON.stringify({ ...JSON.parse(fs.readFileSync(work, 'utf8')), page: '' }))
+    assert.deepEqual(await post(`/${name}/show`, '{}'), [400, 'This app has no page. Enter one under Data'])
+    assert.deepEqual(await post(`/${name}/show`, '{"page":"/a"}'), [200, undefined])
+    assert.deepEqual(shown, [`http://localhost:${port}/a`])
+    assert.deepEqual(await post(`/${name}/reinstall`, '{}'), [200, undefined])
+    await until(() => !manager.readMeta(name).installing, 'installation')
+    server.closeAllConnections()
+    server.close()
   })
 
   test('uploads at the same time get different ports', async () => {

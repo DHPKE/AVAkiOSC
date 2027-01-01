@@ -64,3 +64,17 @@ test('does not end a page at a breakpoint', async () => {
   await pass(20)
   assert.equal(ended, 0)
 })
+
+test('leaves a hanging page alone while the watchdog is switched off', async () => {
+  let isOn = false
+  contents.removeAllListeners()
+  mock.timers.reset()
+  mock.timers.enable({ apis: ['setInterval'] })
+  endWhenHung(contents, { interval: 1000, missed: 4, log () {}, isOn: () => isOn })
+  answers = false
+  await pass(20)
+  assert.equal(ended, 0)
+  isOn = true
+  await pass(5)
+  assert.equal(ended, 1)
+})

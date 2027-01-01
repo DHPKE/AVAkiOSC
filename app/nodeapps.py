@@ -16,7 +16,10 @@ http://localhost:<port>/..., or at the port the app really listens on if it igno
 Install: npm ci (npm install if the lockfile is out of sync or missing), pnpm/yarn through
 corepack when the project uses them, then `npm run build` if there is a build script.
 A tarball that ships node_modules is used as-is after `npm rebuild` (native addons and
-.bin links for this machine). A failed update puts the previous version back.
+.bin links for this machine).
+
+An update is installed beside the running version (.new-<name>), and takes its place when that
+has worked. The version before is kept as .prev-<name> until the new one is saved.
 """
 
 import fcntl
@@ -25,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import tarfile
@@ -58,16 +62,51 @@ LOG_CHECK_SECONDS = 60
 BEAT_SECONDS = 10                    # app-launcher.js writes a beat this often
 MISSED_BEATS = 12                    # so an app that hangs is ended after two minutes
 NPM_TIMEOUT = 30 * 60
+MAX_UPLOAD = 1024 * 1024 * 1024
+MIN_FREE = 50 * 1024 * 1024          # that has to stay free beside an update
+CRASHES = 3                          # so many in a row are shown as failed
+STABLE_AFTER = 60                    # seconds of a run that end such a row
 TAR_SUFFIXES = ('.tar.gz', '.tar.xz', '.tar.bz2', '.tgz', '.txz', '.tbz2', '.tar')
 PORT_GRACE = 30                      # seconds until another port of an app counts as its page
-PREV_PREFIX = '.prev-'               # previous version of an app while its update installs
+PREV_PREFIX = '.prev-'               # previous version of an app while the new one takes its place
+NEW_PREFIX = '.new-'                 # the new version while it installs
 
 # An app that exits is always started again, however often: the kiosk runs unattended and must not
-# give up (e.g. while a server that the app needs is down).
+# give up (e.g. while a server that the app needs is down). The pause grows from 2 to 60 seconds. systemd
+# can do that itself only from version 254 on, and never makes the pause short again, so the unit counts:
+# %t/avakiosc-<name>.crashes are the ends in a row, .since is when it was started (seconds since boot).
 # AVK_BEAT is a file in memory (%t is /run/user/<uid>) that changes as long as the app does not hang.
 # AVK_LAUNCH (set in the app's .env) is the launch file. The launcher ends with 75 after a change of the App
 # data, and starts again at once. setsid, because it ends its process group. Apps from before App data have
 # none, and start as they did then: with node <AVK_MAIN> or npm start.
+_STAMP = '$(date "+%Y-%m-%d %H:%M:%S")'
+
+# $1 is %t/avakiosc-<name>. RestartSec= is the first 2 seconds of the pause.
+BEFORE_START = ('n=$(cat "$1.crashes" 2>/dev/null || echo 0); '
+                'case $n in 0|1) d=0;; 2) d=2;; 3) d=6;; 4) d=14;; 5) d=30;; *) d=58;; esac; sleep $d; '
+                'read up rest < /proc/uptime; echo ${up%.*} > "$1.since"; '
+                f'echo "── {_STAMP} started ──"')
+
+# A stop that was asked for ends the shell of the service with TERM, and is neither logged nor counted
+AFTER_END = ('case "$EXIT_CODE/$EXIT_STATUS" in /*|killed/TERM) exit 0;; exited/*) how="exit $EXIT_STATUS";; '
+             '*) how="SIG$EXIT_STATUS";; esac; '
+             'n=$(cat "$1.crashes" 2>/dev/null || echo 0); read up rest < /proc/uptime; '
+             f'since=$(cat "$1.since" 2>/dev/null || echo 0); [ $((${{up%.*}} - since)) -gt {STABLE_AFTER} ] && n=0; '
+             'n=$((n + 1)); echo $n > "$1.crashes"; '
+             'case $n in 1) d=2;; 2) d=4;; 3) d=8;; 4) d=16;; 5) d=32;; *) d=60;; esac; '
+             f'echo "── {_STAMP} ended ($how), starts again in $d s ──"')
+
+
+# the same lines when the launcher asks to be started again after a change of the App data
+_LAUNCHED_AGAIN = (f'echo "── {_STAMP} ended (exit 75), starts again in 0 s ──"; echo "── {_STAMP} started ──"'
+                   ).replace('$', '$$').replace('%', '%%')
+
+
+def _in_unit(script):
+    """A shell script as an argument in a unit, where $ and % mean something else"""
+    return "/bin/sh -c '" + script.replace('$', '$$').replace('%', '%%') + "' sh %t/avakiosc-%i"
+
+
 UNIT_TEMPLATE = f"""# Managed by AVAkiOSC WebAdmin (nodeapps.py) - changes are overwritten.
 [Unit]
 Description=AVAkiOSC Node.js app %i
@@ -81,13 +120,14 @@ Environment=NODE_ENV=production
 Environment=AVK_BEAT=%t/avakiosc-%i.beat
 EnvironmentFile={STATE_DIR}/%i.env
 ExecStartPre=-/bin/rm -f %t/avakiosc-%i.beat {STATE_DIR}/%i.run.json
-ExecStartPre=-/bin/mv -f {STATE_DIR}/%i.log {STATE_DIR}/%i.log.1
-ExecStart=/bin/sh -c 'if [ -n "$$AVK_LAUNCH" ]; then while setsid node {TOOLS}/app-launcher.js "$$AVK_LAUNCH"; code=$$?; [ $$code = 75 ]; do :; done; exit $$code; elif [ -n "$$AVK_MAIN" ]; then exec node -- "$$AVK_MAIN"; else exec npm start; fi'
+ExecStartPre=-{_in_unit(BEFORE_START)}
+ExecStart=/bin/sh -c 'if [ -n "$$AVK_LAUNCH" ]; then while setsid node {TOOLS}/app-launcher.js "$$AVK_LAUNCH"; code=$$?; [ $$code = 75 ]; do {_LAUNCHED_AGAIN}; done; exit $$code; elif [ -n "$$AVK_MAIN" ]; then exec node -- "$$AVK_MAIN"; else exec npm start; fi'
 ExecStopPost=-/bin/rm -f %t/avakiosc-%i.beat %t/avakiosc-%i.run.json
+ExecStopPost=-{_in_unit(AFTER_END)}
 StandardOutput=append:{STATE_DIR}/%i.log
 StandardError=inherit
 Restart=always
-RestartSec=10
+RestartSec=2
 
 [Install]
 WantedBy=default.target
@@ -95,11 +135,17 @@ WantedBy=default.target
 
 
 class AppError(Exception):
-    pass
+    status = 400   # the HTTP status for the WebAdmin
+
+
+class TooLarge(AppError):
+    status = 413
 
 
 _lock = threading.RLock()
 _install_threads = {}
+_install_procs = {}   # name -> app-tool.js while it installs
+_cancelled = set()    # apps that are being deleted
 _runtime_proc = None
 _version_cache = {}
 _is_enabled = lambda: False  # noqa: E731 - replaced by configure()
@@ -127,17 +173,24 @@ def init():
                     if os.path.isdir(_prev_work_dir(name)) and not os.path.isdir(_work_dir(name)):
                         os.rename(_prev_work_dir(name), _work_dir(name))
                     if _read_meta(name).get('prev_meta'):
-                        _write_meta(name, dict(_read_meta(name)['prev_meta'], error='The update was interrupted'))
+                        _write_meta(name, dict(_read_meta(name)['prev_meta'], error='The installation was interrupted'))
         for name in _app_names():
             meta = _read_meta(name)
-            if meta.get('status') == 'installing':
-                if _restore_previous(name, 'The update was interrupted'):
+            if 'update' in meta or 'swap' in meta:
+                try:
+                    _undo_update(name, None)
+                except OSError as e:   # the WebAdmin has to start nevertheless; the next start tries again
+                    print(f'{name}: {e}', flush=True)
                     continue
-                meta.update(status='failed', error='Install was interrupted, use Reinstall')
+            elif meta.get('status') == 'installing':
+                if _restore_previous(name, 'The installation was interrupted'):
+                    continue
+                meta.update(status='failed', error='The installation was interrupted')
                 _write_meta(name, meta)
             elif os.path.isdir(_prev_modules(name)) and not os.path.isdir(_modules(name)):
-                os.rename(_prev_modules(name), _modules(name))   # Reinstall had only just begun
+                os.rename(_prev_modules(name), _modules(name))   # Reinstall of an earlier version had only just begun
             _drop_previous(name)
+            _drop_new(name)
         if _app_names():
             try:
                 _ensure_unit()
@@ -308,6 +361,37 @@ def _unit(name):
     return f'avakiosc-app@{name}.service'
 
 
+def _memory_file(name, ending):
+    return os.path.join(_runtime_dir(), f'avakiosc-{name}.{ending}')
+
+
+def _read_number(path):
+    try:
+        with open(path) as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return 0
+
+
+def _since_boot():
+    try:
+        with open('/proc/uptime') as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError):
+        return time.monotonic()
+
+
+def _shown_state(name, state):
+    """The state as the WebAdmin names it, from that of systemd and the ends in a row that the unit counts"""
+    crashes = _read_number(_memory_file(name, 'crashes'))
+    if state == 'auto-restart' or (state == 'activating' and crashes):   # also while the pause goes on
+        return 'failed' if crashes >= CRASHES else 'restarting'
+    if state in ('active', 'reloading'):
+        is_stable = _since_boot() - _read_number(_memory_file(name, 'since')) > 10
+        return 'failed' if crashes >= CRASHES and not is_stable else 'active'
+    return state if state in ('activating', 'failed') else 'inactive'
+
+
 def _ensure_unit():
     path = os.path.join(os.path.expanduser('~'), '.config', 'systemd', 'user', UNIT_TEMPLATE_NAME)
     try:
@@ -392,7 +476,7 @@ def install_runtime():
     global _runtime_proc
     with _lock:
         if _runtime_proc is not None and _runtime_proc.poll() is None:
-            raise AppError('Node.js runtime install is already running')
+            raise AppError('Node.js is already being installed')
         os.makedirs(STATE_DIR, exist_ok=True)
         with open(RUNTIME_LOG, 'w') as log:
             _runtime_proc = subprocess.Popen(
@@ -403,10 +487,8 @@ def install_runtime():
 # ── Per-app state ──────────────────────────────────────────────────────────────
 
 def _check_name(name):
-    if not isinstance(name, str) or not NAME_RE.match(name):
-        raise AppError('Invalid app name')
-    if not os.path.isdir(os.path.join(APPS_DIR, name)):
-        raise AppError(f'No such app: {name}')
+    if not isinstance(name, str) or not NAME_RE.match(name) or not os.path.isdir(os.path.join(APPS_DIR, name)):
+        raise AppError('There is no such app')
 
 
 def exists(name):
@@ -473,6 +555,39 @@ def _drop_previous(name):
     shutil.rmtree(_prev_modules(name), ignore_errors=True)
     shutil.rmtree(_prev_work_dir(name), ignore_errors=True)
     _remove_file(_prev_env_file(name))
+
+
+def _new_dir(name):
+    return os.path.join(APPS_DIR, NEW_PREFIX + name)
+
+
+def _new_work_dir(name):
+    return os.path.join(STATE_DIR, f'{NEW_PREFIX}{name}.d')
+
+
+def _drop_new(name):
+    shutil.rmtree(_new_dir(name), ignore_errors=True)
+    shutil.rmtree(_new_work_dir(name), ignore_errors=True)
+
+
+def _dir_size(path):
+    total = 0
+    for root, dirs, files in os.walk(path):
+        for entry in dirs + files:
+            try:
+                total += os.lstat(os.path.join(root, entry)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def _check_space(needed):
+    """Before an update: both versions have to fit, and a full disk would hurt more than this message"""
+    free = shutil.disk_usage(APPS_DIR).free
+    if free < needed + MIN_FREE:
+        mb = 1024 * 1024
+        raise AppError(f'Not enough free space to install the new version beside the old one (needs about '
+                       f'{(needed + MIN_FREE) // mb + 1} MB, {free // mb} MB are free). The app stays as it is')
 
 
 def _remove_file(path):
@@ -546,8 +661,16 @@ def _write_env(name, port):
         f.write(f'PORT={port}\nAVK_LAUNCH={launch}\n')
 
 
-def _run_tool(args, work, log=subprocess.DEVNULL):
-    """Runs app-tool.js. Raises its message for the user."""
+def _kill_group(proc):
+    """Ends a tool with everything that it has started, such as npm"""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass   # already gone
+
+
+def _run_tool(args, work, log=subprocess.DEVNULL, name=None):
+    """Runs app-tool.js. Raises its message for the user. name: delete() of that app ends it."""
     if not os.path.isfile(os.path.join(TOOLS, 'app-tool.js')):
         # an installer from before these files were there updated only the files that it knew
         raise AppError('app-tool.js is missing: run setup-avakiosc.sh --update once more')
@@ -556,7 +679,19 @@ def _run_tool(args, work, log=subprocess.DEVNULL):
         os.remove(error_file)
     cmd = [os.path.join(NODE_BIN, 'node'), os.path.join(TOOLS, 'app-tool.js'), *args]
     try:
-        rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=_node_env(), timeout=2 * NPM_TIMEOUT).returncode
+        with _lock:
+            if name in _cancelled:
+                raise AppError('Stopped')
+            proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=_node_env(), start_new_session=True)
+            if name:
+                _install_procs[name] = proc
+        try:
+            rc = proc.wait(timeout=2 * NPM_TIMEOUT)
+        finally:
+            _kill_group(proc)   # also what a build has left behind
+            proc.wait()
+            if name:
+                _install_procs.pop(name, None)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise AppError(f'app-tool.js failed: {e}')
     if rc != 0:
@@ -636,24 +771,45 @@ def _url_and_note(name, meta, state, ports):
     """The URL the kiosk should open (None without a page), and a hint when the app does not use its PORT."""
     port = meta.get('port')
     page = meta.get('page') or _read_spec(name).get('page', '/')
-    if not port or not page:
+    if not port:
         return None, None
-    if not page.startswith('/'):
+    if page and not page.startswith('/'):
         return page, None
-    if state != 'active' or ports is None or port in ports:
-        return f'http://localhost:{port}{page}', None
-    if ports and _uptime(name) < PORT_GRACE:
-        return f'http://localhost:{port}{page}', None   # some open another port first
-    if ports:
-        return (f'http://localhost:{ports[0]}{page}',
-                f'The app ignores PORT={port} and listens on {", ".join(map(str, ports))}; '
-                f'Show in kiosk uses {ports[0]}.')
-    return f'http://localhost:{port}{page}', f'Nothing listens on port {port} (the app should use process.env.PORT).'
+    used, note = port, None
+    # Some open another port first
+    if state == 'active' and ports is not None and port not in ports and _uptime(name) >= PORT_GRACE:
+        if ports:
+            used, note = ports[0], f'The app ignores PORT={port} and listens on {ports[0]}.'
+        else:
+            note = f'Nothing listens on port {port} (the app should use process.env.PORT).'
+    return f'http://localhost:{used}{page}' if page else None, note
+
+
+def started_at(name):
+    """When the app was started, in milliseconds since 1970, or None while it does not run. It changes with
+    every new start, and then its page has to be loaded again."""
+    written = _read_json(_run_file(name)).get('started_at')   # the launcher also starts again by itself
+    if isinstance(written, int):
+        return written
+    try:
+        return int(os.stat(_memory_file(name, 'since')).st_mtime * 1000)
+    except OSError:
+        return None
+
+
+def waiting_reason(name, enabled=None):
+    """Why the page of an app cannot come, for the page that is shown while waiting for it. '' if it can."""
+    if not (_is_enabled() if enabled is None else enabled) and not _is_roomwire(name):
+        return 'Apps are switched off in the WebAdmin'
+    try:
+        state = _shown_state(name, _active_states([name]).get(name, 'unknown'))
+    except AppError:
+        return ''
+    return {'inactive': 'The app is stopped', 'failed': 'The app keeps crashing. Its log is in the WebAdmin'}.get(state, '')
 
 
 def list_apps():
     names = _app_names()
-    states = {}
     try:
         states = _active_states(names)
     except AppError:
@@ -663,25 +819,32 @@ def list_apps():
         meta = _read_meta(name)
         pkg = _read_pkg(os.path.join(APPS_DIR, name))
         state = states.get(name, 'unknown')
+        shown = _shown_state(name, state)
         ports = _listen_ports(name) if state == 'active' else None
         url, note = _url_and_note(name, meta, state, ports)
         spec = _read_spec(name)
         note = ' '.join(filter(None, [spec.get('warning'), note])) or None
+        status = 'installing' if _busy(name) else meta.get('status', 'ready')
+        roomwire = _describe_rooms(name, state) if spec.get('roomwire') else None
         apps.append({
             'kind': spec.get('kind', 'node'),
-            'roomwire': _describe_rooms(name, state) if spec.get('roomwire') else None,
+            'roomwire': roomwire,
             'name': name,
+            'title': (roomwire or {}).get('title') or name,
             'package': pkg.get('name'),
             'version': pkg.get('version'),
             'description': pkg.get('description'),
             'port': meta.get('port'),
+            'page': meta.get('page') or spec.get('page', ''),
             'autostart': meta.get('autostart', True),
-            'status': 'installing' if _busy(name) else meta.get('status', 'ready'),
+            'status': status,
             'error': meta.get('error'),
-            'state': state,
+            'state': shown,
+            'started_at': started_at(name) if state == 'active' else None,
             'listening': None if ports is None else meta.get('port') in ports,
             'note': note,
-            'url': url,
+            # a first installation has no page yet, an update still has the one of the old version
+            'url': url if meta.get('status', 'ready') == 'ready' else None,
         })
     return apps
 
@@ -736,7 +899,7 @@ def _pick_name(requested, suggested):
     if requested:
         name = requested.strip().lower()
         if not NAME_RE.match(name):
-            raise AppError('App name: lowercase letters, digits, - and _ only (max 40 characters)')
+            raise AppError('Name: only lowercase letters, digits, - and _ (up to 40 characters)')
         return name
     base = str(suggested or '').split('/')[-1].lower()
     name = re.sub(r'[^a-z0-9_-]+', '-', base).strip('-_')[:40].strip('-_')
@@ -752,17 +915,16 @@ def _port_in_use(port):
 
 
 def _pick_port(name, requested, meta, packaged=None):
-    used = {_read_meta(n).get('port') for n in _app_names() if n != name}
+    others = [_read_meta(n) for n in _app_names() if n != name]
+    used = {m.get('port') for m in others} | {(m.get('update') or {}).get('port') for m in others}
     reserved = set(_reserved_ports())
     if requested:
         if not 1024 <= requested <= 65535:
-            raise AppError('Port must be between 1024 and 65535')
-        if requested in used:
-            raise AppError(f'Port {requested} is already used by another app')
-        if requested in reserved:
-            raise AppError(f'Port {requested} is used by AVAkiOSC itself')
+            raise AppError('The port must be between 1024 and 65535')
+        if requested in used or requested in reserved:
+            raise AppError(f'Port {requested} is used by another app or by AVAkiOSC')
         return requested
-    if meta.get('port') and meta['port'] not in used:
+    if meta.get('port') and meta['port'] not in used and meta['port'] not in reserved:
         return meta['port']
     if (isinstance(packaged, int) and packaged >= 1024 and packaged not in used and packaged not in reserved
             and not _port_in_use(packaged)):
@@ -773,13 +935,55 @@ def _pick_port(name, requested, meta, packaged=None):
     return port
 
 
+def _check_size(size):
+    if size > MAX_UPLOAD:
+        raise TooLarge('The file is larger than 1 GB')
+    if not size:
+        raise AppError('The file is empty')
+
+
+def _save_upload(source, target):
+    size = 0
+    with open(target, 'wb') as f:
+        for block in iter(lambda: source.read(1024 * 1024), b''):
+            size += len(block)
+            if size > MAX_UPLOAD:
+                break
+            f.write(block)
+    _check_size(size)
+
+
+def _unpack_upload(fileobj, filename, target):
+    """The upload as the file <target>, or a tar archive unpacked into the folder <target>"""
+    try:
+        size = fileobj.seek(0, os.SEEK_END)
+        fileobj.seek(0)
+    except (AttributeError, OSError):
+        size = None   # such as the body of a request, which can only be read once and from the start
+    if size is not None:
+        _check_size(size)
+    if not filename.lower().endswith(TAR_SUFFIXES):
+        return _save_upload(fileobj, target)
+    saved = None
+    if size is None:
+        saved = target + '.tar'
+        _save_upload(fileobj, saved)
+    os.mkdir(target)
+    if saved:
+        with open(saved, 'rb') as f:
+            _safe_extract(f, target)
+        os.remove(saved)
+    else:
+        _safe_extract(fileobj, target)
+
+
 def install_upload(fileobj, filename, name=None, port=None, is_roomwire=False):
     """Unpack an upload (project, flows, BrightSign Pack package) and install it in the background.
     Uploading under an existing name replaces that app's code but keeps its settings."""
     if not is_roomwire and not _is_enabled():
-        raise AppError('Node.js apps are disabled')
+        raise AppError('Apps are switched off')
     if not runtime_installed():
-        raise AppError('The Node.js runtime is not installed')
+        raise AppError('Node.js is not installed')
     if is_roomwire and not os.path.isfile(os.path.join(TOOLS, 'app-roomwire.js')):
         # like app-tool.js above
         raise AppError('app-roomwire.js is missing: run setup-avakiosc.sh --update once more')
@@ -788,100 +992,246 @@ def install_upload(fileobj, filename, name=None, port=None, is_roomwire=False):
     try:
         filename = os.path.basename(filename or '')
         source = os.path.join(staging, 'x')
-        if filename.lower().endswith(TAR_SUFFIXES):
-            os.mkdir(source)
-            _safe_extract(fileobj, source)
-        else:
-            with open(source, 'wb') as f:
-                shutil.copyfileobj(fileobj, f)
+        _unpack_upload(fileobj, filename, source)
         spec = _open_upload(source, filename, staging)
         if is_roomwire and not spec.get('roomwire'):
             raise AppError('This is not a project of Roomwire Studio. Download the package for the web server there')
         name = _pick_name(name, spec.get('name'))
         with _lock:
             if _busy(name):
-                raise AppError(f'{name} is still installing')
+                raise AppError(f'{name} is still being installed')
             dest = os.path.join(APPS_DIR, name)
-            meta = _read_meta(name)
+            meta = _settled_meta(name)
             port = _pick_port(name, port, meta, spec.get('port'))
             replaced = os.path.isdir(dest)
-            if replaced:
-                _systemctl('stop', _unit(name), check=False)
-                _drop_previous(name)
-                meta.pop('prev_meta', None)
-            is_new = False
-            try:
-                if replaced and meta.get('status', 'ready') == 'ready':
-                    # a working version is kept until the new one installed; a failed update puts it back
-                    meta['prev_meta'] = dict(meta)
-                    os.rename(dest, _prev_dir(name))
-                    if os.path.isdir(_work_dir(name)):
-                        os.rename(_work_dir(name), _prev_work_dir(name))
-                    if os.path.isfile(_state_file(name, '.env')):
-                        shutil.copyfile(_state_file(name, '.env'), _prev_env_file(name))
-                elif replaced:
-                    os.rename(dest, os.path.join(staging, 'old'))
-                meta.update(port=port, autostart=meta.get('autostart', True), status='installing', error=None,
-                            npm_install=not spec.get('prebuilt'),
-                            uploaded=time.strftime('%Y-%m-%d %H:%M:%S'))
-                _write_meta(name, meta)   # first, so that init() knows about it after a power cut
-                os.rename(os.path.join(staging, 'app'), dest)
-                is_new = True
-                _store_spec(name, staging)
-                _write_env(name, port)
-            except OSError as e:   # such as a full disk
-                if not is_new and os.path.isdir(os.path.join(staging, 'old')):
-                    os.rename(os.path.join(staging, 'old'), dest)
-                shutil.rmtree(staging, ignore_errors=True)
-                if not _restore_previous(name, f'Update failed: {e}') and is_new:
-                    meta.update(status='failed', error=str(e))
-                    _write_meta(name, meta)
-                raise AppError(str(e))
+            details = {'port': port, 'npm_install': not spec.get('prebuilt'), 'uploaded': time.strftime('%Y-%m-%d %H:%M:%S')}
+            if replaced and meta.get('status', 'ready') == 'ready':
+                _stage_update(name, meta, details, staging)
+            else:
+                _replace_failed(name, meta, details, staging, replaced)
             _start_install(name)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return {'name': name, 'port': port, 'replaced': replaced}
 
 
+def _settled_meta(name):
+    """The settings of an app that is not being installed. First finishes what could not be undone, such as
+    with a full disk."""
+    if 'swap' in _read_meta(name):
+        _undo_update(name, None)
+    return _read_meta(name)
+
+
+def _stage_update(name, meta, details, staging):
+    """Puts a new version beside the one that runs, which is not touched"""
+    _drop_previous(name)
+    _drop_new(name)
+    if details['npm_install']:
+        _check_space(_dir_size(_modules(name)))   # about what npm is going to get again
+    else:
+        _check_space(0)
+    try:
+        os.rename(os.path.join(staging, 'app'), _new_dir(name))
+        _store_spec(_new_work_dir(name), staging)
+        _write_meta(name, dict(meta, update=details, error=None))
+    except OSError as e:   # such as a full disk
+        _drop_new(name)
+        raise AppError(str(e))
+
+
+def _replace_failed(name, meta, details, staging, replaced):
+    """A first installation, also over one that failed: there is no version that works"""
+    dest = os.path.join(APPS_DIR, name)
+    if replaced:
+        _systemctl('stop', _unit(name), check=False)
+    _drop_previous(name)
+    meta.pop('prev_meta', None)
+    is_new = False
+    try:
+        if replaced:
+            os.rename(dest, os.path.join(staging, 'old'))
+        meta.update(details, autostart=meta.get('autostart', True), status='installing', error=None)
+        _write_meta(name, meta)   # first, so that init() knows about it after a power cut
+        os.rename(os.path.join(staging, 'app'), dest)
+        is_new = True
+        _store_spec(_work_dir(name), staging)
+        _write_env(name, details['port'])
+    except OSError as e:   # such as a full disk
+        if not is_new and os.path.isdir(os.path.join(staging, 'old')):
+            os.rename(os.path.join(staging, 'old'), dest)
+        if is_new:
+            meta.update(status='failed', error=str(e))
+            _write_meta(name, meta)
+        raise AppError(str(e))
+
+
 # ── npm install / build ────────────────────────────────────────────────────────
 
 def _start_install(name):
+    _cancelled.discard(name)
     t = threading.Thread(target=_install_worker, args=(name,), daemon=True)
     _install_threads[name] = t
     t.start()
 
 
-def _store_spec(name, staging):
-    shutil.rmtree(_work_dir(name), ignore_errors=True)
-    os.mkdir(_work_dir(name))
-    os.rename(os.path.join(staging, 'spec.json'), os.path.join(_work_dir(name), 'spec.json'))
+def _store_spec(work, staging):
+    shutil.rmtree(work, ignore_errors=True)
+    os.mkdir(work)
+    os.rename(os.path.join(staging, 'spec.json'), os.path.join(work, 'spec.json'))
+
+
+def _install(name, work, app_dir):
+    with open(_state_file(name, '.install.log'), 'w') as log:
+        _run_tool(['install', work, app_dir], work, log, name)
 
 
 def _install_worker(name):
-    app_dir = os.path.join(APPS_DIR, name)
     meta = _read_meta(name)
+    is_update = 'update' in meta
     try:
-        with open(_state_file(name, '.install.log'), 'w') as log:
-            _run_tool(['install', _work_dir(name), app_dir], _work_dir(name), log)
-        meta = _read_meta(name)
-        meta.pop('prev_meta', None)
-        meta.update(status='ready', error=None)
-        _write_env(name, meta['port'])
-        _write_meta(name, meta)
-        _drop_previous(name)
+        if is_update:
+            if meta['update'].get('is_reinstall'):
+                _copy_version(name, meta['update'])
+            _install(name, _new_work_dir(name), _new_dir(name))
+            return _swap(name)
+        _install(name, _work_dir(name), os.path.join(APPS_DIR, name))
+        with _lock:
+            if name in _cancelled:
+                return
+            meta = _read_meta(name)
+            meta.pop('prev_meta', None)
+            meta.update(status='ready', error=None)
+            _write_env(name, meta['port'])
+            _write_meta(name, meta)
+            _drop_previous(name)
         if may_run(name) and meta.get('autostart', True):
             _ensure_unit()
             _systemctl('enable', _unit(name))
             _restart_unit(name)
     except Exception as e:
-        if _restore_previous(name, f'Installation failed: {e}'):
+        with _lock:
+            if name in _cancelled:
+                return   # delete() removes it all
+            try:
+                _install_failed(name, e, is_update)
+            except OSError as again:   # such as a full disk; init() tries again
+                print(f'{name}: {again}', flush=True)
+
+
+def _install_failed(name, e, is_update):
+    if is_update:
+        meta = _read_meta(name)
+        if 'update' in meta or 'swap' in meta:
+            _undo_update(name, str(e))
+        else:   # the new version is in use already, and could not be started
+            _write_meta(name, dict(meta, error=str(e)))
+        return
+    meta = _read_meta(name)
+    if meta.get('status') == 'installing':
+        meta.update(status='failed', error=str(e))
+    else:
+        meta['error'] = str(e)
+    _write_meta(name, meta)
+
+
+def _copy_version(name, details):
+    """The app as it is, without the modules that npm gets again: what Reinstall installs"""
+    dest = os.path.join(APPS_DIR, name)
+    skip = (lambda folder, names: ['node_modules'] if folder == dest else []) if details['npm_install'] else None
+    shutil.copytree(dest, _new_dir(name), symlinks=True, ignore=skip)
+    shutil.copytree(_work_dir(name), _new_work_dir(name))
+    spec = _read_json(os.path.join(_new_work_dir(name), 'spec.json'))
+    if spec.pop('warning', None) is not None:   # the installation finds it again if it still applies
+        with open(os.path.join(_new_work_dir(name), 'spec.json'), 'w') as f:
+            json.dump(spec, f, indent=2)
+
+
+def _carry_over(name, since):
+    """Files that the app has written while Reinstall ran, such as what the Studio changes in a project"""
+    dest = os.path.join(APPS_DIR, name)
+    for folder, dirs, files in os.walk(dest):
+        if folder == dest and 'node_modules' in dirs:
+            dirs.remove('node_modules')
+        for file in files:
+            path = os.path.join(folder, file)
+            if os.path.isfile(path) and not os.path.islink(path) and os.stat(path).st_mtime >= since:
+                target = os.path.join(_new_dir(name), os.path.relpath(path, dest))
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copy2(path, target)
+
+
+def _swap(name):
+    """The installed new version takes the place of the old one. Each step can be undone by _undo_update()
+    until the settings say that the new one is in use."""
+    with _lock:
+        if name in _cancelled:
             return
         meta = _read_meta(name)
-        if meta.get('status') == 'installing':
-            meta.update(status='failed', error=str(e))
-        else:
-            meta['error'] = str(e)
-        _write_meta(name, meta)
+        details = meta['update']
+        try:
+            was_running = _active_states([name]).get(name) in ('active', 'activating', 'auto-restart', 'reloading')
+        except AppError:
+            was_running = meta.get('autostart', True)
+        _drop_previous(name)
+        dest = os.path.join(APPS_DIR, name)
+        if os.path.exists(_prev_dir(name)):   # _undo_update() would take it for the version before
+            raise AppError(f'Cannot delete {_prev_dir(name)}')
+        if os.path.isfile(_state_file(name, '.env')):
+            shutil.copyfile(_state_file(name, '.env'), _prev_env_file(name))
+        _write_meta(name, dict(meta, swap={'was_running': was_running}))
+        _systemctl('stop', _unit(name), check=False)
+        if details.get('is_reinstall'):
+            _carry_over(name, details['since'])
+        os.rename(dest, _prev_dir(name))
+        if os.path.isdir(_work_dir(name)):
+            os.rename(_work_dir(name), _prev_work_dir(name))
+        os.rename(_new_dir(name), dest)
+        os.rename(_new_work_dir(name), _work_dir(name))
+        _write_env(name, details['port'])
+        meta = {key: value for key, value in meta.items() if key not in ('update', 'swap', 'prev_meta')}
+        meta.update(port=details['port'], npm_install=details['npm_install'], uploaded=details.get('uploaded'),
+                    status='ready', error=None)
+        _write_meta(name, meta)   # from here on it is the new version
+        _drop_previous(name)
+        if was_running and may_run(name):
+            _ensure_unit()
+            _restart_unit(name)
+
+
+def _undo_update(name, why):
+    """Keeps the old version after an update that failed (why) or was cut off (None)."""
+    with _lock:
+        meta = _read_meta(name)
+        swap = meta.pop('swap', None)
+        meta.pop('update', None)
+        _drop_new(name)   # first, because the disk may be full; the old version is dest or .prev-
+        dest = os.path.join(APPS_DIR, name)
+        # without swap nothing was moved
+        if swap and os.path.isdir(_prev_dir(name)):
+            shutil.rmtree(dest, ignore_errors=True)
+            os.rename(_prev_dir(name), dest)
+        if swap and os.path.isdir(_prev_work_dir(name)):
+            shutil.rmtree(_work_dir(name), ignore_errors=True)
+            os.rename(_prev_work_dir(name), _work_dir(name))
+        meta.update(status='ready', error=f'Update failed: {why}. The previous version stays' if why
+                    else 'The installation was interrupted')
+        try:
+            if swap and os.path.isfile(_prev_env_file(name)):
+                os.replace(_prev_env_file(name), _state_file(name, '.env'))   # takes no room
+                with open(_state_file(name, '.env')) as f:
+                    if 'AVK_LAUNCH=' in f.read():
+                        _write_env(name, meta.get('port'))   # and the launch file
+            _write_meta(name, meta)
+            _drop_previous(name)
+        except OSError as e:   # init() does this again; the old version is back in any case
+            print(f'{name}: {e}', flush=True)
+    if swap and swap.get('was_running') and may_run(name):
+        try:
+            _ensure_unit()
+            _restart_unit(name)
+        except AppError:
+            pass
 
 
 def _restore_previous(name, why):
@@ -944,30 +1294,36 @@ def _describe_old_app(name, meta):
 def _restart_unit(name, action='restart'):
     # a unit left "failed" (e.g. by the start limit of an earlier version) starts afresh
     _systemctl('reset-failed', _unit(name), check=False)
+    if action == 'restart' or _active_states([name]).get(name) != 'active':
+        _remove_file(_memory_file(name, 'crashes'))   # somebody asked: at once, and a new row
     _systemctl(action, _unit(name))
 
 
 # ── Actions ────────────────────────────────────────────────────────────────────
 
 def _require_ready(name):
+    """An app that is being updated has its old version, which can be started and stopped."""
     _check_name(name)
     if not may_run(name):
-        raise AppError('Node.js apps are disabled')
-    if _busy(name):
-        raise AppError(f'{name} is still installing')
-    if _read_meta(name).get('status', 'ready') != 'ready':
-        raise AppError(f'{name} is not installed successfully, use Reinstall')
+        raise AppError('Apps are switched off')
+    status = _read_meta(name).get('status', 'ready')
+    if status == 'installing':
+        raise AppError(f'{name} is still being installed')
+    if status != 'ready':
+        raise AppError(f'{name} is not installed')
 
 
 def start(name):
     _require_ready(name)
     _ensure_unit()
-    _restart_unit(name, 'start')
+    is_waiting = _active_states([name]).get(name) in ('auto-restart', 'activating')   # do not wait for the pause to end
+    _restart_unit(name, 'restart' if is_waiting else 'start')
 
 
 def stop(name):
     _check_name(name)
     _systemctl('stop', _unit(name))
+    _remove_file(_memory_file(name, 'crashes'))
 
 
 def restart(name):
@@ -976,59 +1332,97 @@ def restart(name):
     _restart_unit(name)
 
 
+def restart_autostart(enabled=None):
+    """Starts the apps that start with AVAkiOSC anew, for restart_app. enabled: the switch for apps,
+    for a program that has not called configure()."""
+    names = _app_names()
+    if not names:
+        return
+    _ensure_unit()
+    for name in names:
+        meta = _read_meta(name)
+        if not (_is_enabled() if enabled is None else enabled) and not _is_roomwire(name):
+            continue
+        if meta.get('status', 'ready') == 'ready' and meta.get('autostart', True):
+            try:
+                _restart_unit(name)
+            except AppError as e:   # the others start nevertheless
+                print(f'{name}: {e}', flush=True)
+
+
 def set_autostart(name, enabled):
     _check_name(name)
-    meta = _read_meta(name)
-    meta['autostart'] = bool(enabled)
-    _write_meta(name, meta)
+    with _lock:
+        meta = _read_meta(name)
+        meta['autostart'] = bool(enabled)
+        _write_meta(name, meta)
     if may_run(name):
         _ensure_unit()
         _systemctl('enable' if enabled else 'disable', _unit(name))
 
 
 def reinstall(name):
+    """Installs the app again, also called retry. A version that works stays until that has worked."""
     _check_name(name)
     if not may_run(name):
-        raise AppError('Node.js apps are disabled')
+        raise AppError('Apps are switched off')
     if not runtime_installed():
-        raise AppError('The Node.js runtime is not installed')
+        raise AppError('Node.js is not installed')
     with _lock:
         if _busy(name):
-            raise AppError(f'{name} is still installing')
-        meta = _read_meta(name)
+            raise AppError(f'{name} is still being installed')
+        meta = _settled_meta(name)
         if not _read_spec(name):
             _describe_old_app(name, meta)  # first, because it can fail
-        _systemctl('stop', _unit(name), check=False)
-        if meta.get('npm_install', True):
-            if meta.get('status', 'ready') == 'ready' and os.path.isdir(_modules(name)):
-                shutil.rmtree(_prev_modules(name), ignore_errors=True)
-                os.rename(_modules(name), _prev_modules(name))   # they come back when it fails, such as without internet
-            shutil.rmtree(_modules(name), ignore_errors=True)
-        try:
-            _write_meta(name, dict(meta, status='installing', error=None))
-        except OSError as e:   # such as a full disk
-            if os.path.isdir(_prev_modules(name)):
-                os.rename(_prev_modules(name), _modules(name))
-                _start_restored(name, meta)
-            raise AppError(str(e))
+        if meta.get('status', 'ready') == 'ready':
+            _drop_new(name)
+            npm_install = meta.get('npm_install', True)
+            _check_space(_dir_size(os.path.join(APPS_DIR, name)))
+            try:
+                _write_meta(name, dict(meta, error=None, update={
+                    'port': meta.get('port'), 'npm_install': npm_install, 'uploaded': meta.get('uploaded'),
+                    'is_reinstall': True, 'since': time.time()}))
+            except OSError as e:   # such as a full disk
+                raise AppError(str(e))
+        else:
+            _systemctl('stop', _unit(name), check=False)
+            if meta.get('npm_install', True):
+                shutil.rmtree(_modules(name), ignore_errors=True)
+            try:
+                _write_meta(name, dict(meta, status='installing', error=None))
+            except OSError as e:
+                raise AppError(str(e))
         _start_install(name)
 
 
+retry = reinstall
+
+
 def delete(name):
-    _check_name(name)
+    """Also while it is being installed, which ends the installation."""
     with _lock:
-        if _busy(name):
-            raise AppError(f'{name} is still installing')
-        _systemctl('disable', '--now', _unit(name), check=False)
-        _systemctl('reset-failed', _unit(name), check=False)
-        shutil.rmtree(os.path.join(APPS_DIR, name))
-        _drop_previous(name)
-        shutil.rmtree(_work_dir(name), ignore_errors=True)
-        for ext in ('.json', '.env', '.log', '.log.1', '.install.log', '.launch.json', '.inputs.json', '.run.json'):
-            try:
-                os.remove(_state_file(name, ext))
-            except OSError:
-                pass
+        _check_name(name)
+        _cancelled.add(name)
+        proc, thread = _install_procs.get(name), _install_threads.get(name)
+        if proc:
+            _kill_group(proc)
+    try:
+        if thread and thread.is_alive():
+            thread.join(60)   # without the lock, which it may be waiting for
+        with _lock:
+            _systemctl('disable', '--now', _unit(name), check=False)
+            _systemctl('reset-failed', _unit(name), check=False)
+            shutil.rmtree(os.path.join(APPS_DIR, name), ignore_errors=True)
+            _drop_previous(name)
+            _drop_new(name)
+            shutil.rmtree(_work_dir(name), ignore_errors=True)
+            for ext in ('.json', '.env', '.log', '.log.1', '.install.log', '.launch.json', '.inputs.json', '.run.json'):
+                _remove_file(_state_file(name, ext))
+            for ending in ('crashes', 'since', 'beat', 'run.json'):
+                _remove_file(_memory_file(name, ending))
+    finally:
+        if not (thread and thread.is_alive()):   # one that still copies must not bring the app back
+            _cancelled.discard(name)
 
 
 def url(name, page=None):
@@ -1040,12 +1434,10 @@ def url(name, page=None):
         if not isinstance(page, str) or not re.match(r'/(?![/\\])', page):
             raise AppError('The page has to start with /')
         meta['page'] = page
-    if not meta.get('port'):
-        raise AppError(f'{name} has no port')
     state = _active_states([name]).get(name, 'unknown')
     result = _url_and_note(name, meta, state, _listen_ports(name) if state == 'active' else None)[0]
     if not result:
-        raise AppError(f'{name} has no page. Enter one under Data')
+        raise AppError('This app has no page. Enter one under Data')
     return result
 
 
@@ -1088,9 +1480,10 @@ def set_page(name, page):
     page = str(page or '').strip()
     if page and not re.match(r'/|https?://[^/]', page):
         raise AppError('The page has to start with / or http://')
-    meta = _read_meta(name)
-    meta['page'] = page
-    _write_meta(name, meta)
+    with _lock:
+        meta = _read_meta(name)
+        meta['page'] = page
+        _write_meta(name, meta)
 
 
 def sd_notify(message):
@@ -1197,8 +1590,9 @@ def apply_enabled(enabled):
         _ensure_unit()
         for name in names:
             meta = _read_meta(name)
-            if meta.get('status', 'ready') == 'ready' and meta.get('autostart', True) and not _busy(name):
+            if meta.get('status', 'ready') == 'ready' and meta.get('autostart', True):
                 _systemctl('reset-failed', _unit(name), check=False)
+                _remove_file(_memory_file(name, 'crashes'))
                 _systemctl('enable', '--now', _unit(name), check=False)
     else:
         for name in names:
@@ -1224,7 +1618,7 @@ def _end_hung_apps(beats):
             missed = 0
             print(f'{name} does not respond, starting it again', flush=True)
             with open(_state_file(name, '.log'), 'a') as log:
-                log.write('── does not respond, starting again ──\n')
+                log.write('── does not respond ──\n')
             _systemctl('kill', '--signal=SIGKILL', _unit(name))
         beats[name] = (beat, missed)
 

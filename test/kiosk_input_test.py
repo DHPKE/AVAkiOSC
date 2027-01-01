@@ -2,11 +2,12 @@
 import importlib.util, json, logging, os, sys, tempfile, threading, time, types, unittest
 from unittest import mock
 
-for name in ('pythonosc', 'pythonosc.dispatcher', 'pythonosc.osc_server', 'pychrome', 'websocket', 'nodeapps'):
+for name in ('pythonosc', 'pythonosc.dispatcher', 'pythonosc.osc_server', 'pychrome', 'websocket'):
     sys.modules.setdefault(name, mock.MagicMock())
 sys.modules['pythonosc.osc_server'].BlockingOSCUDPServer = type('Server', (), {})
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'app'))
 os.environ['LOGS_DIRECTORY'] = tempfile.mkdtemp()
+os.environ['XDG_RUNTIME_DIR'] = tempfile.mkdtemp()   # for the state file
 import avakiosc as avk
 
 TOUCH, KEYBOARD, MOUSE = 'E:ID_INPUT=1\nE:ID_INPUT_TOUCHSCREEN=1\n', 'E:ID_INPUT_KEYBOARD=1\n', 'E:ID_INPUT_MOUSE=1\n'
@@ -74,23 +75,56 @@ class Input(unittest.TestCase):
 
 
 class ErrorPage(unittest.TestCase):
-    def run_with(self, protocol, reachable):
+    def setUp(self):
+        avk.state['config'] = dict(avk.DEFAULT_CONFIG)
+        avk.state.update(chrome_process=mock.MagicMock(), stopped=False, on_test_picture=False, app=None, wait=None,
+                         failures=0, loading_since=None, page_pending=False)
+
+    def run_with(self, value, problem='', url='http://localhost:3001/x'):
         tab = mock.MagicMock()
-        tab.call_method.return_value = {'result': {'value': protocol}}
-        avk.state.update(chrome_tab=tab, wanted_url='http://localhost:3001/x')
-        with mock.patch.object(avk, 'can_connect', return_value=reachable), mock.patch.object(avk, 'wait_for_local_url', return_value=reachable):
-            avk.recover_error_page()
-        return [c.kwargs.get('url') or c.kwargs.get('expression')[:12] for c in tab.call_method.call_args_list]
+        tab.call_method.return_value = {'result': {'value': value}}
+        avk.state.update(chrome_tab=tab, wanted_url=url)
+        with mock.patch.object(avk, 'probe', return_value=problem):
+            avk.watch_page()
+        return ['WAIT' if c.kwargs.get('url', '').startswith('data:') else c.kwargs.get('url') or 'look' for c in tab.call_method.call_args_list]
 
     def test_good_page_is_left_alone(self):
-        self.assertEqual(self.run_with('http:', True), ['(performance'])
+        self.assertEqual(self.run_with('http:'), ['look'])
 
-    def test_black_until_the_server_answers(self):
-        self.assertEqual(self.run_with('chrome-error:', False), ['(performance', 'document.doc'])
-        self.assertEqual(self.run_with('chrome-error:', True), ['(performance', 'document.doc', 'http://localhost:3001/x'])
+    def test_waiting_page_until_the_server_answers(self):
+        for value in ('chrome-error:', 'error:404', 'error:503'):
+            avk.state.update(wait=None, failures=0)
+            self.assertEqual(self.run_with(value, 'gone'), ['look', 'WAIT'], value)
+            self.assertEqual(self.run_with(value, 'gone'), [])   # not before the pause is over
+            avk.state['wait']['next'] = 0
+            self.assertEqual(self.run_with(value, 'still gone'), ['look'])   # the text of the waiting page
+            avk.state['wait']['next'] = 0
+            self.assertEqual(self.run_with(value, ''), ['http://localhost:3001/x'])
+            self.assertIsNone(avk.state['wait'])
 
-    def test_node_red_before_its_page_exists(self):
-        import http.server, threading
+    def test_pauses_grow_until_a_page_is_good(self):
+        pauses = []
+        for _ in range(7):
+            avk.state['wait'] = None
+            self.run_with('error:500', 'gone')
+            pauses.append(round(avk.state['wait']['next'] - time.monotonic()))
+        self.assertEqual(pauses, [2, 4, 8, 16, 30, 30, 30])
+        avk.state['wait'] = None
+        self.run_with('http:')
+        self.assertEqual(avk.state['failures'], 0)
+
+    def test_load_that_hangs(self):
+        avk.state['loading_since'] = time.monotonic() - avk.LOAD_TIMEOUT + 10
+        self.assertEqual(self.run_with('http:'), [])   # the page before is still shown: not looked at
+        avk.state['loading_since'] -= 20
+        self.assertEqual(self.run_with('http:'), ['WAIT'])
+
+    def test_not_on_the_black_page(self):
+        avk.state['stopped'] = True
+        self.assertEqual(self.run_with('chrome-error:', 'gone'), [])
+
+    def test_what_a_server_answers(self):
+        import http.server
         class Handler(http.server.BaseHTTPRequestHandler):
             status = 404
             def do_GET(self):
@@ -99,23 +133,14 @@ class ErrorPage(unittest.TestCase):
         server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url = f'http://127.0.0.1:{server.server_port}/dashboard'
-        Handler.status = 503
-        self.assertTrue(avk.has_server_error(url))
-        Handler.status = 200
-        self.assertFalse(avk.has_server_error(url))
-        for protocol, pending in (('chrome-error:', False), ('http:', True)):   # after an error; opened too early
-            tab = mock.MagicMock()
-            tab.call_method.return_value = {'result': {'value': protocol}}
-            avk.state.update(chrome_tab=tab, wanted_url=url, page_pending=pending)
-            navigated = lambda: any(c.args[0] == 'Page.navigate' for c in tab.call_method.call_args_list)
-            Handler.status = 404
-            avk.recover_error_page()
-            self.assertFalse(navigated(), protocol)
-            Handler.status = 200
-            avk.recover_error_page()
-            self.assertTrue(navigated(), protocol)
-            self.assertFalse(avk.state['page_pending'])
+        for status, want in ((404, 'The server answers with error 404 for /dashboard'), (503, 'The server answers with error 503 for /dashboard'),
+                             (401, ''), (200, '')):
+            Handler.status = status
+            self.assertEqual(avk.probe(url), want)
         server.shutdown()
+        server.server_close()
+        self.assertEqual(avk.probe(url, 'The app'), 'The app does not answer yet')
+        self.assertEqual(avk.probe('about:blank'), '')
 
 
 class WpePage(unittest.TestCase):
@@ -197,7 +222,7 @@ class Streams(unittest.TestCase):
         avk.state['chrome_process'].poll.return_value = None
         self.player = os.path.join(tempfile.mkdtemp(), 'player.html')
         open(self.player, 'w').close()
-        for name, new in (('PLAYER_PAGE', self.player), ('home_url', lambda: self.HOME), ('lay_screensaver', mock.MagicMock()),
+        for name, new in (('PLAYER_PAGE', self.player), ('home_url', lambda: self.HOME), ('lay_screensaver', mock.MagicMock()), ('can_connect', lambda url: True),
                           ('tab_command', lambda method, url='': self.opened.append(url) or True),
                           ('cogctl', lambda verb, url: self.opened.append(url) or True)):
             patch = mock.patch.object(avk, name, new)
@@ -295,7 +320,7 @@ class Screensaver(unittest.TestCase):
         avk.state['chrome_process'].poll.return_value = None
         for name, new in (('get_idle_seconds', lambda: self.idle), ('home_url', lambda: 'http://home/'), ('screensaver_logo', lambda: ''), ('screensaver_background', lambda: ''),
                           ('tab_call', self.tab_call), ('cogctl', lambda *a: self.calls.append(a) or True), ('schedule_auto_reset', lambda: self.calls.append('reset timer')),
-                          ('screensaver_url', lambda: f'file://{avk.SCREENSAVER_PAGE}?')):
+                          ('screensaver_url', lambda: f'file://{avk.SCREENSAVER_PAGE}?'), ('can_connect', lambda url: True)):
             patch = mock.patch.object(avk, name, new)
             patch.start()
             self.addCleanup(patch.stop)

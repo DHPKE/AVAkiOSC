@@ -21,7 +21,7 @@ const launch = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
 const { spec } = launch
 // The Debian kiosk has a folder in memory for it, as outputs can change all the time
 if (process.env.AVK_BEAT) launch.runFile = process.env.AVK_BEAT.replace(/beat$/, 'run.json')
-const run = { pid: process.pid, listening: [], outputs: {} }
+const run = { pid: process.pid, started_at: Date.now(), listening: [], outputs: {} }
 let child = null
 
 function writeRun () {
