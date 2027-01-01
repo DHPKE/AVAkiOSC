@@ -158,6 +158,56 @@ def picture_type(data):
     return None
 
 
+# ── The same as in electron/config.js, tested with test/shared.json ───────────
+
+VERSION = '0.3.0'   # the same as in package.json
+
+
+def check_url(value):
+    """The address as the kiosk loads it. Without a scheme it is http, as in localhost:3000."""
+    text = value.strip() if isinstance(value, str) else ''
+    if text == 'about:blank':
+        return text
+    scheme = re.match(r'([a-z][a-z\d+.-]*)://', text, re.I)
+    if scheme and re.fullmatch(r'rtsps?|rtmps?|srt|udp|rtp|mms', scheme[1], re.I):
+        raise AppError(f'A browser cannot play {scheme[1].upper()}. Use the HLS (….m3u8) or WebRTC (…/whep) address of the stream')
+    url = text if scheme else f'http://{text}'
+    try:
+        parts = urlsplit(url)
+        is_valid = parts.scheme == 'file' or (re.fullmatch(r'https?|(hls|whep)s?', parts.scheme) and parts.hostname
+                                              and not re.search(r'[\s<>^|%\\]', parts.hostname) and (parts.port or 0) >= 0)
+    except ValueError:
+        is_valid = False
+    if not is_valid:
+        raise AppError(f'Not an address that the kiosk can load: {json.dumps(value, ensure_ascii=False, default=str)}. It has to be http, https or file, or a stream')
+    return url
+
+
+def is_on(value):
+    """The value of a switch, from OSC, UDP or HTTP. A command without a value switches on: None is on."""
+    if value is None:
+        return True
+    if isinstance(value, (bool, int, float)):
+        return value != 0
+    text = str(value).strip().lower()
+    try:
+        return float(text) != 0
+    except ValueError:
+        return text in ('true', 'on', 'yes')
+
+
+def ip_list(value):
+    """allowed_ips as a list of whole addresses, also when it was written as one text with commas or spaces"""
+    entries = value if isinstance(value, (list, tuple)) else [value]
+    return [ip for entry in entries if entry is not None for ip in re.split(r'[\s,;]+', str(entry)) if ip]
+
+
+def is_ip_allowed(address, value):
+    """Programs on this device always may send: the WebAdmin and the apps do"""
+    allowed = ip_list(value)
+    return not allowed or address in allowed or address.startswith('127.') or address == '::1'
+
+
 # Video decoders that Chromium was tested with, see avakiosc.py
 VIDEO_DECODERS = ('rockchip,rk3288-vpu-dec',)
 
