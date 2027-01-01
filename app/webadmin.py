@@ -1364,7 +1364,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     }
     let r, data
     try {
-      r = await fetch(path, options)
+      r = await fetch(location.origin + path, options) // without the login that the address of this page may have, which fetch refuses
       data = await r.json().catch(() => ({}))
     } catch {
       throw new Error('No connection to the device')
@@ -1820,7 +1820,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   async function sendPicture (path, picture) {
-    const r = await fetch('/api/screensaver/' + path, { method: 'POST', headers: { 'X-AVAkiOSC': '1' }, body: picture })
+    const r = await fetch(location.origin + '/api/screensaver/' + path, { method: 'POST', headers: { 'X-AVAkiOSC': '1' }, body: picture })
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`)
   }
 
