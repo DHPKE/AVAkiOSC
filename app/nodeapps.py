@@ -1911,5 +1911,8 @@ def _cap_log(path):
 def _log_watcher():
     while True:
         time.sleep(LOG_CHECK_SECONDS)
-        for name in _app_names():
-            _cap_log(_state_file(name, '.log'))
+        try:
+            for name in _app_names():
+                _cap_log(_state_file(name, '.log'))
+        except OSError as e:   # such as no free files: the next round may work again
+            print(f'The size of the app logs was not checked: {e}', flush=True)

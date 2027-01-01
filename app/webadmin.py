@@ -3,9 +3,11 @@
 
 import glob
 import hmac
+import http.client
 import json
 import os
 import re
+import selectors
 import shlex
 import shutil
 import socket
@@ -13,12 +15,14 @@ import subprocess
 import tempfile
 import threading
 import time
+import types
 from functools import wraps
 from urllib.parse import unquote, urlparse
 from urllib.error import HTTPError
 from urllib.request import urlopen
 from xml.sax.saxutils import escape
 
+import werkzeug.serving
 import yaml
 from flask import Flask, Request, Response, jsonify, request
 from pythonosc.udp_client import SimpleUDPClient
@@ -26,6 +30,10 @@ from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 from werkzeug.serving import WSGIRequestHandler
 
 import nodeapps
+
+# For each request Werkzeug opens an epoll file, which stays open when the browser hangs up early: after some hours or
+# days the WebAdmin had no files left and answered nothing. poll does the same and needs no file
+werkzeug.serving.selectors = types.SimpleNamespace(**{**vars(selectors), 'DefaultSelector': selectors.PollSelector})
 
 # From setup-avakiosc.sh, the sudo rule allows them
 NTP_TOOL = '/usr/local/sbin/avakiosc-ntp'
@@ -285,20 +293,26 @@ def is_announced():
     return os.path.exists('/run/avahi-daemon/socket') and all(os.path.exists(path) for path in MDNS_FILES.values())
 
 
+def is_answering(address):
+    """Reads the answer to its end, as a server may not clean up after somebody who hangs up before"""
+    try:
+        try:
+            with urlopen(address, timeout=10) as answer:
+                answer.read()
+        except HTTPError as e:   # it asks for the password
+            with e:
+                e.read()
+        return True
+    except (OSError, http.client.HTTPException):
+        return False
+
+
 def answer_watchdog(cfg):
     """systemd starts the WebAdmin again when it does not answer its own requests"""
     bind = cfg.get('web_bind', '0.0.0.0')
     address = f"http://{'127.0.0.1' if bind in ('0.0.0.0', '', None) else bind}:{cfg.get('web_port', 8080)}/"
     while True:
-        try:
-            with urlopen(address, timeout=10):
-                pass
-            answers = True
-        except HTTPError:
-            answers = True   # it asks for the password
-        except OSError:
-            answers = False
-        if answers:
+        if is_answering(address):
             nodeapps.sd_notify('WATCHDOG=1')
         time.sleep(15)
 

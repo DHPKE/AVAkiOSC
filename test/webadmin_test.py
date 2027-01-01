@@ -1,5 +1,5 @@
 """The HTTP interface of the Linux kiosk, without its services and root tools: python3 test/webadmin_test.py (needs Flask)"""
-import http.client, io, json, os, socket, subprocess, sys, tempfile, threading, unittest
+import gc, http.client, io, json, os, socket, struct, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
 
 import yaml
@@ -534,6 +534,44 @@ class TooLarge(Case):
                 answer = http.client.HTTPResponse(s)
                 answer.begin()
                 self.assertEqual((answer.status, json.load(answer)), (413, {'error': 'Upload too large (max 1024 MB)'}))
+
+
+class OpenFiles(Case):
+    """The real server: nothing stays open after those who hang up early, also without a password"""
+
+    def setUp(self):
+        super().setUp()
+        from werkzeug.serving import make_server
+        self.server = make_server('127.0.0.1', 0, webadmin.app, threaded=True, request_handler=webadmin.RequestHandler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def pollers(self):
+        found = 0
+        for fd in os.listdir('/proc/self/fd'):
+            try:
+                found += 'eventpoll' in os.readlink(f'/proc/self/fd/{fd}')
+            except OSError:
+                pass
+        return found
+
+    @unittest.skipUnless(os.path.isdir('/proc/self/fd'), 'Linux only')
+    def test_early_hang_ups(self):
+        gc.disable()   # it would hide some of them
+        self.addCleanup(gc.enable)
+        before = self.pollers()
+        for _ in range(150):
+            with socket.create_connection(('127.0.0.1', self.server.port), timeout=10) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))   # a reset, not a goodbye
+                s.sendall(b'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
+                s.recv(20)
+        time.sleep(0.5)
+        self.assertEqual(self.pollers(), before)
+
+    def test_own_check(self):
+        self.assertTrue(webadmin.is_answering(f'http://127.0.0.1:{self.server.port}/'))
+        self.assertFalse(webadmin.is_answering('http://127.0.0.1:1/'))
 
 
 if __name__ == '__main__':
