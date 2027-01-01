@@ -16,6 +16,10 @@
 #   --no-autostart      Skip XDG autostart entry
 #   --no-slim           Leave the packages and services of the system as they are
 #   --no-dsi            Switch off a display on the DSI connector, for a kiosk on HDMI only
+#   --direct-video PKG  Smooth 1080p60 videos and streams: a kiosk with a Chromium that gives the picture of the
+#                       hardware decoder straight to the screen, instead of the desktop app. PKG: path or URL of
+#                       the package. Takes over the settings and apps of the desktop app, which stays installed
+#   --no-direct-video   Back to the desktop app. Apps uploaded and settings changed since then are lost
 #   --help              Show this help
 #
 # What this script does:
@@ -42,6 +46,12 @@ RESOLUTION=""
 AUTOSTART=true
 SLIM=true
 DSI=true
+DIRECT_VIDEO=""
+LEAVE_DIRECT_VIDEO=false
+URL_GIVEN=false
+DIRECT_VIDEO_DIR="/opt/avakiosc-video"
+KIOSK_RECORD="/var/lib/avakiosc-install"   # of setup-avakiosc.sh
+REPO_RAW="${AVK_REPO_RAW:-https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main}"
 APPIMAGE_URL_OVERRIDE=""
 APPIMAGE_FILE_OVERRIDE=""
 DESKTOP_BG="#000000"
@@ -52,7 +62,7 @@ trap 'rm -rf "$TMPDIR_WORK"' EXIT
 # ── Argument parsing ───────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --url)         KIOSK_URL="$2"; shift 2 ;;
+    --url)         KIOSK_URL="$2"; URL_GIVEN=true; shift 2 ;;
     --resolution)  RESOLUTION="$2"; shift 2 ;;
     --appimage-url) APPIMAGE_URL_OVERRIDE="$2"; shift 2 ;;
     --appimage-file) APPIMAGE_FILE_OVERRIDE="$2"; shift 2 ;;
@@ -60,8 +70,10 @@ while [[ $# -gt 0 ]]; do
     --no-autostart) AUTOSTART=false; shift ;;
     --no-slim)     SLIM=false; shift ;;
     --no-dsi)      DSI=false; shift ;;
+    --direct-video) DIRECT_VIDEO="$2"; shift 2 ;;
+    --no-direct-video) LEAVE_DIRECT_VIDEO=true; shift ;;
     --help)
-      sed -n '/^# /s/^# //p' "$0" | head -28
+      sed -n '/^# /s/^# //p' "$0" | head -33
       exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
@@ -98,6 +110,78 @@ if [[ "$DESKTOP_BG" != \#* ]]; then
   DESKTOP_BG="#${DESKTOP_BG}"
 fi
 
+if [[ -n "$DIRECT_VIDEO" && "$LEAVE_DIRECT_VIDEO" == "true" ]]; then
+  echo "ERROR: Use only one of --direct-video or --no-direct-video." >&2
+  exit 1
+fi
+
+find_setup() {  # sets SETUP: setup-avakiosc.sh next to this script, or the latest one
+  SETUP="$(dirname "$(readlink -f "$0")")/setup-avakiosc.sh"
+  if [[ ! -f "$SETUP" ]]; then
+    SETUP="$TMPDIR_WORK/setup-avakiosc.sh"
+    curl -fsSL "$REPO_RAW/Debian-installer/setup-avakiosc.sh" -o "$SETUP"
+  fi
+}
+
+# The record belongs to root and nobody else can look into it
+has_kiosk() { sudo test -f "$KIOSK_RECORD/complete"; }
+has_direct_video() { has_kiosk && sudo grep -q "$DIRECT_VIDEO_DIR/" /etc/avakiosc/config.yaml; }
+
+if has_kiosk && ! has_direct_video && [[ -n "$DIRECT_VIDEO" || "$LEAVE_DIRECT_VIDEO" == "true" ]]; then
+  echo "ERROR: this Pi has the kiosk of setup-avakiosc.sh with another browser. Remove that one first:" >&2
+  echo "  sudo $KIOSK_RECORD/setup-avakiosc.sh --uninstall" >&2
+  exit 1
+fi
+
+DESKTOP_APP=true   # install or update it
+if [[ "$LEAVE_DIRECT_VIDEO" == "true" ]]; then
+  if sudo test -d "$KIOSK_RECORD"; then   # also one that was interrupted
+    echo "Removing the kiosk with direct video output..."
+    find_setup
+    sudo bash "$SETUP" --uninstall
+  fi
+  sudo systemctl enable lightdm.service >/dev/null 2>&1
+  echo "  --> The desktop app starts again after a restart"
+  if [[ -x "$INSTALL_DIR/$BINARY" && -z "$APPIMAGE_URL_OVERRIDE$APPIMAGE_FILE_OVERRIDE" ]]; then DESKTOP_APP=false; fi
+elif [[ -z "$DIRECT_VIDEO" ]]; then
+  if has_direct_video; then
+    DIRECT_VIDEO=installed   # run again without options: an update of what is there
+  elif [[ -d "$DIRECT_VIDEO_DIR" ]]; then
+    echo "ERROR: the kiosk with direct video output was not installed completely." >&2
+    echo "Use --direct-video with the package again, or --no-direct-video to go back to the desktop app." >&2
+    exit 1
+  fi
+fi
+if [[ -n "$DIRECT_VIDEO" ]]; then DESKTOP_APP=false; fi
+
+if [[ -n "$DIRECT_VIDEO" && -z "${SSH_CONNECTION:-}" && -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]]; then
+  echo "ERROR: the desktop ends during this installation, and this window with it. Run it over SSH." >&2
+  exit 1
+fi
+
+if [[ -n "$DIRECT_VIDEO" && "$DIRECT_VIDEO" != installed ]]; then   # before anything is changed
+  if ! tr -d '\0' </proc/device-tree/model | grep "Raspberry Pi 4\|Compute Module 4\|Raspberry Pi 400" >/dev/null; then
+    echo "ERROR: --direct-video is for the Raspberry Pi 4." >&2
+    exit 1
+  fi
+  if [[ "$DIRECT_VIDEO" =~ ^https?:// ]]; then
+    echo "Downloading the browser with direct video output..."
+    curl -fL --progress-bar "$DIRECT_VIDEO" -o "$TMPDIR_WORK/direct-video.tar.zst"
+    DIRECT_VIDEO="$TMPDIR_WORK/direct-video.tar.zst"
+  fi
+  command -v zstd >/dev/null 2>&1 || sudo apt-get install -y zstd
+  DIRECT_VIDEO_LIST="$(tar --zstd -tf "$DIRECT_VIDEO")"
+  for part in chromium/chrome lib/libwlroots-0.20.so; do
+    if ! grep -qx "$part" <<<"$DIRECT_VIDEO_LIST"; then
+      echo "ERROR: $DIRECT_VIDEO is not the package of the browser: $part is missing" >&2
+      exit 1
+    fi
+  done
+  DIRECT_VIDEO="$(readlink -f "$DIRECT_VIDEO")"
+fi
+
+CONFIG_FILE="$HOME/.config/avakiosc/config.yaml"
+if [[ "$DESKTOP_APP" == "true" ]]; then   # up to its config.yaml
 # ── Download latest arm64 AppImage ────────────────────────────────────────────
 APPIMAGE_FILE="$TMPDIR_WORK/AVAkiOSC-arm64.AppImage"
 VERSION="custom"
@@ -320,6 +404,7 @@ YAML
 else
   echo "Config already exists, skipping: ${CONFIG_FILE}"
 fi
+fi   # the desktop app
 
 # ── Display resolution ─────────────────────────────────────────────────────────
 if [[ -n "$RESOLUTION" ]]; then
@@ -400,7 +485,7 @@ SLIM_KEEP="
   mesa0 libgles2 libgbm1 libva2 libva-drm2 mesa-va-drivers libpulse0 libnotify4 libsecret-1-0 libxss1 libxtst6
   xdg-utils xdg-user-dirs v4l-utils build-essential gcc g++ make git python3 python3-venv curl wget unzip rsync
   polkitd dbus-user-session shared-mime-info adwaita-icon-theme cloud-init rpi-eeprom raspi-config ca-certificates
-  systemd-timesyncd labwc lightdm rpd-common rpd-wayland-core pcmanfm kanshi xwayland network-manager netplan.io
+  systemd-timesyncd cage zstd python3-yaml python3-flask python3-requests python3-websocket python3-click labwc lightdm rpd-common rpd-wayland-core pcmanfm kanshi xwayland network-manager netplan.io
   wpasupplicant avahi-daemon libgl1-mesa-dri
 "
 # The system or the kiosk would not work without these. Nothing is removed if apt wants to take one along
@@ -413,7 +498,7 @@ slim_down() {
   # shellcheck disable=SC2086
   remove="$(installed_of $SLIM_REMOVE || true)"
   if [[ -n "$remove" ]]; then
-    libs="$( (ldd "$INSTALL_DIR/$BINARY" "$INSTALL_DIR"/*.so* || true) 2>/dev/null | awk '/=> \//{ print $3 }' | sort -u \
+    libs="$( (ldd "$INSTALL_DIR/$BINARY" "$INSTALL_DIR"/*.so* "$DIRECT_VIDEO_DIR/chromium/chrome" "$DIRECT_VIDEO_DIR"/lib/*.so || true) 2>/dev/null | awk '/=> \//{ print $3 }' | sort -u \
       | xargs -r -n1 readlink -f | sort -u | (xargs -r dpkg -S 2>/dev/null || true) | cut -d: -f1 | sort -u)"
     # shellcheck disable=SC2086
     keep="$(installed_of $libs $SLIM_KEEP 'fonts-*' || true)"
@@ -463,6 +548,176 @@ slim_down() {
 }
 
 if [[ "$SLIM" == "true" ]]; then slim_down; fi
+
+if [[ "$LEAVE_DIRECT_VIDEO" == "true" && "$DESKTOP_APP" == "false" ]]; then
+  echo ""
+  echo "Back to the desktop app, which was still installed. Restart the Raspberry Pi now: sudo reboot"
+  exit 0
+fi
+
+# ── Kiosk with direct video output ────────────────────────────────────────────
+# The graphics chip of the Pi 4 is too slow to paint a 1080p60 video: about 45 pictures a second arrive on the screen.
+# Its display can show the picture of the decoder directly, next to the page. That takes a Chromium and a wlroots with
+# the patches of https://github.com/hbofz/tenfoot, and cage: under labwc the picture is still painted.
+take_over_settings() {  # $1 = config.yaml of the desktop app, if there is one
+  sudo python3 - "$1" /etc/avakiosc/config.yaml "$URL_GIVEN" <<'PY'
+import os, sys, yaml
+BOOLEANS = 'hide_cursor disable_touch disable_keyboard test_mode watchdog node_apps_enabled'.split()
+NUMBERS = 'osc_port udp_text_port web_port reset_time'.split()
+OTHERS = ('osc_bind udp_text_bind web_bind web_user web_pass hmac_secret allowed_ips start_mode start_app mdns_name '
+          'ntp_server reload_schedules start_url').split()
+new = yaml.safe_load(open(sys.argv[2]))
+old = (yaml.safe_load(open(sys.argv[1])) or {}) if os.path.exists(sys.argv[1]) else {}
+for name in BOOLEANS + NUMBERS + OTHERS:
+    value = old.get(name)
+    if value is None:
+        continue
+    if name in BOOLEANS:   # the desktop app also takes values that were written by hand
+        value = str(value).strip().lower() in ('1', 'true', 'on', 'yes')
+    elif name in NUMBERS:
+        try:
+            value = int(value)
+        except ValueError:
+            continue
+    elif name == 'allowed_ips' and not isinstance(value, list):
+        value = [ip.strip() for ip in str(value).split(',') if ip.strip()]
+    if sys.argv[3] == 'true' and name in ('start_url', 'start_mode'):
+        continue
+    new[name] = value
+new['screensaver_enabled'] = False   # the desktop app has none; it would cover a video after two minutes
+with open(sys.argv[2] + '.new', 'w') as f:
+    yaml.safe_dump(new, f, sort_keys=False, allow_unicode=True)
+was = os.stat(sys.argv[2])
+os.chown(f.name, was.st_uid, was.st_gid)
+os.chmod(f.name, 0o600)
+os.replace(f.name, sys.argv[2])
+PY
+  local ntp
+  ntp="$(sudo python3 -c "import yaml; print(yaml.safe_load(open('/etc/avakiosc/config.yaml')).get('ntp_server') or '')")"
+  if [[ -n "$ntp" ]]; then sudo /usr/local/sbin/avakiosc-ntp set "$ntp" || echo "WARNING: time server $ntp not set" >&2; fi
+}
+
+take_over_apps() {  # $1 = apps folder of the desktop app. Both keep the same description of an app (spec.json)
+  local group
+  for group in dialout gpio i2c spi; do   # for apps that use the connectors of the Pi
+    if id -nG | grep -w "$group" >/dev/null; then sudo usermod -aG "$group" kiosk; fi
+  done
+  sudo systemctl restart "user@$(id -u kiosk).service"   # knows the new groups only then
+  sudo rm -rf /opt/avakiosc/move   # of an earlier try
+  sudo mkdir /opt/avakiosc/move
+  sudo cp -a "$1/." /opt/avakiosc/move/
+  sudo chown -R kiosk:kiosk /opt/avakiosc/move
+  sudo chmod 700 /opt/avakiosc/move
+  sudo -u kiosk -H env XDG_RUNTIME_DIR="/run/user/$(id -u kiosk)" PYTHONPATH=/opt/avakiosc/app \
+    /opt/avakiosc/venv/bin/python - <<'PY' || echo "WARNING: not all apps could be taken over, upload them again in the web admin" >&2
+import glob, json, os, shutil, sys
+import yaml, nodeapps as n
+config = yaml.safe_load(open('/etc/avakiosc/config.yaml'))
+n.configure(lambda: bool(config.get('node_apps_enabled')), lambda: set())
+failed = False
+for path in sorted(glob.glob('/opt/avakiosc/move/state/*.json')):
+    name = os.path.basename(path)[:-5]
+    if not n.NAME_RE.match(name):
+        continue   # .inputs.json, .run.json, .launch.json
+    try:
+        old = json.load(open(path))
+        version = f"/opt/avakiosc/move/versions/{old['current']}"
+        if os.path.exists(os.path.join(n.APPS_DIR, name)):
+            continue
+        spec = json.load(open(version + '/spec.json'))
+        os.makedirs(n._work_dir(name), exist_ok=True)
+        shutil.copy(version + '/spec.json', n._work_dir(name))
+        if os.path.exists(path[:-5] + '.inputs.json'):
+            shutil.copy(path[:-5] + '.inputs.json', n._state_file(name, '.inputs.json'))
+        os.rename(version + '/app', os.path.join(n.APPS_DIR, name))
+        meta = {'port': old['port'], 'autostart': old.get('autostart', True), 'status': 'ready', 'error': None,
+                'npm_install': not spec.get('prebuilt'), 'uploaded': old.get('uploaded', '')}
+        if old.get('page'):
+            meta['page'] = old['page']
+        n._write_meta(name, meta)
+        n._write_env(name, meta['port'])
+        n.set_autostart(name, meta['autostart'])
+        if meta['autostart'] and n.may_run(name):
+            n.start(name)
+        print(f'  App taken over: {name}')
+    except Exception as e:
+        failed = True
+        print(f'  {name}: {e}', file=sys.stderr)
+sys.exit(failed)
+PY
+  sudo rm -rf /opt/avakiosc/move
+}
+
+replace_browser() {
+  local new="$DIRECT_VIDEO_DIR.new" old="$DIRECT_VIDEO_DIR.old" i
+  echo "Replacing the browser..."
+  sudo rm -rf "$new" "$old"
+  sudo mkdir "$new"
+  sudo tar --zstd --no-same-owner -xf "$DIRECT_VIDEO" -C "$new"
+  sudo chmod -R a+rX,go-w "$new"
+  if ldd "$new/chromium/chrome" "$new"/lib/*.so | grep "not found" ||
+     ! LD_LIBRARY_PATH="$new/lib" ldd "$(command -v cage)" | grep "$new/lib/" >/dev/null; then
+    sudo rm -rf "$new"
+    echo "ERROR: this browser does not fit the system. Nothing was changed." >&2
+    exit 1
+  fi
+  sudo systemctl stop avakiosc.service
+  sudo mv "$DIRECT_VIDEO_DIR" "$old"
+  sudo mv "$new" "$DIRECT_VIDEO_DIR"
+  sudo systemctl restart getty@tty1.service avakiosc.service
+  for ((i = 0; i < 90; i++)); do
+    if curl -fs -m 2 http://127.0.0.1:9222/json/version >/dev/null; then sudo rm -rf "$old"; return 0; fi
+    sleep 1
+  done
+  sudo systemctl stop avakiosc.service
+  sudo rm -rf "$DIRECT_VIDEO_DIR"
+  sudo mv "$old" "$DIRECT_VIDEO_DIR"
+  sudo systemctl restart getty@tty1.service avakiosc.service
+  echo "ERROR: the new browser does not start. The old one is back." >&2
+  exit 1
+}
+
+bring_desktop_back() {
+  rm -rf "$TMPDIR_WORK"
+  echo "ERROR: the kiosk with direct video output could not be installed. The desktop is back." >&2
+  sudo systemctl start lightdm.service || true
+}
+
+install_direct_video() {
+  find_setup
+  if has_kiosk; then
+    if [[ "$DIRECT_VIDEO" != installed ]]; then replace_browser; fi
+    sudo env AVK_REPO_RAW="$REPO_RAW" bash "$SETUP" --update
+  else
+    echo "The desktop makes room for the kiosk..."
+    # It stays enabled until the kiosk runs, so that it is there again after a power cut
+    trap bring_desktop_back EXIT
+    sudo systemctl stop lightdm.service || true
+    sudo chvt 1 || true
+    sudo env AVK_REPO_RAW="$REPO_RAW" KIOSK_USER=kiosk KIOSK_URL="$KIOSK_URL" BROWSER_ENGINE=cage \
+      DIRECT_VIDEO_FILE="$DIRECT_VIDEO" bash "$SETUP" --appliance --yes
+    sudo systemctl disable lightdm.service >/dev/null 2>&1 || true
+    trap 'rm -rf "$TMPDIR_WORK"' EXIT
+  fi
+  # Has a mark of its own: if it was interrupted, the next run does it
+  if ! sudo test -f "$KIOSK_RECORD/taken-over"; then
+    echo "Taking over the settings and apps of the desktop app..."
+    take_over_settings "$CONFIG_FILE"
+    if [[ -d "$HOME/.config/avakiosc/apps/state" ]]; then take_over_apps "$HOME/.config/avakiosc/apps"; fi
+    sudo touch "$KIOSK_RECORD/taken-over"
+    sudo systemctl restart avakiosc-webadmin.service avakiosc.service
+  fi
+}
+
+if [[ -n "$DIRECT_VIDEO" ]]; then
+  install_direct_video
+  echo ""
+  echo "AVAkiOSC with direct video output installed successfully."
+  echo "  Web admin   : http://$(hostname -I | awk '{print $1}'):$(sudo sed -n 's/^web_port: *//p' /etc/avakiosc/config.yaml)"
+  echo "  Config      : /etc/avakiosc/config.yaml"
+  echo "  Way back    : bash install-rpi4.sh --no-direct-video"
+  exit 0
+fi
 
 # ── Done ──────────────────────────────────────────────────────────────────────
 echo ""

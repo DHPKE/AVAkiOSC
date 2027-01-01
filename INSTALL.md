@@ -86,9 +86,29 @@ Common options:
 --appimage-file PATH   Install from a local AppImage file
 --desktop-bg HEX       Desktop background color (default: #000000)
 --no-autostart         Skip XDG autostart entry
+--no-slim              Leave the packages and services of the system as they are
+--no-dsi               Switch off a display on the DSI connector, for a kiosk on HDMI only
+--direct-video PKG     Smooth 1080p60 videos and streams, see below (path or URL of the package)
+--no-direct-video      Back to the desktop app
 ```
 
 This downloads the latest arm64 AppImage, installs it to `/opt/AVAkiOSC/`, creates a `.desktop` launcher, sets up XDG autostart (AVAkiOSC is started again if it ends), and cleans up the labwc/pcmanfm desktop chrome for a kiosk look.
+
+### Smooth 1080p60 video on the Raspberry Pi 4
+
+The graphics chip of the Pi 4 is too slow to paint a 1080p60 video. Its display can show the picture of the hardware decoder directly, next to the page. `--direct-video` installs the [Python kiosk](#3-dedicated-debianubuntu-kiosk-machine-python-installer) on Cage with a Chromium and a wlroots that can do that, instead of the desktop app:
+
+```bash
+bash install-rpi4.sh --direct-video avakiosc-video-rpi4-155.0.8059.79.tar.zst
+```
+
+Pictures per second that reached a 1920×1200 screen at 59.95 Hz, same 1080p60 WebRTC stream: desktop app 46.8 with the graphics chip 50 % busy, this kiosk 55 to 59 with 0 %. A video file: 59.4 to 59.9. Pages without video are as fast as before.
+
+- Run it over SSH: the desktop ends during the installation.
+- Settings and uploaded apps of the desktop app are taken over. The desktop app stays installed but does not start any more. `--no-direct-video` goes back to it; apps uploaded and settings changed since then are lost.
+- Running `install-rpi4.sh` again without options updates AVAkiOSC. The browser is only replaced with `--direct-video` and a newer package: **it gets no security updates from apt**, so show pages that you trust.
+- There is no on-screen keyboard.
+- The package has to be built; the patches ([hbofz/tenfoot](https://github.com/hbofz/tenfoot)) and build options are in its folder `source`.
 
 ---
 

@@ -34,6 +34,10 @@ BROWSER_ENGINE="${BROWSER_ENGINE:-auto}"
 FORCE_INSTALL="${FORCE_INSTALL:-no}"
 # On-screen keyboard (onboard, over 100 MB of memory): auto installs it only for a touchscreen
 TOUCH_KEYBOARD="${TOUCH_KEYBOARD:-auto}"
+# Only with BROWSER_ENGINE=cage on a Raspberry Pi 4: a package with a Chromium and a wlroots that show
+# videos without the graphics chip (see INSTALL.md). install-rpi4.sh --direct-video sets it.
+DIRECT_VIDEO_FILE="${DIRECT_VIDEO_FILE:-}"
+DIRECT_VIDEO_DIR=/opt/avakiosc-video
 CHROME_DEB_URL="https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
 VENV_DIR="/opt/avakiosc/venv"
 SERVICE_USER="${KIOSK_USER}"
@@ -66,6 +70,10 @@ CHROMIUM_FORCE_GPU_DRIVERS=" i915 xe amdgpu v3d vc4 panfrost "
 CHROMIUM_BASE_FLAGS="--no-first-run --disable-infobars --noerrdialogs --disable-session-crashed-bubble --kiosk --start-maximized --force-renderer-accessibility --remote-debugging-port={debug}"
 CHROMIUM_LOWMEM_FLAGS="--renderer-process-limit=2 --disable-site-isolation-trials --disk-cache-size=52428800 --disable-features=Translate,MediaRouter"
 CAGE_PACKAGES="cage wlr-randr dbus-user-session libgl1-mesa-dri libegl-mesa0 libgbm1"
+# What the Chromium of DIRECT_VIDEO_FILE needs: it has no package of its own that would bring it along
+DIRECT_VIDEO_PACKAGES="zstd libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatomic1 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libegl1 libexpat1 libfontconfig1 libgbm1 libgles2 libglib2.0-0t64 libgtk-3-0t64 libnspr4 libnss3 libpango-1.0-0 libpulse0 libudev1 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2"
+# The decoder writes into memory that the display reads directly; the page lies on a layer of its own
+DIRECT_VIDEO_FLAGS="--use-angle=gles --disable-dev-shm-usage --enable-features=WaylandOverlayDelegation --disable-gpu-memory-buffer-video-frames --password-store=basic"
 WPE_PACKAGES="cog dbus-user-session libgl1-mesa-dri libegl-mesa0 libgbm1 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav"
 
 driver_of() {  # driver name behind a /sys/class/drm entry, or nothing
@@ -206,6 +214,10 @@ chromium_profile() {  # sets BROWSER_PROFILE and CHROMIUM_FLAGS for this hardwar
     BROWSER_PROFILE="${BROWSER_PROFILE}+lowmem"
     CHROMIUM_FLAGS="$CHROMIUM_FLAGS $CHROMIUM_LOWMEM_FLAGS"
   fi
+  if [ "$BROWSER_BIN" = "$DIRECT_VIDEO_DIR/chromium/chrome" ]; then
+    BROWSER_PROFILE="${BROWSER_PROFILE}+direct-video"
+    CHROMIUM_FLAGS="$CHROMIUM_FLAGS $DIRECT_VIDEO_FLAGS"
+  fi
 }
 
 print_hardware_report() {
@@ -236,9 +248,30 @@ check_display_or_exit() {
   fi
 }
 
+unpack_direct_video() {
+  log_step "Browser with direct video output"
+  # shellcheck disable=SC2086
+  apt_install ${CAGE_PACKAGES} ${DIRECT_VIDEO_PACKAGES} || return 1
+  tmkdir "$DIRECT_VIDEO_DIR" || return 1
+  tar --zstd --no-same-owner -xf "$DIRECT_VIDEO_FILE" -C "$DIRECT_VIDEO_DIR" || return 1
+  chown -R root:root "$DIRECT_VIDEO_DIR"
+  chmod -R a+rX,go-w "$DIRECT_VIDEO_DIR"
+  if ldd "$DIRECT_VIDEO_DIR/chromium/chrome" "$DIRECT_VIDEO_DIR"/lib/*.so | grep "not found"; then return 1; fi
+  # Without this one, cage would start with the library of the system and the video would stutter as before
+  if ! LD_LIBRARY_PATH="$DIRECT_VIDEO_DIR/lib" ldd "$(command -v cage)" | grep "$DIRECT_VIDEO_DIR/lib/" >/dev/null; then
+    echo "The cage of this system needs another version of wlroots than the one in ${DIRECT_VIDEO_FILE}" >&2
+    return 1
+  fi
+}
+
 install_engine() {  # $1 = cage|chromium|chrome|wpe; sets BROWSER_BIN
   case "$1" in
     cage)
+      if [ -n "$DIRECT_VIDEO_FILE" ]; then
+        unpack_direct_video || return 1
+        BROWSER_BIN="$DIRECT_VIDEO_DIR/chromium/chrome"
+        return 0
+      fi
       # shellcheck disable=SC2086
       apt_install chromium ${CAGE_PACKAGES} || return 1
       BROWSER_BIN=chromium ;;
@@ -472,6 +505,16 @@ verify_output() {  # $1 = engine: wait until the browser's own frames are on the
   return 1
 }
 
+browser_answers() {  # cage shows an empty picture without a browser too, so the check above is not enough for it
+  local i
+  for i in $(seq 1 90); do
+    if curl -fs -m 2 http://127.0.0.1:9222/json/version >/dev/null 2>&1; then return 0; fi
+    sleep 1
+  done
+  echo "The browser does not start." >&2
+  return 1
+}
+
 # ── Install steps ─────────────────────────────────────────────────────────────
 configure_system() {  # time sync, time zone, locale, automatic updates: dedicated kiosk PCs only
   log_step "System settings (time sync, time zone ${SYSTEM_TIMEZONE}, locale ${SYSTEM_LOCALE})"
@@ -605,6 +648,10 @@ if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
     # starts, restarts and stops Chromium in it
     setterm --cursor off --blank 0 --powersave off 2>/dev/null
     clear
+    # Raspberry Pi 4 with the browser for direct video output: cage needs the wlroots that came with it
+    if [ -d /opt/avakiosc-video/lib ]; then
+      export LD_LIBRARY_PATH=/opt/avakiosc-video/lib WLR_DRM_FORCE_LIBLIFTOFF=1
+    fi
     exec systemd-cat -t cage cage -d -- sleep infinity
   fi
   # prevent multiple instances
@@ -956,7 +1003,7 @@ do_install() {
       write_config
       if [ "$HW_DISPLAY" = connected ]; then
         start_kiosk
-        if verify_output "$engine"; then SELECTED_ENGINE="$engine"; break; fi
+        if verify_output "$engine" && { [ -z "$DIRECT_VIDEO_FILE" ] || browser_answers; }; then SELECTED_ENGINE="$engine"; break; fi
         systemctl stop avakiosc.service || true
       elif render_test "$engine"; then
         SELECTED_ENGINE="$engine"
