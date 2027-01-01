@@ -1,0 +1,77 @@
+#!/bin/sh
+# get-avakiosc.sh - installs or updates AVAkiOSC @VERSION@ on Linux. It downloads the package of that version,
+# checks it and runs its installer. Nothing is changed when the download is not the published file.
+#
+#   sudo bash get-avakiosc.sh [options]          kiosk: the options of setup-avakiosc.sh (--update, --uninstall, ...)
+#   sudo bash get-avakiosc.sh --sbc [options]    small board: the options of install-sbc.sh
+#   bash get-avakiosc.sh --pi [options]          desktop app on a Raspberry Pi: the options of install-rpi4.sh
+set -eu
+
+VERSION='@VERSION@'
+PACKAGE_URL='@KIOSK_URL@'
+PACKAGE_SHA256='@KIOSK_SHA256@'
+APPIMAGE_URL='@APPIMAGE_URL@'
+APPIMAGE_SHA256='@APPIMAGE_SHA256@'
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+fetch() {  # URL FILE
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL --retry 2 --connect-timeout 30 --progress-bar -o "$2" "$1"
+  elif command -v wget >/dev/null 2>&1; then
+    wget --tries=3 --timeout=60 -O "$2" "$1"
+  else
+    die "curl or wget is needed"
+  fi
+}
+
+# in a function that is called at the very end: a script that was only half downloaded does nothing
+main() {
+  kind=kiosk
+  count=$#
+  while [ "$count" -gt 0 ]; do
+    arg=$1
+    shift
+    case "$arg" in
+      --pi) kind=pi ;;
+      --sbc) kind=sbc ;;
+      *) set -- "$@" "$arg" ;;
+    esac
+    count=$((count - 1))
+  done
+  if [ "$kind" != pi ]; then
+    [ "$(id -u)" -eq 0 ] || die "run as root: sudo bash get-avakiosc.sh"
+  elif [ "$(id -u)" -eq 0 ]; then
+    [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] || die "--pi is for the desktop user: bash get-avakiosc.sh --pi"
+  fi
+
+  umask 022
+  folder=$(mktemp -d)
+  trap 'rm -rf "$folder"' EXIT
+  trap 'exit 1' HUP INT TERM
+  chmod 755 "$folder"   # --pi: the desktop user reads the installer from here
+  echo "Downloading AVAkiOSC $VERSION..."
+  fetch "$PACKAGE_URL" "$folder/package.tar.gz" || die "the download failed (is there a network?). Nothing was changed"
+  echo "$PACKAGE_SHA256  $folder/package.tar.gz" | sha256sum -c - >/dev/null 2>&1 \
+    || die "the download is not the file that was published. Nothing was changed"
+  tar -xzf "$folder/package.tar.gz" --no-same-owner -C "$folder" || die "the package cannot be unpacked (disk full?)"
+  scripts="$folder/avakiosc-kiosk-$VERSION/scripts"
+  [ -f "$scripts/setup-avakiosc.sh" ] || die "the package is not as expected"
+
+  status=0
+  case "$kind" in
+    kiosk) bash "$scripts/setup-avakiosc.sh" "$@" || status=$? ;;
+    sbc) bash "$scripts/install-sbc.sh" "$@" || status=$? ;;
+    pi)
+      if [ "$(id -u)" -eq 0 ]; then
+        sudo -u "$SUDO_USER" -H env AVK_APPIMAGE_URL="$APPIMAGE_URL" AVK_APPIMAGE_SHA256="$APPIMAGE_SHA256" \
+          bash "$scripts/install-rpi4.sh" "$@" || status=$?
+      else
+        env AVK_APPIMAGE_URL="$APPIMAGE_URL" AVK_APPIMAGE_SHA256="$APPIMAGE_SHA256" \
+          bash "$scripts/install-rpi4.sh" "$@" || status=$?
+      fi ;;
+  esac
+  exit "$status"
+}
+
+main "$@"

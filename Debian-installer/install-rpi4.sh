@@ -10,7 +10,8 @@
 #   --resolution WxH    Force display resolution, e.g. 1920x1200 or 1920x1080
 #                       Appends video=HDMI-A-1:WxH_MR@60 to /boot/firmware/cmdline.txt
 #                       (reduced-blanking CVT timing — required for most non-TV monitors)
-#   --appimage-url URL  Install from a specific AppImage URL instead of latest release
+#   --appimage-url URL  Install from a specific AppImage URL instead of the newest published version
+#   --appimage-sha256 H With --appimage-url: refuse a download with another SHA-256
 #   --appimage-file PATH Install from a local AppImage file on the Pi instead of downloading
 #   --desktop-bg HEX    Desktop background color (default: #000000)
 #   --no-autostart      Skip XDG autostart entry
@@ -23,7 +24,7 @@
 #   --help              Show this help
 #
 # What this script does:
-#   1. Downloads the latest arm64 AppImage from GitHub (or uses a provided AppImage URL/file)
+#   1. Downloads the newest published arm64 AppImage and checks it (or uses a provided AppImage URL/file)
 #   2. Extracts and installs to /opt/AVAkiOSC/
 #   3. Creates a .desktop launcher
 #   4. Creates an XDG autostart entry so the app launches at login
@@ -38,7 +39,6 @@
 set -euo pipefail
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
-GITHUB_REPO="DHPKE/AVAkiOSC"
 INSTALL_DIR="/opt/AVAkiOSC"
 BINARY="avakiosc"
 KIOSK_URL="https://example.com"
@@ -51,8 +51,10 @@ LEAVE_DIRECT_VIDEO=false
 URL_GIVEN=false
 DIRECT_VIDEO_DIR="/opt/avakiosc-video"
 KIOSK_RECORD="/var/lib/avakiosc-install"   # of setup-avakiosc.sh
-REPO_RAW="${AVK_REPO_RAW:-https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main}"
+REPO_RAW="${AVK_REPO_RAW:-}"   # for tests and the old way; else the files beside this script
+SOURCE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."
 APPIMAGE_URL_OVERRIDE=""
+APPIMAGE_SHA256=""
 APPIMAGE_FILE_OVERRIDE=""
 DESKTOP_BG="#000000"
 APPIMAGE_SOURCE=""
@@ -65,6 +67,7 @@ while [[ $# -gt 0 ]]; do
     --url)         KIOSK_URL="$2"; URL_GIVEN=true; shift 2 ;;
     --resolution)  RESOLUTION="$2"; shift 2 ;;
     --appimage-url) APPIMAGE_URL_OVERRIDE="$2"; shift 2 ;;
+    --appimage-sha256) APPIMAGE_SHA256="$2"; shift 2 ;;
     --appimage-file) APPIMAGE_FILE_OVERRIDE="$2"; shift 2 ;;
     --desktop-bg)  DESKTOP_BG="$2"; shift 2 ;;
     --no-autostart) AUTOSTART=false; shift ;;
@@ -73,7 +76,7 @@ while [[ $# -gt 0 ]]; do
     --direct-video) DIRECT_VIDEO="$2"; shift 2 ;;
     --no-direct-video) LEAVE_DIRECT_VIDEO=true; shift ;;
     --help)
-      sed -n '/^# /s/^# //p' "$0" | head -33
+      sed -n '/^# /s/^# //p' "$0" | head -34
       exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
@@ -101,6 +104,12 @@ if [[ -n "$APPIMAGE_URL_OVERRIDE" && -n "$APPIMAGE_FILE_OVERRIDE" ]]; then
   exit 1
 fi
 
+# get-avakiosc.sh hands over the AppImage of its version
+if [[ -z "$APPIMAGE_URL_OVERRIDE$APPIMAGE_FILE_OVERRIDE" && -n "${AVK_APPIMAGE_URL:-}" ]]; then
+  APPIMAGE_URL_OVERRIDE="$AVK_APPIMAGE_URL"
+  APPIMAGE_SHA256="${AVK_APPIMAGE_SHA256:?AVK_APPIMAGE_URL needs AVK_APPIMAGE_SHA256}"
+fi
+
 if [[ ! "$DESKTOP_BG" =~ ^#?[0-9A-Fa-f]{6}$ ]]; then
   echo "ERROR: --desktop-bg must be a 6-digit hex color (example: #000000)." >&2
   exit 1
@@ -122,8 +131,11 @@ find_setup() {  # sets SETUP: setup-avakiosc.sh next to this script, or the late
     if [[ "${1:-}" == saved ]] && sudo test -s "$KIOSK_RECORD/setup-avakiosc.sh"; then
       # shellcheck disable=SC2024  # the file is the one of this user
       sudo cat "$KIOSK_RECORD/setup-avakiosc.sh" > "$SETUP"
-    else
+    elif [[ -n "$REPO_RAW" ]]; then
       curl -fsSL "$REPO_RAW/Debian-installer/setup-avakiosc.sh" -o "$SETUP"
+    else
+      echo "ERROR: setup-avakiosc.sh is not beside this script. Use get-avakiosc.sh --pi" >&2
+      exit 1
     fi
   fi
 }
@@ -225,20 +237,21 @@ elif [[ -n "$APPIMAGE_URL_OVERRIDE" ]]; then
   echo "Downloading AVAkiOSC from explicit URL..."
   curl -fL --progress-bar "$APPIMAGE_URL_OVERRIDE" -o "$APPIMAGE_FILE"
 else
-  echo "Fetching latest release info from GitHub..."
-  RELEASE_JSON="$(curl -fsSL "https://api.github.com/repos/${GITHUB_REPO}/releases/latest")"
-  APPIMAGE_URL="$(echo "$RELEASE_JSON" | grep -o '"browser_download_url": *"[^"]*arm64\.AppImage"' | grep -o 'https://[^"]*')"
-  VERSION="$(echo "$RELEASE_JSON" | grep -o '"tag_name": *"[^"]*"' | grep -o 'v[^"]*')"
-
-  if [[ -z "$APPIMAGE_URL" ]]; then
-    echo "ERROR: Could not find arm64 AppImage in latest release." >&2
-    echo "Check https://github.com/${GITHUB_REPO}/releases" >&2
+  # the signed list of the newest version, as the Update button reads it
+  TOOL="$SOURCE/app/update-tool.py"
+  [[ -f "$TOOL" ]] || TOOL=/usr/local/sbin/avakiosc-update
+  if [[ ! -f "$TOOL" ]]; then
+    echo "ERROR: run this with get-avakiosc.sh --pi, or give --appimage-file or --appimage-url." >&2
     exit 1
   fi
+  APPIMAGE_SOURCE="newest published version"
+  echo "Downloading AVAkiOSC (arm64)..."
+  python3 -I "$TOOL" fetch-file appimage-arm64 "$APPIMAGE_FILE"
+fi
 
-  APPIMAGE_SOURCE="latest-release:$APPIMAGE_URL"
-  echo "Downloading AVAkiOSC ${VERSION} (arm64)..."
-  curl -fL --progress-bar "$APPIMAGE_URL" -o "$APPIMAGE_FILE"
+if [[ -n "$APPIMAGE_SHA256" ]] && ! echo "$APPIMAGE_SHA256  $APPIMAGE_FILE" | sha256sum -c --status; then
+  echo "ERROR: the AppImage is not the file that was published. Nothing was changed." >&2
+  exit 1
 fi
 
 chmod +x "$APPIMAGE_FILE"
@@ -264,7 +277,11 @@ install_program() {  # $1 = unpacked AppImage
   sudo mkdir -p "$new"
   sudo cp -r "$1/." "$new/"
   sudo chmod +x "$new/$BINARY"
-  sudo chmod -R a+rX "$new"   # copied as root, but everybody must be able to read it
+  # tells the app that it was unpacked by this script, so that its Update button replaces this folder
+  sudo mkdir -p "$new/resources/update"
+  sudo touch "$new/resources/update/unpacked"
+  if [[ -f "$new/resources/update/avakiosc-update" ]]; then sudo chmod 755 "$new/resources/update/avakiosc-update"; fi
+  sudo chmod -R a+rX,go-w "$new"   # copied as root, everybody must be able to read it and nobody else to change it
   sync
   if [[ -d "$INSTALL_DIR" ]]; then sudo mv "$INSTALL_DIR" "$old"; fi
   sudo mv "$new" "$INSTALL_DIR"
@@ -273,6 +290,15 @@ install_program() {  # $1 = unpacked AppImage
 }
 echo "Installing to ${INSTALL_DIR}..."
 install_program "$TMPDIR_WORK/squashfs-root"
+
+# The Update button of the app asks polkit for its helper in resources/update (0.3.1 and newer)
+POLICY="$INSTALL_DIR/resources/update/com.dhpke.avakiosc.update.policy"
+if [[ -f "$POLICY" ]]; then
+  sudo mkdir -p /usr/share/polkit-1/actions
+  sudo install -m 0644 "$POLICY" /usr/share/polkit-1/actions/
+  command -v pkexec >/dev/null 2>&1 || sudo apt-get install -y pkexec || \
+    echo "WARNING: pkexec could not be installed: the Update button of AVAkiOSC cannot work." >&2
+fi
 
 # ── Write .desktop file ───────────────────────────────────────────────────────
 DESKTOP_CONTENT="[Desktop Entry]
@@ -537,7 +563,7 @@ SLIM_KEEP="
   wlr-randr grim pipewire pipewire-pulse wireplumber alsa-utils libspa-0.2-bluetooth libnss-mdns libegl1 libegl-
   mesa0 libgles2 libgbm1 libva2 libva-drm2 mesa-va-drivers libpulse0 libnotify4 libsecret-1-0 libxss1 libxtst6
   xdg-utils xdg-user-dirs v4l-utils build-essential gcc g++ make git python3 python3-venv curl wget unzip rsync
-  polkitd dbus-user-session shared-mime-info adwaita-icon-theme cloud-init rpi-eeprom raspi-config ca-certificates
+  polkitd pkexec dbus-user-session shared-mime-info adwaita-icon-theme cloud-init rpi-eeprom raspi-config ca-certificates
   systemd-timesyncd cage zstd python3-yaml python3-flask python3-requests python3-websocket python3-click labwc lightdm rpd-common rpd-wayland-core pcmanfm kanshi xwayland network-manager netplan.io
   wpasupplicant avahi-daemon libgl1-mesa-dri
 "
@@ -813,4 +839,4 @@ echo ""
 echo "To start now (without rebooting):"
 echo "  LD_LIBRARY_PATH=${INSTALL_DIR} ${INSTALL_DIR}/${BINARY} --no-sandbox &"
 echo ""
-echo "To update later, re-run this script."
+echo "To update later, press Update in the web admin, or run get-avakiosc.sh --pi again."

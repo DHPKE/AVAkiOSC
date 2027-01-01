@@ -15,6 +15,8 @@ is "the setup scripts differ in two lines" "$(diff scripts/setup-avakiosc.sh Deb
 is "the Pi installers are the same" "$(cmp scripts/install-rpi4.sh Debian-installer/install-rpi4.sh && echo same)" same
 is "the units are the same" "$(cmp packaging/systemd/avakiosc.service Debian-installer/avakiosc.service && cmp packaging/systemd/avakiosc-webadmin.service Debian-installer/avakiosc-webadmin.service && echo same)" same
 
+is "the resume units too" "$(cmp packaging/systemd/avakiosc-update-resume.service Debian-installer/avakiosc-update-resume.service && echo same)" same
+
 # The settings of a new kiosk: everything that the web admin can change is there
 (
   # shellcheck source=/dev/null
@@ -196,5 +198,83 @@ is "only the old browser is left: back in place" "$(cat "$T/r1")" "old 1"
 is "a browser that was not confirmed: the old one again" "$(cat "$T/r2")" old2
 is "the desktop app stays while the new one is written" "$(cat "$T/r3")" 1
 is "and is replaced as a whole" "$(cat "$T/r4")" "2 1"
+is "marked as unpacked, for its Update button" "$(ls "$T/app/resources/update")" unpacked
+
+# The update helper: the kiosk user may only start it, with nothing else
+(
+  # shellcheck source=/dev/null
+  source scripts/setup-avakiosc.sh
+  put() { case "$1" in */sudoers.d/*) cat > "$T/sudoers" ;; *) cat > /dev/null ;; esac; }
+  visudo() { :; }
+  track() { :; }
+  echo > "$T/tool"
+  setup_root_actions "$T/tool"
+)
+is "sudo: start, and no other arguments" "$(grep -o '/usr/local/sbin/avakiosc-update[^,]*' "$T/sudoers")" "/usr/local/sbin/avakiosc-update start"
+
+# Where the files come from: never the old repository
+is "no address of the old repository" "$(grep -l 'DHPKE/AVAkiOSC' scripts/* Debian-installer/*.sh || true)" ""
+mkdir -p "$T/lone"; cp scripts/setup-avakiosc.sh "$T/lone/"
+lone() { env -u AVK_REPO_RAW bash -c 'source "$1"; echo "[$REPO_RAW]"' sh "$1"; }
+is "a script in its folder takes the files beside it" "$(lone scripts/setup-avakiosc.sh)" "[$(pwd -P)]"
+is "a copy on its own has none" "$(lone "$T/lone/setup-avakiosc.sh")" "[]"
+update_alone() {  # $1 = the update helper
+  (
+    # shellcheck source=/dev/null
+    source "$T/lone/setup-avakiosc.sh"
+    REPO_RAW="" UPDATE_TOOL="$1"
+    update_with_newest
+  ) 2>&1 || true
+}
+is "--update of that copy without the helper" "$(update_alone "$T/none" | grep -c 'get-avakiosc.sh')" 1
+mkdir -p "$T/newest/scripts"
+printf 'echo "newest: $*"\n' > "$T/newest/scripts/setup-avakiosc.sh"
+printf '#!/bin/sh\n[ "$1" = fetch ] && echo %s\n' "$T/newest" > "$T/helper"; chmod +x "$T/helper"
+is "with it: the newest package does the update" "$(update_alone "$T/helper")" "newest: --update"
+
+# The running version is kept as a package, which the helper accepts
+kept() {  # $1 = AVK_BY_UPDATE, $2 = where the files came from
+  (
+    # shellcheck source=/dev/null
+    source scripts/setup-avakiosc.sh
+    STATE_DIR="$T/kept" REPO_RAW="$2" AVK_BY_UPDATE="$1"
+    save_package 1.2.3
+    echo "$APP_FILES" > "$T/app-files"
+  )
+}
+mkdir -p "$T/kept"
+kept "" "$(pwd)"
+names="$(tar -tzf "$T/kept/package.tar.gz")"
+for f in $(cat "$T/app-files") app/network-tool.py app/update-tool.py scripts/setup-avakiosc.sh packaging/systemd/avakiosc-update-resume.service PACKAGE; do
+  grep -qx "avakiosc-kiosk-1.2.3/$f" <<<"$names" || echo "$f"
+done > "$T/missing"
+is "the kept package has every file of an update" "$(cat "$T/missing")" ""
+is "and the helper unpacks it" "$(mkdir "$T/unpack"; "$PY" -I -c 'import runpy, sys; m = runpy.run_path(sys.argv[1]); print(m["unpack"](sys.argv[2], sys.argv[3])[1])' app/update-tool.py "$T/kept/package.tar.gz" "$T/unpack")" 1.2.3
+echo old > "$T/kept/package.tar.gz"
+kept 1 "$(pwd)"
+is "during an update the old one stays" "$(cat "$T/kept/package.tar.gz")" old
+kept "" https://example.invalid
+is "files from the network: no package of another version stays" "$(ls "$T/kept")" ""
+
+# get-avakiosc.sh with a package of its own
+mkdir -p "$T/get/avakiosc-kiosk-1.2.3/scripts" "$T/bin"
+for f in setup-avakiosc install-sbc install-rpi4; do
+  printf 'echo "%s: $* ${AVK_APPIMAGE_URL:-}"\n' "$f" > "$T/get/avakiosc-kiosk-1.2.3/scripts/$f.sh"
+done
+tar -czf "$T/get/kiosk.tar.gz" -C "$T/get" avakiosc-kiosk-1.2.3
+printf '#!/bin/sh\necho "${AS_UID:-0}"\n' > "$T/bin/id"; chmod +x "$T/bin/id"
+make_get() {  # $1 = sha256
+  sed "s|@VERSION@|1.2.3|g; s|@KIOSK_URL@|file://$T/get/kiosk.tar.gz|; s|@KIOSK_SHA256@|$1|; s|@APPIMAGE_URL@|https://example.invalid/a|; s|@APPIMAGE_SHA256@|0|" \
+    scripts/get-avakiosc.sh.in > "$T/get.sh"
+}
+run_get() { PATH="$T/bin:$PATH" sh "$T/get.sh" "$@" 2>/dev/null | grep -v '^Downloading' || true; }
+make_get "$(sha256sum "$T/get/kiosk.tar.gz" | cut -d' ' -f1)"
+is "get: every mark is filled" "$(grep -c '@[A-Z0-9_]*@' "$T/get.sh" || true)" 0
+is "get: setup with the options" "$(run_get --update --yes)" "setup-avakiosc: --update --yes "
+is "get: a small board" "$(run_get --sbc --url 'https://example.org/a b')" "install-sbc: --url https://example.org/a b "
+is "get: a Pi, as the user, with the AppImage" "$(AS_UID=1000 run_get --url x --pi)" "install-rpi4: --url x https://example.invalid/a"
+is "get: not as root, not installed" "$(AS_UID=1000 run_get)" ""
+make_get 0000
+is "get: another file: nothing runs" "$(run_get --update)" ""
 
 exit $fail

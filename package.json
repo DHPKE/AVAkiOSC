@@ -1,11 +1,12 @@
 {
   "name": "avakiosc",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "OSC/UDP-controlled browser kiosk — Electron (Linux / macOS / Windows)",
   "author": {
     "name": "DHPKE",
     "email": "dhpke@users.noreply.github.com"
   },
+  "homepage": "https://github.com/DHPKE/AvaScanPorts",
   "main": "electron/main.js",
   "scripts": {
     "start": "electron .",
@@ -14,7 +15,9 @@
     "build:linux": "electron-builder --linux",
     "build:mac": "electron-builder --mac",
     "build:win": "electron-builder --win",
-    "build:all": "electron-builder -mwl"
+    "build:all": "electron-builder -mwl",
+    "build:mac-on-linux": "bash scripts/build-mac-on-linux.sh dist",
+    "release": "node scripts/release.js"
   },
   "dependencies": {
     "bonjour-service": "^1.4.4",

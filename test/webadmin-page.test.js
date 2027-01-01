@@ -12,7 +12,7 @@ const { embed, find } = require('../scripts/sync-webadmin.js')
 const file = (name) => path.join(__dirname, '..', name)
 const HTML = fs.readFileSync(file('electron/webadmin/index.html'), 'utf8').replaceAll('\r', '')
 const pure = HTML.slice(HTML.indexOf('// ── Without the page'), HTML.indexOf('// ── End of the part without the page'))
-const NAMES = ['esc', 'call', 'wholeNumber', 'appPill', 'appRules', 'onScreen', 'whyNot', 'blockedReason', 'once', 'COMMANDS', 'commandLines', 'inputField', 'startChanges', 'focusAfter']
+const NAMES = ['esc', 'call', 'wholeNumber', 'appPill', 'appRules', 'onScreen', 'whyNot', 'blockedReason', 'once', 'COMMANDS', 'commandLines', 'inputField', 'startChanges', 'focusAfter', 'updateView', 'isCheckDue', 'UPDATE_BUSY']
 const page = new Function(`${pure}; return { ${NAMES.join(', ')} }`)()
 const unescape = (html) => html.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
 const HOSTILE = `a'b"c<img src=x onerror=alert(1)>\\`
@@ -145,6 +145,89 @@ describe('web admin: words and values', () => {
     assert.deepEqual(page.commandLines(of('hide_cursor'), 'osc', samples).map((l) => l.text), ['/hide_cursor', '1', '0'])
     for (const cmd of ['start', 'restart', 'stop', 'clear', 'restart_app', 'sync_ntp', 'launch_at_login', 'hardware_video']) assert.ok(of(cmd), cmd)
     assert.deepEqual(page.COMMANDS.filter((c) => c.isOnlyHttp).map((c) => c.cmd), ['watchdog', 'quit_app'])
+  })
+})
+
+describe('web admin: the group Update', () => {
+  const releases = 'https://github.com/DHPKE/AvaScanPorts/releases/tag/'
+  const u = (more) => ({ version: '0.3.1', latest: '0.3.1', available: false, notes_url: releases + 'avakiosc-v0.3.1', download_url: releases + 'updates', checked_at: '2027-01-02T10:00:00Z', state: 'idle', progress: null, error: null, updated_from: null, can_install: true, needs_confirmation: null, ...more })
+  const newer = (more) => u({ latest: '0.3.2', available: true, notes_url: releases + 'avakiosc-v0.3.2', ...more })
+  const view = (...args) => page.updateView(...args)
+
+  test('before the device has answered', () => {
+    const v = view(null)
+    assert.deepEqual([v.latest, v.canCheck, v.install, v.progress], ['—', false, '', null])
+  })
+
+  test('up to date, available, never checked', () => {
+    const same = view(u())
+    assert.deepEqual([same.installed, same.latest, same.canCheck, same.install, same.note], ['0.3.1', 'Up to date', true, '', ''])
+    assert.match(same.checked, /^Checked .*2027/)
+    assert.equal(same.notes, releases + 'avakiosc-v0.3.1')
+    const more = view(newer())
+    assert.deepEqual([more.latest, more.install, more.canInstall, more.note, more.download], ['Version 0.3.2 is available', 'Update to 0.3.2', true, '', ''])
+    const never = view(u({ latest: null, notes_url: null, checked_at: null }))
+    assert.deepEqual([never.latest, never.checked, never.install, never.notes], ['Not checked yet', '', '', ''])
+  })
+
+  test('nothing can be pressed while something is on the way', () => {
+    for (const v of [view(u({ state: 'checking' })), view(newer(), 'checking')]) {
+      assert.deepEqual([v.latest, v.canCheck, v.canInstall, v.progress], ['Checking…', false, false, null])
+    }
+    const starting = view(newer(), 'starting')
+    assert.deepEqual([starting.step, starting.progress, starting.canCheck, starting.canInstall], ['Starting the update…', -1, false, false])
+    const loading = view(newer({ state: 'downloading', progress: 42.4 }))
+    assert.deepEqual([loading.step, loading.progress, loading.canCheck, loading.canInstall], ['Downloading version 0.3.2… 42 %', 42, false, false])
+    assert.match(loading.note, /screen goes dark/)
+    const installing = view(newer({ state: 'installing', needs_confirmation: 'Windows asks for permission on the screen of this computer' }))
+    assert.deepEqual([installing.step, installing.progress], ['Installing version 0.3.2…', -1])
+    assert.equal(installing.note, 'Windows asks for permission on the screen of this computer')
+    assert.deepEqual([...page.UPDATE_BUSY], ['checking', 'downloading', 'installing'])
+  })
+
+  test('while the program is gone', () => {
+    const v = view(newer({ state: 'installing', progress: 80 }), '', 20000)
+    assert.deepEqual([v.step, v.progress, v.canCheck, v.canInstall, v.isBad], ['Restarting…', -1, false, false, false])
+    assert.match(view(newer({ state: 'installing' }), '', 301000).note, /No answer for some minutes/)
+    // offline without an update: what was known stays, and nothing can be pressed
+    assert.deepEqual([view(newer(), '', 1000).canCheck, view(newer(), '', 1000).canInstall, view(newer(), '', 1000).progress], [false, false, null])
+  })
+
+  test('done, and only then "Updated from"', () => {
+    const done = view(u({ state: 'done', updated_from: '0.3.0', latest: null }))
+    assert.deepEqual([done.latest, done.note], ['Up to date', 'Updated from 0.3.0 to 0.3.1'])
+    assert.doesNotMatch(view(u({ state: 'installing', updated_from: '0.3.0' })).note, /Updated from/)
+  })
+
+  test('failed, and a failed check', () => {
+    const failed = view(newer({ state: 'failed', error: 'The new version did not start. Version 0.3.1 is back' }))
+    assert.deepEqual([failed.latest, failed.isBad, failed.install, failed.canInstall, failed.canCheck], ['The new version did not start. Version 0.3.1 is back', true, 'Update to 0.3.2', true, true])
+    const offline = view(u({ latest: null, error: 'github.com cannot be reached. Is this device connected to the internet?' }))
+    assert.deepEqual([offline.isBad, offline.canCheck, offline.install], [true, true, ''])
+    assert.match(offline.latest, /cannot be reached/)
+  })
+
+  test('where it is not possible: the button is off, with the sentence and the page to download from', () => {
+    const why = 'Only an installed AVAkiOSC can update itself'
+    const v = view(newer({ can_install: why }))
+    assert.deepEqual([v.install, v.canInstall, v.note, v.download], ['Update to 0.3.2', false, why, releases + 'updates'])
+    const none = view(u({ can_install: why }))
+    assert.deepEqual([none.latest, none.install, none.canInstall, none.note], ['Up to date', 'Update', false, why])
+    const missing = 'There is no package of 0.3.2 for this device yet'
+    assert.equal(view(newer({ can_install: missing })).note, missing)
+  })
+
+  test('only links to https', () => {
+    const v = view(newer({ can_install: 'no', notes_url: 'javascript:alert(1)', download_url: 'http://a/' }))
+    assert.deepEqual([v.notes, v.download], ['', ''])
+  })
+
+  test('opening the System page asks the internet only after an hour, and not over a result', () => {
+    const now = Date.parse('2027-01-02T12:00:00Z')
+    assert.equal(page.isCheckDue(u({ checked_at: null }), now), true)
+    assert.equal(page.isCheckDue(u({ checked_at: '2027-01-02T10:59:00Z' }), now), true)
+    assert.equal(page.isCheckDue(u({ checked_at: '2027-01-02T11:01:00Z' }), now), false)
+    for (const state of ['checking', 'downloading', 'installing', 'done', 'failed']) assert.equal(page.isCheckDue(u({ state, checked_at: null }), now), false, state)
   })
 })
 

@@ -22,7 +22,7 @@
 # (listed in /var/lib/avakiosc-slim/removed-packages).
 set -euo pipefail
 
-REPO_RAW="${AVK_REPO_RAW:-https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main}"
+REPO_RAW="${AVK_REPO_RAW:-}"   # for tests and the old way; else setup-avakiosc.sh is beside this script
 SLIM_DIR=/var/lib/avakiosc-slim
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 URL="${KIOSK_URL:-https://example.com}"
@@ -260,6 +260,7 @@ quiet_boot() {
 fetch_setup() {  # setup-avakiosc.sh next to this script. An empty one is what a broken download left
   local setup="$HERE/setup-avakiosc.sh"
   [ ! -s "$setup" ] || return 0
+  [ -n "$REPO_RAW" ] || die "setup-avakiosc.sh is not beside this script. Use get-avakiosc.sh --sbc"
   step "Downloading setup-avakiosc.sh"
   if ! wget -q -O "$setup.new" "$REPO_RAW/scripts/setup-avakiosc.sh" || [ ! -s "$setup.new" ]; then
     rm -f "$setup.new"

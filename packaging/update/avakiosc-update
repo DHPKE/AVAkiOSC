@@ -1,0 +1,4 @@
+#!/bin/sh
+# Updates this AVAkiOSC, as root. Started by AVAkiOSC with pkexec, without arguments. Nothing of the caller is used.
+here=$(dirname "$(readlink -f "$0")")
+exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C "$here/../node/bin/node" "$here/root-update.js"

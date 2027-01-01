@@ -519,6 +519,98 @@ class Apps(Case):
         self.assertEqual(self.sent, [('reload_config',)])
 
 
+class Update(Case):
+    def setUp(self):
+        super().setUp()
+        self.manifest = {'app': 'avakiosc', 'version': '9.9.9', 'notes_url': 'https://example.invalid/n', 'files': {'kiosk': {}}}
+        self.status = {'state': 'idle'}
+        self.failure = None
+        tool = os.path.join(FOLDER.name, 'avakiosc-update')
+        open(tool, 'w').close()
+        self.patch(webadmin, 'UPDATE_TOOL', tool)
+        self.patch(webadmin, 'UPDATE_RECORD', FOLDER.name)
+        self.patch(webadmin, 'run_update_tool', self.update_tool)
+        if os.path.exists(webadmin.update_check_file()):
+            os.remove(webadmin.update_check_file())
+
+    def update_tool(self, command):
+        if command == 'check' and self.failure:
+            raise nodeapps.AppError(self.failure)
+        return json.dumps(self.manifest if command == 'check' else self.status)
+
+    def test_nothing_is_asked_by_itself(self):
+        self.failure = 'asked'
+        answer = self.call('GET', '/api/update')
+        self.assertEqual(answer, {
+            'version': nodeapps.VERSION, 'latest': None, 'available': False, 'notes_url': None,
+            'download_url': 'https://github.com/DHPKE/AvaScanPorts/releases/tag/updates', 'checked_at': None,
+            'state': 'idle', 'progress': None, 'error': None, 'updated_from': None, 'can_install': True,
+            'needs_confirmation': None})
+
+    def test_check(self):
+        answer = self.post('/api/update/check')
+        self.assertEqual((answer['latest'], answer['available'], answer['error'], answer['state']), ('9.9.9', True, None, 'idle'))
+        self.assertTrue(answer['checked_at'].startswith('20'))
+        self.failure = 'github.com cannot be reached. Is this device connected to the internet?'
+        answer = self.post('/api/update/check')
+        self.assertEqual((answer['latest'], answer['error'], answer['state']), ('9.9.9', self.failure, 'idle'))
+
+    def test_install(self):
+        self.post('/api/update/install', {'version': '9.9.9'}, status=400)   # not known yet
+        self.post('/api/update/check')
+        for body in ({'version': '9.9.8'}, {}, {'version': None}):
+            self.post('/api/update/install', body, status=400)
+        self.assertEqual(self.tools, [])
+        self.assertEqual(self.post('/api/update/install', {'version': '9.9.9'}), {'ok': True})
+        self.assertEqual(self.tools, [('avakiosc-update', 'start')])
+        self.status = {'state': 'downloading', 'progress': 40, 'at': time.time()}
+        self.assertEqual(self.post('/api/update/install', {'version': '9.9.9'}, status=400),
+                         {'error': 'An update is already running'})
+        answer = self.call('GET', '/api/update')
+        self.assertEqual((answer['state'], answer['progress'], answer['error']), ('downloading', 40, None))
+
+    def test_not_higher(self):
+        self.manifest['version'] = nodeapps.VERSION
+        self.assertFalse(self.post('/api/update/check')['available'])
+        self.post('/api/update/install', {'version': nodeapps.VERSION}, status=400)
+
+    def test_no_package_for_the_kiosk(self):
+        self.manifest['files'] = {'win-x64': {}}
+        why = 'There is no package of 9.9.9 for this device yet'
+        self.assertEqual(self.post('/api/update/check')['can_install'], why)
+        self.assertEqual(self.post('/api/update/install', {'version': '9.9.9'}, status=400), {'error': why})
+
+    def test_device_that_cannot(self):
+        self.patch(webadmin, 'UPDATE_RECORD', os.path.join(FOLDER.name, 'none'))
+        why = self.call('GET', '/api/status')['features']['update']
+        self.assertIn('get-avakiosc.sh', why)
+        self.post('/api/update/check')
+        self.assertEqual(self.post('/api/update/install', {'version': '9.9.9'}, status=400), {'error': why})
+        self.patch(webadmin, 'UPDATE_TOOL', os.path.join(FOLDER.name, 'gone'))
+        self.assertIn('setup-avakiosc.sh --update', self.call('GET', '/api/update')['can_install'])
+        self.assertEqual(self.tools, [])
+
+    def test_result(self):
+        self.status = {'state': 'done', 'from': '0.3.0', 'to': nodeapps.VERSION, 'at': time.time()}
+        answer = self.call('GET', '/api/update')
+        self.assertEqual((answer['state'], answer['updated_from'], answer['error']), ('done', '0.3.0', None))
+        self.status = {'state': 'failed', 'from': nodeapps.VERSION, 'to': '9.9.9', 'error': 'The new version did not start',
+                       'at': time.time()}
+        answer = self.call('GET', '/api/update')
+        self.assertEqual((answer['state'], answer['error'], answer['updated_from']), ('failed', 'The new version did not start', None))
+        answer = self.post('/api/update/check')   # until the next check
+        self.assertEqual((answer['state'], answer['error']), ('idle', None))
+        self.status['at'] = time.time() - 90000   # at most a day
+        os.remove(webadmin.update_check_file())
+        self.assertEqual(self.call('GET', '/api/update')['state'], 'idle')
+
+    def test_login_and_other_sites(self):
+        for method, path in (('GET', '/api/update'), ('POST', '/api/update/check'), ('POST', '/api/update/install')):
+            self.call(method, path, status=401, auth=None)
+        for path in ('/api/update/check', '/api/update/install'):
+            self.post(path, {}, status=403, headers={'Origin': 'http://elsewhere.invalid'})
+
+
 class TooLarge(Case):
     """The real server: a body that is too large is refused before it is sent"""
 
@@ -572,6 +664,26 @@ class OpenFiles(Case):
     def test_own_check(self):
         self.assertTrue(webadmin.is_answering(f'http://127.0.0.1:{self.server.port}/'))
         self.assertFalse(webadmin.is_answering('http://127.0.0.1:1/'))
+
+
+class RunningPrograms(unittest.TestCase):
+    def check(self, function, *args, commands):
+        with mock.patch.object(webadmin, 'running_commands', lambda: iter(commands)):
+            return function(*args)
+
+    def test_video_decoder_in_use(self):
+        option = b'--enable-features=Other,AcceleratedVideoDecoder,PreferV4L2VideoAcceleration'
+        used = lambda command: self.check(webadmin.is_video_decoder_used, commands=[[b'init', b''], command])
+        self.assertTrue(used([b'/usr/lib/chromium/chromium', b'--kiosk', option, b'']))
+        self.assertTrue(used([b'/usr/lib/chromium/chromium --kiosk ' + option + b' --type=gpu-process', b'']))
+        self.assertFalse(used([b'/usr/lib/chromium/chromium --kiosk --enable-features=Other --type=gpu-process', b'']))
+        self.assertFalse(used([b'']))
+
+    def test_script_is_found_by_its_name(self):
+        running = lambda command: self.check(webadmin.is_running, 'onboard', commands=[[b''], command])
+        self.assertTrue(running([b'/usr/bin/python3', b'/usr/bin/onboard', b'']))
+        self.assertTrue(running([b'/usr/bin/onboard', b'']))
+        self.assertFalse(running([b'nano', b'/usr/bin/onboard', b'']))
 
 
 if __name__ == '__main__':

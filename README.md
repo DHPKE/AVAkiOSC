@@ -17,22 +17,23 @@ AVAkiOSC also shows content without another web server or player:
 ## Table of contents
 
 1. [Quick start (desktop)](#quick-start-desktop)
-2. [Escaping kiosk mode](#escaping-kiosk-mode)
-3. [Web admin panel](#web-admin-panel)
-4. [How the kiosk behaves](#how-the-kiosk-behaves)
-5. [Streams](#streams)
-6. [Node.js apps and Node-RED flows](#nodejs-apps-and-node-red-flows)
-7. [Roomwire](#roomwire)
-8. [OSC command reference](#osc-command-reference)
-9. [UDP plaintext command reference](#udp-plaintext-command-reference)
-10. [HTTP API](#http-api)
-11. [Finding devices on the network (mDNS)](#finding-devices-on-the-network-mdns)
-12. [Configuration file](#configuration-file)
-13. [What a platform cannot do](#what-a-platform-cannot-do)
-14. [What is new in 0.3.0](#what-is-new-in-030)
-15. [Building from source](#building-from-source)
-16. [Mobile (Android / iOS) - planned](#mobile-android--ios---planned---no-release-available)
-17. [Linux kiosk machine setup](#linux-kiosk-machine-setup)
+2. [Updating](#updating)
+3. [Escaping kiosk mode](#escaping-kiosk-mode)
+4. [Web admin panel](#web-admin-panel)
+5. [How the kiosk behaves](#how-the-kiosk-behaves)
+6. [Streams](#streams)
+7. [Node.js apps and Node-RED flows](#nodejs-apps-and-node-red-flows)
+8. [Roomwire](#roomwire)
+9. [OSC command reference](#osc-command-reference)
+10. [UDP plaintext command reference](#udp-plaintext-command-reference)
+11. [HTTP API](#http-api)
+12. [Finding devices on the network (mDNS)](#finding-devices-on-the-network-mdns)
+13. [Configuration file](#configuration-file)
+14. [What a platform cannot do](#what-a-platform-cannot-do)
+15. [What is new in 0.3.1](#what-is-new-in-031)
+16. [Building from source](#building-from-source)
+17. [Mobile (Android / iOS) - planned](#mobile-android--ios---planned---no-release-available)
+18. [Linux kiosk machine setup](#linux-kiosk-machine-setup)
 
 ---
 
@@ -40,19 +41,21 @@ AVAkiOSC also shows content without another web server or player:
 
 ### Download a release
 
-Go to [Releases](https://github.com/DHPKE/AVAkiOSC/releases) and download the file for your platform:
+Go to the [download page](https://github.com/DHPKE/AvaScanPorts/releases/tag/updates) and take the file for your platform:
 
 | Platform | File |
 |---|---|
-| macOS (Apple Silicon) | `AVAkiOSC-*-arm64.dmg` |
-| macOS (Intel) | `AVAkiOSC-*.dmg` |
-| Linux (Debian / Ubuntu) | `avakiosc_*.deb` |
-| Linux (any distro) | `AVAkiOSC-*.AppImage` |
-| Windows | `AVAkiOSC-Setup-*.exe` |
+| Windows | `AVAkiOSC.Setup.<version>.exe` |
+| macOS (Apple Silicon) | `AVAkiOSC-<version>-arm64-mac.zip` (or `-arm64.dmg`) |
+| macOS (Intel) | `AVAkiOSC-<version>-mac.zip` (or `.dmg`) |
+| Linux (Debian / Ubuntu) | `avakiosc_<version>_amd64.deb` or `_arm64.deb` |
+| Linux (any distro) | `AVAkiOSC-<version>.AppImage` or `-arm64.AppImage` |
 
-macOS 13 (Ventura) or newer is required. A macOS installer has to be built on a Mac, so a release may come without the `.dmg` files: then [build it yourself](#building-from-source).
+macOS 13 (Ventura) or newer is required. A release may come without the `.dmg` files, and a platform may be missing in a release.
 
-The files of a release are for the desktop app. The Linux kiosk is installed with a script: see [Linux kiosk machine setup](#linux-kiosk-machine-setup).
+These files are the desktop app. The Linux kiosk is installed with a script: see [Linux kiosk machine setup](#linux-kiosk-machine-setup).
+
+The source code and the builds are private. The finished files are published in [DHPKE/AvaScanPorts](https://github.com/DHPKE/AvaScanPorts/releases/tag/updates).
 
 ### Run in development mode (no kiosk)
 
@@ -66,6 +69,36 @@ npm run dev          # windowed, no kiosk lock — F12 opens DevTools
 ```bash
 npm start            # full-screen kiosk, all OS-level chrome hidden
 ```
+
+---
+
+## Updating
+
+Since 0.3.1 every kind of device has an **Update** button: web admin, **System** page, **Update**. Nothing is ever installed by itself.
+
+1. Open the **System** page. It shows the installed and the newest version. **Check for updates** asks again.
+2. Press **Update to …** and confirm. The screen goes dark for a moment. Settings and apps stay.
+3. Wait. The page loads itself again and says **Updated from … to …**.
+
+| Device | What happens |
+|---|---|
+| Windows | Installs and starts AVAkiOSC again. If it is installed for all users, Windows asks for permission on the screen of that computer |
+| macOS | Replaces AVAkiOSC.app and starts it again. It has to be in a folder that you may change, such as Applications |
+| Linux AppImage | Replaces the file, under the same name, and starts it again |
+| Linux `.deb`, Raspberry Pi app | Installs and starts again. The user needs the right to install programs, and a running desktop session |
+| Linux kiosk | Installs the new version. If it does not start, the former version comes back. After a power cut it finishes at the next start |
+
+Where the button cannot work, it is switched off and says why. Then update by hand.
+
+### From 0.2.5 or older: once by hand
+
+Those versions have no Update button. Take the new files from the [download page](https://github.com/DHPKE/AvaScanPorts/releases/tag/updates). Settings, apps and screensaver pictures stay. The steps for each kind of device are in [INSTALL.md](INSTALL.md#updating).
+
+### What the update contacts
+
+AVAkiOSC asks the internet for updates only when the web admin page asks for it: when you open the **System** page and the last check is older than an hour, when you press **Check for updates**, and when you press **Update**. It then contacts `github.com` and the download servers of GitHub, and sends no settings. A Linux kiosk may also load system packages from the servers of its distribution during an update.
+
+Only files that are signed with the key of AVAkiOSC are installed, and only a newer version. OSC and UDP cannot start an update.
 
 ---
 
@@ -140,7 +173,7 @@ The panel is the same on every platform. A switch or button that this device doe
 | **Schedule** | Times at which the page is loaded again, time server |
 | **Display and input** | Screen rotation, mouse pointer, touch, keyboard, on-screen keyboard, test picture, and the [screensaver](#screensaver) with its pictures |
 | **Network** | Name and addresses to copy, [IP settings](#ip-settings) |
-| **System** | Device name, watchdog, start with the computer, always on top, restart, quit, and the version of AVAkiOSC |
+| **System** | Device name, watchdog, start with the computer, always on top, restart, quit, the version of AVAkiOSC and [Update](#updating) |
 | **Commands** | All OSC, UDP and HTTP commands with your own values, ready to copy into a control system |
 
 Saved settings work at once, without a restart of AVAkiOSC or the browser. The page on the screen only changes when the start page changed.
@@ -400,6 +433,9 @@ The other requests of the web admin page:
 | `POST /api/screensaver/logo/standard`, `/none` | The usual logo, or none |
 | `POST /api/screensaver/backgrounds` | Adds a background: the picture as the body |
 | `GET`, `DELETE /api/screensaver/backgrounds/<name>` | Shows or removes one |
+| `GET /api/update` | Installed and newest version, and how far an [update](#updating) is |
+| `POST /api/update/check` | Asks for the newest version now |
+| `POST /api/update/install` with `{"version": "x.y.z"}` | Installs the newest version that is known. The answer comes at once, `GET /api/update` says how far it is |
 | `GET /api/apps` | The apps and their state |
 | `POST /api/apps?filename=…&name=…&port=…` | Uploads an app: the file as the body. `kind=roomwire` for a project of Roomwire Studio |
 | `POST /api/apps/<name>/<action>` | `start`, `stop`, `restart`, `reinstall` (or `retry`), `show`, `home`, `autostart`, `page`, `inputs` |
@@ -565,6 +601,10 @@ kiosk: true
 | IP settings | Linux desktop without NetworkManager | Needs NetworkManager |
 | Switch for decoding videos in the hardware | Everything except the Linux kiosk with Chromium on X11 on an ASUS Tinker Board | The browser decides this by itself here |
 | Install Node.js | Desktop app | Included in AVAkiOSC |
+| Update | Desktop app that was not installed (started from the source) | Only an installed AVAkiOSC can update itself |
+| Update | Linux `.deb` or Raspberry Pi app, for a user who may not install programs or without a desktop session | Update AVAkiOSC on this computer with its package, because this user may not install programs |
+| Update | macOS, started from the disk image | Move AVAkiOSC to the Applications folder first |
+| Update | Linux kiosk from an old installation without an install record | This kiosk was installed without an install record: update it with get-avakiosc.sh --update |
 
 Also:
 
@@ -573,9 +613,9 @@ Also:
 
 ---
 
-## What is new in 0.3.0
+## What is new in 0.3.1
 
-Version 0.3.0 makes the desktop app and the Linux kiosk behave the same. What you may notice after an update:
+Version 0.3.1 has an **Update** button on every kind of device (see [Updating](#updating)), and makes the desktop app and the Linux kiosk behave the same. What you may notice after an update from 0.2.5 or older:
 
 **Commands**
 - A switch without a value now switches **on** (before: off).
@@ -602,17 +642,19 @@ Version 0.3.0 makes the desktop app and the Linux kiosk behave the same. What yo
 - The old version keeps running while an update installs. A crashing app is started again after 2 seconds, then after longer pauses.
 - The Linux kiosk needs free space for two versions of an app while it updates.
 
-**Linux kiosk:** the settings of a damaged `config.yaml` are taken from a copy, and deleted login or browser lines are filled in from it. How to update: [INSTALL.md](INSTALL.md#updating-the-linux-kiosk).
+**Linux kiosk:** the settings of a damaged `config.yaml` are taken from a copy, and deleted login or browser lines are filled in from it. How to update: [INSTALL.md](INSTALL.md#updating).
 
 ---
 
 ## Building from source
 
+The source is in the private repository `DHPKE/AvaScan`, folder `avakiosc`: you need access to it. How a version is released: [docs/RELEASE.md](docs/RELEASE.md).
+
 **Prerequisites:** Node.js 22+, npm
 
 ```bash
-git clone https://github.com/DHPKE/AVAkiOSC.git
-cd AVAkiOSC
+git clone -b avakiosc https://github.com/DHPKE/AvaScan.git
+cd AvaScan/avakiosc
 npm install
 
 # Development (windowed, F12 = DevTools)
@@ -625,13 +667,13 @@ npm start
 npm test
 
 # Package for distribution (downloads the Node.js of the apps)
-npm run build:mac      # → dist/*.dmg
+npm run build:mac      # → dist/*.dmg + *.zip
 npm run build:linux    # → dist/*.deb + *.AppImage
-npm run build:win      # → dist/*-Setup.exe
+npm run build:win      # → dist/*.exe
 npm run build:all      # all three (on a Mac only)
 ```
 
-The macOS installers can only be built on a Mac.
+The `.dmg` files can only be built on a Mac. The `.zip` packages for macOS can also be built on Linux (`scripts/build-mac-on-linux.sh`).
 
 ---
 
@@ -675,12 +717,13 @@ Same as desktop — all commands listed in the [OSC reference](#osc-command-refe
 
 ## Linux kiosk machine setup
 
-For a dedicated Debian/Ubuntu kiosk machine that boots straight into the browser, use the setup script (it installs Chromium and the Python service). Installer scripts, systemd units and a sample config live in [`Debian-installer/`](Debian-installer/) — see [INSTALL.md](INSTALL.md) for full instructions.
+For a dedicated Debian/Ubuntu kiosk machine that boots straight into the browser, use the installer (it installs Chromium and the Python service). [INSTALL.md](INSTALL.md#3-dedicated-debianubuntu-kiosk-machine-python-installer) has the full instructions.
 
 ```bash
-sudo bash Debian-installer/setup-avakiosc.sh
+wget -O get-avakiosc.sh https://github.com/DHPKE/AvaScanPorts/releases/download/updates/get-avakiosc.sh &&
+sudo bash get-avakiosc.sh
 ```
 
 The Debian kiosk can also host **Node.js apps and Node-RED flows** and show them in the kiosk browser: upload them on the *Apps* page of the WebAdmin, and AVAkiOSC installs and runs them. Node.js and npm are installed by the setup script. See [INSTALL.md › Node.js apps](INSTALL.md#nodejs-apps).
 
-On a Linux computer with a desktop, install the `.deb` from Releases instead: see [INSTALL.md](INSTALL.md#1-macos--windows--ubuntu-desktop-electron-app) for how to start it at the login.
+On a Linux computer with a desktop, install the `.deb` from the [download page](https://github.com/DHPKE/AvaScanPorts/releases/tag/updates) instead: see [INSTALL.md](INSTALL.md#1-macos--windows--ubuntu-desktop-electron-app) for how to start it at the login.

@@ -61,9 +61,9 @@ function isForeign ({ headers }) {
 /**
  * @param {object} kiosk
  *   config(), page(): the HTML, status(), getSettings(), postSettings(body), command(cmd, params), apps(req, res, url),
- *   features(), network: see network.js. pictures: see pictures.js
+ *   features(), network: see network.js. pictures: see pictures.js. update: see update.js
  */
-function createWebApi ({ config, page, status, getSettings, postSettings, command, apps, features, network, pictures }) {
+function createWebApi ({ config, page, status, getSettings, postSettings, command, apps, features, network, pictures, update }) {
   const unavailable = (name) => () => { throw new Error(features()[name]) }
 
   const routes = {
@@ -100,6 +100,9 @@ function createWebApi ({ config, page, status, getSettings, postSettings, comman
       if (typeof enabled !== 'boolean') throw new Error('enabled has to be true or false')
       return enabled ? unavailable('keyboard')() : { ok: true } // what is off can be switched off
     },
+    'GET /api/update': () => update.status(),
+    'POST /api/update/check': () => update.check(),
+    'POST /api/update/install': async (req) => update.install((await readBody(req)).version),
     'GET /api/network': () => network.state(),
     'POST /api/network': async (req, res) => trial(res, network.try, await readBody(req)),
     'POST /api/network/keep': (req, res) => trial(res, network.keep),

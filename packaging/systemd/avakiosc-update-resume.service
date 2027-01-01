@@ -1,0 +1,12 @@
+[Unit]
+Description=AVAkiOSC: finish an update that was cut off
+# there only while an update is under way
+ConditionPathExists=/var/lib/avakiosc-install/update/pending.json
+After=avakiosc.service avakiosc-webadmin.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/avakiosc-update resume
+
+[Install]
+WantedBy=multi-user.target

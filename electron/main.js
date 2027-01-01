@@ -26,6 +26,7 @@ const { createNetwork, hasNetworkManager, mayChangeNetwork } = require('./networ
 const { createScreensaver } = require('./screensaver')
 const { createOverlay } = require('./overlay')
 const { createPictures } = require('./pictures')
+const { createUpdater } = require('./update')
 const { placeFor } = require('./window-place')
 
 const PORT_RETRY = 10 * 1000
@@ -85,6 +86,7 @@ let isClockSynchronized  = null  // null: cannot be told
 let saver                = null  // the screensaver
 let pictures             = null  // of the screensaver
 let network              = null
+let updater              = null
 
 const clock = createClock()
 
@@ -181,8 +183,14 @@ function getStatus () {
     screensaver_timeout:  cfg.screensaver_timeout,
     screensaver_interval: cfg.screensaver_interval,
     node_apps_enabled: cfg.node_apps_enabled === true,
-    features
+    features: currentFeatures()
   }
+}
+
+/** Whether an update can be installed here is found out after the start, and may change. */
+function currentFeatures () {
+  if (updater) features.update = updater.canInstall()
+  return features
 }
 
 /** Every setting as it works now, without the password and the secret. */
@@ -403,6 +411,29 @@ function applyInputSettings () {
 }
 
 let isRestarting = false
+
+/** For the Update function. From here on nothing else starts AVAkiOSC again, and a network trial stays. */
+async function endForUpdate () {
+  isRestarting = true
+  if (endWatchdog) endWatchdog()
+  endWatchdog = null
+  await apps.close().catch((e) => console.error('[apps]', e.message))
+}
+
+function startUpdater () {
+  updater = createUpdater({
+    version:    app.getVersion(),
+    isPackaged: app.isPackaged,
+    userData:   app.getPath('userData'),
+    resources:  process.resourcesPath,
+    execPath:   process.execPath,
+    args:       process.argv.slice(1),
+    endApps:    endForUpdate,
+    quit:       () => app.quit(),
+    relaunch:   () => app.relaunch(process.env.APPIMAGE ? { execPath: process.env.APPIMAGE, args: process.argv.slice(1) } : undefined)
+  })
+  updater.start()
+}
 
 async function restartApp () {
   if (isRestarting) return // every relaunch() would start one more AVAkiOSC
@@ -767,9 +798,10 @@ function startWebAdmin () {
     postSettings,
     command:  (cmd, params) => commands.dispatch(cmd, params),
     apps:     createAppRoutes(apps, appKiosk),
-    features: () => features,
+    features: currentFeatures,
     network,
-    pictures
+    pictures,
+    update:   updater
   })
   const server = http.createServer(handle)
   server.requestTimeout = UPLOAD_TIMEOUT
@@ -903,7 +935,7 @@ function start () {
     Object.assign(features, getFeatures({ hasNetworkManager: isManaged, mayChangeNetwork: isManaged && mayChangeNetwork() }))
   }
   ipcMain.on('avakiosc:page-settings', (event) => { event.returnValue = pageSettings() })
-  for (const step of [readConfig, startWatchdog, applyLoginItem, readFeatures, startOsc, startUdp, startMdns, startNtpSync, startScheduler, startApps, startScreensaver, startNetwork, startWebAdmin]) {
+  for (const step of [readConfig, startWatchdog, applyLoginItem, readFeatures, startOsc, startUdp, startMdns, startNtpSync, startScheduler, startApps, startScreensaver, startNetwork, startUpdater, startWebAdmin]) {
     try { step() } catch (e) { console.error(`[app] ${step.name}:`, e) }
   }
   applyPermissions(session.defaultSession, () => cfg.allowed_permissions)

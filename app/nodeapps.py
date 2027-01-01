@@ -223,7 +223,7 @@ def picture_type(data):
 
 # ── The same as in electron/config.js, tested with test/shared.json ───────────
 
-VERSION = '0.3.0'   # the same as in package.json
+VERSION = '0.3.1'   # the same as in package.json
 
 
 MAX_ADDRESS = 60000

@@ -5,25 +5,75 @@ AVAkiOSC ships two different ways to run it. Pick the one that matches your mach
 | Path | Use case | Browser engine |
 |---|---|---|
 | **Electron app** (`.deb` / `.dmg` / `.exe` / `.AppImage`) | Desktop machines (macOS, Windows, Ubuntu Desktop), Raspberry Pi | Chromium embedded in Electron |
-| **Debian/Ubuntu kiosk installer** ([`Debian-installer/`](Debian-installer/)) | Dedicated headless/kiosk box that boots straight into a locked-down browser | Chromium (apt) on X11 or Cage, Google Chrome on X11, or WPE WebKit |
+| **Debian/Ubuntu kiosk installer** (`get-avakiosc.sh`) | Dedicated headless/kiosk box that boots straight into a locked-down browser | Chromium (apt) on X11 or Cage, Google Chrome on X11, or WPE WebKit |
+
+All files are on the [download page](https://github.com/DHPKE/AvaScanPorts/releases/tag/updates). The source code and the builds are private.
+
+- [Updating](#updating), also from 0.2.5 or older
+- [Desktop app](#1-macos--windows--ubuntu-desktop-electron-app)
+- [Raspberry Pi 4](#2-raspberry-pi-4-raspberry-pi-os-64-bit)
+- [Linux kiosk](#3-dedicated-debianubuntu-kiosk-machine-python-installer)
+- [Uninstalling](#uninstalling)
+
+---
+
+## Updating
+
+**From 0.3.1 on:** open the web admin, **System** page, **Update**, and press **Update to …**. Settings and apps are kept. Where the button is switched off, it says why: then use the steps below.
+
+**From 0.2.5 or older:** once by hand. Find your device:
+
+| Device | Steps |
+|---|---|
+| **Windows** | Download `AVAkiOSC.Setup.<version>.exe`. Quit AVAkiOSC (**System** page → **Quit…**). Run the file |
+| **macOS** | Download the `…-arm64-mac.zip` (Apple Silicon) or `…-mac.zip` (Intel) and unpack it. Quit AVAkiOSC. Drag `AVAkiOSC.app` into Applications and replace the old one. If macOS will not open it: `xattr -dr com.apple.quarantine /Applications/AVAkiOSC.app` |
+| **Linux `.deb`** | `sudo apt install ./avakiosc_<version>_amd64.deb` (or `_arm64.deb`), then restart the computer |
+| **Linux AppImage** | Quit AVAkiOSC. Put the new file in the place of the old one, **with the old file name**, and `chmod +x` it. Start it |
+| **Raspberry Pi with the desktop app** | `bash get-avakiosc.sh --pi` (below), **without** `sudo` |
+| **Linux kiosk** (also Tinker Board and other small boards) | `sudo bash get-avakiosc.sh --update` (below) |
+
+Raspberry Pi with the desktop app, as the desktop user:
+
+```bash
+wget -O get-avakiosc.sh https://github.com/DHPKE/AvaScanPorts/releases/download/updates/get-avakiosc.sh &&
+bash get-avakiosc.sh --pi &&
+sudo reboot
+```
+
+The settings stay. If you installed with `--no-slim`, `--no-dsi`, `--no-autostart` or `--desktop-bg`, give it again.
+
+Linux kiosk, over SSH:
+
+```bash
+wget -O get-avakiosc.sh https://github.com/DHPKE/AvaScanPorts/releases/download/updates/get-avakiosc.sh &&
+sudo bash get-avakiosc.sh --update
+```
+
+- At the end it says which version is running.
+- It needs the network. If the download fails, it says so and nothing is changed.
+- If the power is cut during the update, run it again.
+- Use this freshly downloaded file. Do **not** use the copy in `/var/lib/avakiosc-install` of a version up to 0.2.5: it downloads from an address that is no longer public.
+- An update changes no setting, and the X session (`~kiosk/.xinitrc`) stays as the installation wrote it.
+
+From 0.3.1 on the kiosk also keeps the package of the running version: if a version installed with the button does not start, the former one comes back by itself.
 
 ---
 
 ## 1. macOS / Windows / Ubuntu Desktop (Electron app)
 
-Download the file for your platform from [Releases](https://github.com/DHPKE/AVAkiOSC/releases):
+Download the file for your platform from the [download page](https://github.com/DHPKE/AvaScanPorts/releases/tag/updates):
 
 | Platform | File |
 |---|---|
-| macOS (Apple Silicon) | `AVAkiOSC-*-arm64.dmg` |
-| macOS (Intel) | `AVAkiOSC-*.dmg` |
+| macOS (Apple Silicon) | `AVAkiOSC-*-arm64-mac.zip` (or `-arm64.dmg`) |
+| macOS (Intel) | `AVAkiOSC-*-mac.zip` (or `.dmg`) |
 | Ubuntu / Debian | `avakiosc_*_amd64.deb` (or `arm64.deb` on ARM) |
 | Linux (any distro) | `AVAkiOSC-*.AppImage` |
-| Windows | `AVAkiOSC-Setup-*.exe` |
+| Windows | `AVAkiOSC.Setup.*.exe` |
 
-A macOS installer has to be built on a Mac (see [Building from source](#building-from-source)), so a release may come without the `.dmg` files.
+macOS: unpack the `.zip` and drag `AVAkiOSC.app` into the Applications folder. If macOS will not open it: `xattr -dr com.apple.quarantine /Applications/AVAkiOSC.app`
 
-**Update:** install the new file over the old one. Settings, apps and screensaver pictures are kept. The version is shown on the **System** page of the web admin.
+The version is shown on the **System** page of the web admin. New versions: see [Updating](#updating).
 
 ### Ubuntu / Debian install
 
@@ -64,31 +114,18 @@ sudo visudo -c
 
 Then restart AVAkiOSC. These are the two commands that AVAkiOSC runs. They let every program of that user change the network settings, so do it only on a computer that is a kiosk.
 
-### Building from source
-
-```bash
-git clone https://github.com/DHPKE/AVAkiOSC.git
-cd AVAkiOSC
-npm install
-npm run build:linux    # → dist/*.deb + *.AppImage
-npm run build:mac      # → dist/*.dmg (on a Mac only)
-npm run build:win      # → dist/*-Setup.exe
-```
-
-Requires Node.js 22+.
-
 ---
 
 ## 2. Raspberry Pi 4 (Raspberry Pi OS 64-bit)
 
-Use [`Debian-installer/install-rpi4.sh`](Debian-installer/install-rpi4.sh). Run as the desktop user (not root):
+Run as the desktop user (not root):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/Debian-installer/install-rpi4.sh -o install-rpi4.sh &&
-bash install-rpi4.sh --url https://example.com
+wget -O get-avakiosc.sh https://github.com/DHPKE/AvaScanPorts/releases/download/updates/get-avakiosc.sh &&
+bash get-avakiosc.sh --pi --url https://example.com
 ```
 
-Common options:
+Common options, written after `--pi`:
 
 ```bash
 --url URL             Kiosk start URL (default: https://example.com)
@@ -103,22 +140,23 @@ Common options:
 --no-direct-video      Back to the desktop app
 ```
 
-This downloads the latest arm64 AppImage, installs it to `/opt/AVAkiOSC/`, creates a `.desktop` launcher, sets up XDG autostart (AVAkiOSC is started again if it ends), and cleans up the labwc/pcmanfm desktop chrome for a kiosk look.
+This downloads the arm64 AppImage of the newest version, checks it, installs it to `/opt/AVAkiOSC/`, creates a `.desktop` launcher, sets up XDG autostart (AVAkiOSC is started again if it ends), and cleans up the labwc/pcmanfm desktop chrome for a kiosk look.
 
 ### Smooth 1080p60 video on the Raspberry Pi 4
 
 The graphics chip of the Pi 4 is too slow to paint a 1080p60 video. Its display can show the picture of the hardware decoder directly, next to the page. `--direct-video` installs the [Python kiosk](#3-dedicated-debianubuntu-kiosk-machine-python-installer) on Cage with a Chromium and a wlroots that can do that, instead of the desktop app:
 
 ```bash
-bash install-rpi4.sh --direct-video avakiosc-video-rpi4-155.0.8059.79.tar.zst
+wget -O get-avakiosc.sh https://github.com/DHPKE/AvaScanPorts/releases/download/updates/get-avakiosc.sh &&
+bash get-avakiosc.sh --pi --direct-video avakiosc-video-rpi4-155.0.8059.79.tar.zst
 ```
 
 Pictures per second that reached a 1920×1200 screen at 59.95 Hz, same 1080p60 WebRTC stream: desktop app 46.8 with the graphics chip 50 % busy, this kiosk 55 to 59 with 0 %. A video file: 59.4 to 59.9. Pages without video are as fast as before.
 
 - Run it over SSH: the desktop ends during the installation.
 - Settings, uploaded apps and screensaver pictures of the desktop app are taken over. The desktop app stays installed but does not start any more. `--no-direct-video` goes back to it; apps uploaded and settings changed since then are lost.
-- Running `install-rpi4.sh` again without options updates AVAkiOSC (a freshly downloaded copy of the script, with `setup-avakiosc.sh` of the same version next to it or none). The browser is only replaced with `--direct-video` and a newer package: **it gets no security updates from apt**, so show pages that you trust.
-- If the power is cut while the browser is replaced, run the script again: it puts the old browser back and goes on.
+- `bash get-avakiosc.sh --pi` without options updates AVAkiOSC, and so does the **Update** button. The browser is only replaced with `--direct-video` and a newer package: **it gets no security updates from apt**, so show pages that you trust.
+- If the power is cut while the browser is replaced, run the same command again: it puts the old browser back and goes on.
 - There is no on-screen keyboard.
 - The package has to be built; the patches ([hbofz/tenfoot](https://github.com/hbofz/tenfoot)) and build options are in its folder `source`.
 
@@ -126,27 +164,23 @@ Pictures per second that reached a 1920×1200 screen at 59.95 Hz, same 1080p60 W
 
 ## 3. Dedicated Debian/Ubuntu kiosk machine (Python installer)
 
-For a headless machine that should boot straight into a locked-down Chromium kiosk (no desktop environment required), use [`Debian-installer/setup-avakiosc.sh`](Debian-installer/setup-avakiosc.sh). This installs Chromium (or Google Chrome as a fallback), a Python-based OSC/UDP + WebAdmin service, and configures autologin + X on `tty1`.
+For a headless machine that should boot straight into a locked-down Chromium kiosk (no desktop environment required). It installs Chromium (or Google Chrome as a fallback), a Python-based OSC/UDP + WebAdmin service, and configures autologin + X on `tty1`.
 
-Run as root on Debian 12/13 or Ubuntu:
-
-```bash
-sudo bash Debian-installer/setup-avakiosc.sh
-```
-
-Or fetch it directly from the repo:
+Run on Debian 12/13 or Ubuntu:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/Debian-installer/setup-avakiosc.sh -o setup-avakiosc.sh &&
-sudo bash setup-avakiosc.sh
+wget -O get-avakiosc.sh https://github.com/DHPKE/AvaScanPorts/releases/download/updates/get-avakiosc.sh &&
+sudo bash get-avakiosc.sh
 ```
+
+`get-avakiosc.sh` downloads the newest package, checks it and runs its installer, `setup-avakiosc.sh`.
 
 Override defaults via environment variables before running:
 
 ```bash
 KIOSK_URL="https://my-show-page.com" \
 WEBADMIN_PASS="a-strong-password" \
-sudo -E bash setup-avakiosc.sh
+sudo -E bash get-avakiosc.sh
 ```
 
 | Variable | Default | Description |
@@ -162,7 +196,7 @@ sudo -E bash setup-avakiosc.sh
 | `INSTALL_NODEJS` | `yes` | Install the Node.js LTS runtime (node + npm, yarn/pnpm through corepack) to `/opt/avakiosc/node` for [Node.js apps](#nodejs-apps), plus `make`, `gcc`, `g++` and `git` so npm can compile native addons and fetch git dependencies; `no` skips all of it (the runtime can be installed later from the WebAdmin, the compiler and git cannot) |
 | `NODE_MAJOR` | `24` (`22` on 32-bit ARM) | Node.js major version to install |
 
-Options:
+Options, as in `sudo bash get-avakiosc.sh --detect-only`:
 
 | Option | What it does |
 |---|---|
@@ -170,7 +204,7 @@ Options:
 | `--yes` | Do not ask |
 | `--appliance` | Leave time zone, locale, time sync and automatic updates alone, and install only what the chosen browser needs. For devices that manage their own system settings, such as the AMX Enzo (its WebUI installs AVAkiOSC this way). |
 | `--detect-only` | Only print the hardware check and the browser choice; changes nothing |
-| `--update` | Replace the app and service files with the latest ones and restart; settings are kept |
+| `--update` | Replace the app and service files with the newest ones and restart; settings are kept |
 | `--uninstall` | Remove everything the install added and restore everything it changed (see [Uninstalling](#uninstalling)) |
 
 What the script does:
@@ -178,10 +212,10 @@ What the script does:
 0. Checks the hardware, picks the browser and stops if the machine has no display output (see below).
 1. Records the current state of the system in `/var/lib/avakiosc-install` (installed packages, accounts, file list), so `--uninstall` can undo exactly what the install does. If the install fails part-way, it undoes itself.
 2. Installs Python 3 with Flask, PyYAML, requests and websocket-client from Debian (nothing is compiled), plus `curl`, `wget`, `sudo` and fonts. Without `--appliance` it also sets time zone, locale and time sync, and installs `build-essential` and `unattended-upgrades`.
-3. Creates the `kiosk` Linux user. Its password stays locked (tty1 autologin needs none). Its only root rights are a sudo rule for restarting the two services, setting the time server and changing the IP settings.
+3. Creates the `kiosk` Linux user. Its password stays locked (tty1 autologin needs none). Its only root rights are a sudo rule for restarting the two services, setting the time server, changing the IP settings and starting an update.
 4. Sets up a Python virtualenv at `/opt/avakiosc/venv` (Debian's packages plus `python-osc` and `pychrome` from PyPI).
 5. Installs the official Node.js LTS build to `/opt/avakiosc/node` (unless `INSTALL_NODEJS=no`) and enables systemd lingering for the kiosk user, so Node.js apps can start at boot.
-6. Installs the systemd units [`Debian-installer/avakiosc.service`](Debian-installer/avakiosc.service) and [`Debian-installer/avakiosc-webadmin.service`](Debian-installer/avakiosc-webadmin.service), and autologin on `tty1`.
+6. Installs the systemd units `avakiosc.service` and `avakiosc-webadmin.service`, what the **Update** button needs, and autologin on `tty1`.
 7. Installs the browser chosen by the hardware check. For Chromium/Chrome also an X session (Xorg, Openbox, on-screen keyboard) and managed policies that lock the homepage and disable incognito/download prompts/password manager. WPE needs no X server.
 8. Writes `/etc/avakiosc/config.yaml`, starts everything and **checks that the browser's picture reaches the display** (see below). At the end it says which version is running.
 
@@ -193,26 +227,13 @@ Who may send commands: `allowed_ips` limits OSC and UDP text to those addresses 
 
 AVAkiOSC keeps a copy of the last good `/etc/avakiosc/config.yaml` as `config.yaml.last`. A file that is damaged or empty, for example after a power cut, is kept as `config.yaml.bad` and replaced by that copy. `web_user`, `web_pass`, `browser_engine`, `display_server` and `chrome_cmd_template` also come back from the copy when only their lines were deleted: to reset one of these, change its value instead. Your other changes in the file stay. Only a damaged or cut-off file is replaced as a whole. Without a copy, what can still be read is kept, and if the password of the web admin is lost with the file, a random one is written into the new `config.yaml`. A file without `web_user` or `web_pass`, and without a copy that has them, lets nobody in: `admin` / `changeme` is only what the installer writes.
 
-### Updating the Linux kiosk
-
-```bash
-wget -O setup-avakiosc.sh https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/scripts/setup-avakiosc.sh &&
-sudo bash setup-avakiosc.sh --update
-```
-
-Settings and apps are kept. At the end it says which version is running; the **System** page of the web admin shows it too. The update needs the network: if a download fails, it says so and nothing is changed. If the power is cut during the update, run it again. A kiosk that was installed with another `KIOSK_USER` by version 0.2.5 or older has to be updated with the freshly downloaded script: the copy that it kept only knows the user `kiosk`.
-
-The copy of the script that the installation kept works as well (`sudo bash /var/lib/avakiosc-install/setup-avakiosc.sh --update`). An old copy knows only the files of its own time: **run it a second time**, because the first run replaces the copy itself. This applies to every version up to 0.2.5, which also does not say the version. A copy of an old script that you keep somewhere else stays old: delete it and download the script again.
-
-An update changes no setting, and the X session (`~kiosk/.xinitrc`) stays as the installation wrote it.
-
 ### Small ARM boards: Tinker Board, Raspberry Pi 4 and 5
 
-[`scripts/install-sbc.sh`](scripts/install-sbc.sh) runs the installer above and then removes everything from the system that a kiosk does not need. Start from a small image without a desktop: Armbian minimal on the Tinker Board, Raspberry Pi OS Lite (64-bit) on a Pi.
+With `--sbc`, the installer above runs and then everything is removed from the system that a kiosk does not need. Start from a small image without a desktop: Armbian minimal on the Tinker Board, Raspberry Pi OS Lite (64-bit) on a Pi.
 
 ```bash
-wget -O install-sbc.sh https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/scripts/install-sbc.sh &&
-sudo bash install-sbc.sh --url https://my-show-page.com --password a-strong-password
+wget -O get-avakiosc.sh https://github.com/DHPKE/AvaScanPorts/releases/download/updates/get-avakiosc.sh &&
+sudo bash get-avakiosc.sh --sbc --url https://my-show-page.com --password a-strong-password &&
 sudo reboot
 ```
 
@@ -354,7 +375,7 @@ How it works:
 sudo apt remove avakiosc
 ```
 
-**Debian kiosk installer** (on a Raspberry Pi with direct video output use `bash install-rpi4.sh --no-direct-video` instead, which also brings the desktop back):
+**Debian kiosk installer** (on a Raspberry Pi with direct video output use `bash get-avakiosc.sh --pi --no-direct-video` instead, which also brings the desktop back):
 
 ```bash
 sudo bash /var/lib/avakiosc-install/setup-avakiosc.sh --uninstall
@@ -376,6 +397,8 @@ Not undone: packages that were already installed and got upgraded as a dependenc
 
 ```bash
 sudo systemctl disable --now avakiosc avakiosc-webadmin
+sudo systemctl disable avakiosc-update-resume   # these two: after an update to 0.3.1 or newer
+sudo rm -f /etc/systemd/system/avakiosc-update-resume.service /usr/local/sbin/avakiosc-update
 sudo rm -rf /opt/avakiosc /etc/avakiosc
 sudo rm /etc/systemd/system/avakiosc.service /etc/systemd/system/avakiosc-webadmin.service
 sudo rm /etc/systemd/system/getty@tty1.service.d/override.conf
@@ -397,5 +420,6 @@ With another `KIOSK_USER`, use that name instead of `kiosk`. IP settings made in
 
 ```bash
 sudo rm -rf /opt/AVAkiOSC /usr/share/applications/avakiosc.desktop
+sudo rm -f /usr/share/polkit-1/actions/com.dhpke.avakiosc.update.policy
 rm -f ~/.config/autostart/avakiosc.desktop ~/.config/autostart/avakiosc-kiosk.desktop
 ```

@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import types
+from datetime import datetime, timezone
 from functools import wraps
 from urllib.parse import unquote, urlparse
 from urllib.error import HTTPError
@@ -38,6 +39,9 @@ werkzeug.serving.selectors = types.SimpleNamespace(**{**vars(selectors), 'Defaul
 # From setup-avakiosc.sh, the sudo rule allows them
 NTP_TOOL = '/usr/local/sbin/avakiosc-ntp'
 NETWORK_TOOL = '/usr/local/sbin/avakiosc-network'
+UPDATE_TOOL = '/usr/local/sbin/avakiosc-update'
+UPDATE_RECORD = '/var/lib/avakiosc-install'   # the helper needs the install record; only its existence can be seen
+UPDATE_PAGE = 'https://github.com/DHPKE/AvaScanPorts/releases/tag/updates'   # for people
 # from setup-avakiosc.sh, for avahi-daemon; the service user may write into them
 MDNS_FILES = {'osc': '/etc/avahi/services/avakiosc-osc.service', 'http': '/etc/avahi/services/avakiosc-admin.service'}
 CONFIG_FILE = os.environ.get('AVAKIOSC_CONFIG', '/etc/avakiosc/config.yaml')
@@ -372,7 +376,7 @@ def can_block_input():
 def features(cfg):
     """True, or why this device does not have it. The same names as in the desktop app."""
     result = dict.fromkeys(('launch_at_login', 'quit', 'always_on_top', 'hide_cursor', 'disable_touch', 'disable_keyboard',
-                            'screensaver', 'rotation', 'keyboard', 'network', 'hardware_video', 'install_node'), True)
+                            'screensaver', 'rotation', 'keyboard', 'network', 'hardware_video', 'install_node', 'update'), True)
     result.update(launch_at_login=ALWAYS_STARTS, quit=ALWAYS_RUNS)
     if not has_x11(cfg):
         result.update(always_on_top='There are no other windows on this device', keyboard=NOT_WITH_THIS_BROWSER)
@@ -386,6 +390,10 @@ def features(cfg):
         result['hardware_video'] = 'The browser decides this by itself here'
     if not os.path.exists(NETWORK_TOOL):
         result['network'] = missing_tool_text(NETWORK_TOOL)
+    if not os.path.exists(UPDATE_TOOL):
+        result['update'] = missing_tool_text(UPDATE_TOOL)
+    elif not os.path.isdir(UPDATE_RECORD):
+        result['update'] = 'This kiosk was installed without an install record: update it with get-avakiosc.sh --update'
     if not re.match(r'x86_64|amd64|aarch64|arm64|armv7', os.uname().machine):   # see install-node.sh
         result['install_node'] = 'Node.js is not available for the processor of this device'
     return result
@@ -417,13 +425,17 @@ def running_commands():
 
 
 def is_running(program):
-    return any(os.path.basename(command[0]) == program.encode() for command in running_commands())
+    def names(command):
+        is_script = os.path.basename(command[0]).startswith(b'python')   # the program is the script then
+        return [os.path.basename(part) for part in command[:2 if is_script else 1]]
+    return any(program.encode() in names(command) for command in running_commands())
 
 
 def is_video_decoder_used():
     """Whether the browser was started with it. The kiosk service leaves it out when it crashed."""
-    pattern = re.compile(rb'--enable-features=[^ ]*AcceleratedVideoDecoder,PreferV4L2')
-    return any(pattern.match(part) for command in running_commands() for part in command)
+    # Chromium writes its command line anew: one text with spaces
+    pattern = re.compile(rb'(?:^| )--enable-features=[^ ]*AcceleratedVideoDecoder,PreferV4L2')
+    return any(pattern.search(b' '.join(command)) for command in running_commands())
 
 
 def is_chrome_active(cfg):
@@ -853,6 +865,9 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     #net-prefix { width: 70px; }
     .schedule, #saver-backgrounds { flex-wrap: wrap; }
     .schedule select { width: auto; }
+    /* A sentence that says what went wrong needs the width */
+    .row > .value.bad { color: var(--red-text); }
+    #upd-progress { width: 100%; max-width: 240px; accent-color: var(--blue); }
     #saver-logo { max-width: 120px; max-height: 36px; border-radius: 4px; background: #000; }
     #saver-backgrounds { justify-content: flex-start; gap: 12px; }
     .background { position: relative; flex: none !important; }
@@ -878,6 +893,8 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
       .row { flex-wrap: wrap; }
       .row:has(> .value) { flex-wrap: nowrap; }
       .row:has(> .value) > :first-child { flex-basis: 90px; }
+      .row:has(> .value.bad) { flex-wrap: wrap; }
+      .row > .value.bad { flex-basis: 100%; text-align: left; }
       .row > .control { flex: 1 1 100%; justify-content: flex-start; }
     }
     @media (pointer: coarse) {
@@ -1101,6 +1118,19 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </div>
     <p class="note" data-why="quit" hidden></p>
+    <h3>Update</h3>
+    <div class="group">
+      <div class="row"><span>Installed version</span><span class="value" id="upd-installed">—</span></div>
+      <div class="row"><span>Newest version<small id="upd-checked"></small></span><span class="value" id="upd-latest" role="status">—</span></div>
+      <div class="row" id="upd-progress-row" hidden><span id="upd-step"></span><div class="control"><progress id="upd-progress" max="100" aria-label="Progress of the update"></progress></div></div>
+      <div class="actions">
+        <button class="btn" id="upd-check" onclick="checkUpdate()" disabled>Check for updates</button>
+        <a id="upd-notes" target="_blank" rel="noopener" hidden>What is new</a>
+        <button class="btn btn-primary end" id="upd-install" onclick="installUpdate()" hidden>Update</button>
+      </div>
+    </div>
+    <p class="note" id="upd-note" role="status" hidden></p>
+    <p class="note" id="upd-manual" hidden><a id="upd-download" target="_blank" rel="noopener">Download it by hand</a></p>
   </section>
 
   <section data-page="commands" hidden>
@@ -1346,11 +1376,63 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     parts.push(new Uint8Array(1024))
     return new File(parts, `${top}.tar`)
   }
+  const UPDATE_BUSY = ['checking', 'downloading', 'installing']
+
+  /** Only links to https: the addresses come from outside */
+  const webAddress = (url) => /^https:\/\//.test(url || '') ? url : ''
+
+  /**
+   * What the group Update shows. u: the last answer of /api/update, or null. local: 'checking' or 'starting' while
+   * what this page asked for is on its way. lost: for how many milliseconds the device has not answered, or null.
+   * progress: null without a bar, -1 for a bar without a number.
+   */
+  function updateView (u, local = '', lost = null) {
+    const view = { installed: '—', latest: '—', isBad: false, checked: '', step: '', progress: null, canCheck: false, install: '', canInstall: false, note: '', notes: '', download: '' }
+    if (!u) return view
+    const isBusy = !!local || UPDATE_BUSY.includes(u.state)
+    const isInstalling = local === 'starting' || u.state === 'downloading' || u.state === 'installing'
+    const newer = u.available && u.latest ? u.latest : ''
+    const blocked = typeof u.can_install === 'string' ? u.can_install : ''
+    const when = u.checked_at ? new Date(u.checked_at) : null
+    view.installed = u.version
+    view.checked = when && !isNaN(when) ? 'Checked ' + when.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : ''
+    if (u.state === 'checking' || local === 'checking') view.latest = 'Checking…'
+    else if (u.error && !isInstalling) [view.latest, view.isBad] = [u.error, true]
+    else if (newer) view.latest = `Version ${newer} is available`
+    else view.latest = u.latest || u.state === 'done' ? 'Up to date' : 'Not checked yet'
+    const target = u.latest ? `version ${u.latest}` : 'the new version'
+    if (isInstalling) {
+      view.progress = -1
+      if (lost != null) view.step = 'Restarting…'
+      else if (local === 'starting') view.step = 'Starting the update…'
+      else {
+        const percent = Number.isFinite(u.progress) ? Math.min(Math.max(Math.round(u.progress), 0), 100) : null
+        view.step = (u.state === 'downloading' ? `Downloading ${target}…` : `Installing ${target}…`) + (percent == null ? '' : ` ${percent} %`)
+        if (percent != null) view.progress = percent
+      }
+    }
+    view.canCheck = !isBusy && lost == null
+    if (newer || blocked) view.install = newer ? `Update to ${newer}` : 'Update'
+    view.canInstall = !!newer && !blocked && !isBusy && lost == null
+    if (isInstalling) {
+      view.note = lost > 300000 ? 'No answer for some minutes. Look at the screen of the device. This page keeps asking.'
+        : u.needs_confirmation || 'The screen goes dark for a moment. This page waits and then loads itself again.'
+    } else if (u.state === 'done' && u.updated_from) view.note = `Updated from ${u.updated_from} to ${u.version}`
+    else if (blocked) view.note = blocked
+    if (u.latest) view.notes = webAddress(u.notes_url)
+    if (blocked && !isInstalling) view.download = webAddress(u.download_url)
+    return view
+  }
+
+  /** Whether opening the System page asks for the newest version: not over the result of an update */
+  function isCheckDue (u, now) {
+    return u.state === 'idle' && !(now - Date.parse(u.checked_at) < 3600000)
+  }
   // ── End of the part without the page ──
 
   // ── API helpers ────────────────────────────────────────────────────────
   /** wait: give up after that many milliseconds, so that one lost answer does not end the polling */
-  async function api (method, path, body, wait) {
+  async function api (method, path, body, wait, hasErrorField) {
     const options = { method, headers: { 'X-AVAkiOSC': '1' } }
     if (body !== undefined) {
       options.headers['Content-Type'] = 'application/json'
@@ -1369,7 +1451,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     } catch {
       throw new Error('No connection to the device')
     } finally { clearTimeout(timer) }
-    if (!r.ok || data.error) throw new Error(data.error || `HTTP ${r.status}`)
+    if (!r.ok || (data.error && !hasErrorField)) throw new Error(data.error || `HTTP ${r.status}`)
     return data
   }
 
@@ -1391,6 +1473,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     }
     toggleMenu(false)
     $('view').scrollTop = 0
+    if (current.dataset.page === 'system') openUpdate()
     for (const box of current.querySelectorAll('.log-box')) box.scrollTop = box.scrollHeight // is forgotten while hidden
   }
 
@@ -1482,6 +1565,9 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     $('sys-version').textContent = s.version || '—'
     $('sys-platform').textContent = PLATFORMS[s.platform] || s.platform || '—'
     $('sys-browser').textContent = s.browser || '—'
+    // An update that was started elsewhere: the group finds out whether this page has to be loaded again
+    if (!pageVersion) pageVersion = s.version
+    else if (s.version && s.version !== pageVersion) loadUpdate()
 
     setChecked('hide_cursor', s.hide_cursor)
     setChecked('disable_touch', s.disable_touch)
@@ -1497,7 +1583,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     $('watchdog-text').textContent = 'Starts AVAkiOSC or the browser again when it hangs. After a crash they always start again' + (s.restarts ? `. Restarts so far: ${s.restarts}` : '')
     $('hardware-video-text').textContent = 'Smooth H.264 up to 1080p60, with less load. The page is loaded again' +
       (!hasDecoder || !s.hardware_video || !s.active || s.hardware_video_active ? ''
-        : s.has_video_helper === false ? '. Not in use now, because a file is missing: run setup-avakiosc.sh --update once more'
+        : s.has_video_helper === false ? '. Not in use now, because a file is missing: run get-avakiosc.sh --update once more'
           : '. Not in use now, because the browser crashed with it. Off and on tries it again')
     $('mdns-state').textContent = s.mdns ? 'Shown to OSC apps that search the network (mDNS)'
       : 'The network does not see it: ' + (s.platform === 'kiosk' ? 'avahi-daemon is not installed or not running' : 'announcing it (mDNS) does not work here')
@@ -2451,6 +2537,104 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     refresh()
   }
 
+  // ── Update ─────────────────────────────────────────────────────────────
+  let update = null       // the last answer of /api/update
+  let updateLocal = ''    // 'checking' or 'starting', see updateView
+  let updateLostAt = 0    // since when there is no answer
+  let updateStart = null  // when Update was pressed, and what was shown then
+  let updateAskedAt = 0
+  let pageVersion = ''    // of the program that this page came from
+
+  const askUpdate = (method, path, wait) => api(method, path, undefined, wait, true)
+
+  const loadUpdate = once(async () => {
+    updateAskedAt = Date.now()
+    let answer
+    try { answer = await askUpdate('GET', '/api/update', 5000) } catch { /* the program restarts: ask again, say nothing */ }
+    showUpdate(answer)
+  })
+
+  function showUpdate (answer) {
+    if (!answer || !answer.version || !answer.state) {
+      updateLostAt = updateLostAt || Date.now()
+      return renderUpdate()
+    }
+    updateLostAt = 0
+    update = answer
+    // The new program may already answer while it is still being checked, and go back afterwards
+    if (pageVersion && answer.version !== pageVersion && !UPDATE_BUSY.includes(answer.state)) return location.reload()
+    pageVersion = pageVersion || answer.version
+    // The work may show only a moment after Update was pressed
+    if (updateLocal === 'starting' && updateStart && (UPDATE_BUSY.includes(answer.state) ||
+        (answer.state === 'failed' && answer.error !== updateStart.error) || Date.now() - updateStart.at > 15000)) updateLocal = ''
+    renderUpdate()
+  }
+
+  function renderUpdate () {
+    const view = updateView(update, updateLocal, updateLostAt ? Date.now() - updateLostAt : null)
+    for (const key of ['installed', 'latest', 'checked', 'step', 'note']) {
+      const el = $('upd-' + key)
+      if (el.textContent !== view[key]) el.textContent = view[key]
+    }
+    $('upd-latest').classList.toggle('bad', view.isBad)
+    $('upd-progress-row').hidden = view.progress == null
+    if (view.progress >= 0 && view.progress != null) $('upd-progress').value = view.progress
+    else $('upd-progress').removeAttribute('value')
+    $('upd-check').disabled = !view.canCheck
+    $('upd-install').hidden = !view.install
+    $('upd-install').textContent = view.install
+    $('upd-install').disabled = !view.canInstall
+    $('upd-note').hidden = !view.note
+    $('upd-notes').hidden = !view.notes
+    if (view.notes) $('upd-notes').href = view.notes
+    $('upd-manual').hidden = !view.download
+    if (view.download) $('upd-download').href = view.download
+  }
+
+  /** The only time that the internet is asked: with the button, and when the System page is opened. */
+  async function checkUpdate (isByItself) {
+    updateLocal = 'checking'
+    renderUpdate()
+    try {
+      const answer = await askUpdate('POST', '/api/update/check', 25000)
+      updateLocal = ''
+      showUpdate(answer)
+    } catch (e) {
+      updateLocal = ''
+      renderUpdate()
+      if (!isByItself) fail(e.message)
+    }
+  }
+
+  async function openUpdate () {
+    await loadUpdate()
+    if (update && !updateLostAt && !updateLocal && isCheckDue(update, Date.now())) checkUpdate(true)
+  }
+
+  async function installUpdate () {
+    const { latest: version, needs_confirmation: asks, error } = update
+    const question = [`Update AVAkiOSC to version ${version}?`, 'The screen goes dark for a moment. Settings and apps stay.', asks]
+    if (!confirm(question.filter(Boolean).join('\n\n'))) return
+    updateLocal = 'starting'
+    updateStart = null
+    renderUpdate()
+    try {
+      await api('POST', '/api/update/install', { version }, 30000)
+    } catch (e) {
+      updateLocal = ''
+      fail(e.message)
+      return loadUpdate()
+    }
+    updateStart = { at: Date.now(), error }
+  }
+
+  /** Every second while an update runs, also through the restart. Otherwise now and then on the System page. */
+  setInterval(() => {
+    if (document.hidden || loadUpdate.isBusy()) return
+    const isFollowing = updateLocal === 'starting' || UPDATE_BUSY.includes(update && update.state)
+    if (isFollowing || (location.hash === '#system' && Date.now() - updateAskedAt >= 5000)) loadUpdate()
+  }, 1000)
+
   // ── Init ───────────────────────────────────────────────────────────────
   /** Not while the page is in the background, and not again before the last answer. */
   function poll (load, interval) {
@@ -2770,6 +2954,133 @@ def update_config():
         send_osc('reload_config')
     if has_home and not saved.get('test_mode') and nodeapps.home_url(saved) != old_home:
         show_new_home(old_home)
+    return jsonify({'ok': True})
+
+
+# ── Update ───────────────────────────────────────────────────────────────────
+# /usr/local/sbin/avakiosc-update does the work: here it is only asked, and started through sudo
+UPDATE_BUSY = ('checking', 'downloading', 'installing')
+_update_lock = threading.Lock()   # one "install" at a time
+_checks = []                      # one entry per check that is under way
+
+
+def is_newer(version, than):
+    def parts(text):
+        return [int(part) for part in str(text).split('.') if part.isdigit()]
+    return parts(version) > parts(than)
+
+
+def update_check_file():
+    """The last answer to "Check for updates", kept over a restart of the web admin (in memory of the device)"""
+    return os.path.join(nodeapps._runtime_dir(), 'avakiosc-update-check.json')
+
+
+def last_check():
+    try:
+        with open(update_check_file()) as f:
+            return dict(json.load(f))
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def run_update_tool(command):
+    try:
+        r = subprocess.run([UPDATE_TOOL, command], capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        raise nodeapps.AppError('github.com cannot be reached. Is this device connected to the internet?')
+    except OSError:
+        raise nodeapps.AppError(missing_tool_text(UPDATE_TOOL))
+    if r.returncode:
+        lines = r.stderr.strip().splitlines()
+        raise nodeapps.AppError(lines[-1] if lines else 'The check for updates failed')
+    return r.stdout
+
+
+def update_status():
+    try:
+        return dict(json.loads(run_update_tool('status')))
+    except (nodeapps.AppError, ValueError, TypeError):
+        return {'state': 'idle'}
+
+
+def look_for_update():
+    _checks.append(1)
+    try:
+        try:
+            manifest = json.loads(run_update_tool('check'))
+            result = {'latest': manifest['version'], 'notes_url': manifest.get('notes_url'),
+                      'has_package': 'kiosk' in manifest['files'], 'error': None}
+        except (nodeapps.AppError, ValueError, KeyError, TypeError) as e:
+            result = {**last_check(), 'error': str(e)}   # what was known stays
+        result['checked_at'] = time.time()
+        try:
+            with open(update_check_file() + '.new', 'w') as f:
+                json.dump(result, f)
+            os.replace(update_check_file() + '.new', update_check_file())
+        except OSError as e:
+            print(f'Update check: {e}', flush=True)
+    finally:
+        _checks.pop()
+
+
+def update_view(cfg):
+    known, status = last_check(), update_status()
+    latest, checked_at = known.get('latest'), known.get('checked_at')
+    state, progress, error, updated_from = 'idle', None, known.get('error'), None
+    ended = status.get('at') or 0
+    if status.get('state') in UPDATE_BUSY:
+        state, error = status['state'], None
+        progress = status.get('progress') if state == 'downloading' else None
+    # the result of an update stays until the next check, at most a day
+    elif status.get('state') in ('done', 'failed') and ended > (checked_at or 0) and time.time() - ended < 86400:
+        state = status['state']
+        error = status.get('error') if state == 'failed' else None
+        if state == 'done' and status.get('to') == nodeapps.VERSION:
+            updated_from = status.get('from')
+    if _checks:
+        state = 'checking'
+    can_install = features(cfg)['update']
+    if can_install is True and latest and not known.get('has_package'):
+        can_install = f'There is no package of {latest} for this device yet'
+    return {
+        'version': nodeapps.VERSION, 'latest': latest,
+        'available': bool(latest) and is_newer(latest, nodeapps.VERSION),
+        'notes_url': known.get('notes_url'), 'download_url': UPDATE_PAGE,
+        'checked_at': datetime.fromtimestamp(checked_at, timezone.utc).isoformat(timespec='seconds') if checked_at else None,
+        'state': state, 'progress': progress, 'error': error, 'updated_from': updated_from,
+        'can_install': can_install, 'needs_confirmation': None,
+    }
+
+
+@app.route('/api/update', methods=['GET'])
+@require_auth
+def get_update():
+    return jsonify(update_view(read_config()))
+
+
+@app.route('/api/update/check', methods=['POST'])
+@require_auth
+def check_update():
+    look_for_update()
+    return jsonify(update_view(read_config()))
+
+
+@app.route('/api/update/install', methods=['POST'])
+@require_auth
+def install_update():
+    version = json_body().get('version')
+    with _update_lock:
+        view = update_view(read_config())
+        if update_status().get('state') in UPDATE_BUSY:
+            raise nodeapps.AppError('An update is already running')
+        available = features(read_config())['update']
+        if available is not True:
+            raise nodeapps.AppError(available)
+        if not view['available'] or version != view['latest']:
+            raise nodeapps.AppError('This is not the newest version that is known. Check for updates first')
+        if view['can_install'] is not True:
+            raise nodeapps.AppError(view['can_install'])
+        run_root_tool(UPDATE_TOOL, 'start')
     return jsonify({'ok': True})
 
 

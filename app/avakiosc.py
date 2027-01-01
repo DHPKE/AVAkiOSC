@@ -388,7 +388,7 @@ body{background:#000;color:#fff;font-family:-apple-system,BlinkMacSystemFont,'Se
 </head>
 <body>
 <div class="badge">Test Mode</div>
-<div class="version">AVAkiOSC 0.3.0</div>
+<div class="version">AVAkiOSC 0.3.1</div>
 <div class="label">Kiosk Name</div>
 <div class="name">__NAME__</div>
 <div class="ips">__ADDRESSES__</div>

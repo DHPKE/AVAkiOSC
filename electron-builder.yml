@@ -11,11 +11,17 @@ files:
   - "player/**"
   - "package.json"
   - "app/screensaver.html" # also shown by the Debian kiosk
+  - "packaging/update/core.js" # the checks of the Update function
   - "!node_modules/js-yaml/dist"
 
 # The Node.js of the apps runs these files, and cannot read inside app.asar
 asarUnpack:
   - "nodeapps/**"
+
+# The root helper of the Update function (Linux) and the helper of Windows, as plain files beside app.asar
+extraResources:
+  - from: packaging/update
+    to: update
 
 # Adds that Node.js to the package
 afterPack: build/after-pack.js
@@ -35,6 +41,12 @@ linux:
       Comment: OSC/UDP-controlled browser kiosk
       Categories: Utility;Network;
 
+# The rule that lets the person in front of the computer run the root helper. Depends and the scripts of the package
+# stay those of electron-builder: setting them would replace its own. Without pkexec only the Update button is off
+deb:
+  fpm:
+    - "packaging/update/com.dhpke.avakiosc.update.policy=/usr/share/polkit-1/actions/com.dhpke.avakiosc.update.policy"
+
 win:
   target:
     - nsis
@@ -42,6 +54,8 @@ win:
 mac:
   target:
     - target: dmg
+      arch: [arm64, x64]
+    - target: zip # what the Update function installs
       arch: [arm64, x64]
   category: public.app-category.utilities
   darkModeSupport: true

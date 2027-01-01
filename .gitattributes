@@ -1,1 +1,6 @@
+# LF on every system: the kiosk package is made from these files, also on Windows
+* text=auto eol=lf
 *.so binary
+*.png binary
+*.ico binary
+*.icns binary

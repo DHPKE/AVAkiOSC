@@ -7,7 +7,8 @@
 #   --appliance    leave time zone, locale, time sync and automatic updates alone and install
 #                  only what the chosen browser needs (devices like the AMX Enzo)
 #   --detect-only  only print the hardware check and browser choice
-#   --update       replace the app and service files with the latest ones; settings are kept
+#   --update       replace the app and service files with those beside this script (a package of AVAkiOSC or
+#                  its source), or with the newest published ones; settings are kept
 #   --uninstall    remove everything the install added and restore everything it changed
 # An install that fails part-way undoes itself.
 set -euo pipefail
@@ -337,7 +338,15 @@ render_test() {  # $1 = engine: really render a page with the installed browser,
 #   fs-before.*               file list and /etc checksums, for the leftover check after an uninstall
 # --uninstall (and a failed install) undo everything from this record.
 STATE_DIR="${AVK_STATE_DIR:-/var/lib/avakiosc-install}"
-REPO_RAW="${AVK_REPO_RAW:-https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main}"
+# Where the files of AVAkiOSC come from: AVK_REPO_RAW (an address or a folder; for tests and the old way), else
+# the package or source folder that this script is in. Empty for a copy of this script on its own.
+source_folder() {  # $1 = this script
+  local dir
+  dir="$(dirname "$(readlink -f "$1")")/.."
+  [ -f "$dir/app/nodeapps.py" ] && [ -f "$dir/app/avakiosc.py" ] && readlink -f "$dir"
+}
+REPO_RAW="${AVK_REPO_RAW:-$(source_folder "${BASH_SOURCE[0]}" || true)}"
+UPDATE_TOOL=/usr/local/sbin/avakiosc-update
 UNIT_SRC="packaging/systemd"
 INSTALLER_SRC="scripts/setup-avakiosc.sh"
 # nodeapps.py first: an older avakiosc.py starts with a newer one, not the other way round (power cut in an update)
@@ -451,7 +460,40 @@ tmkdir() {  # a directory of our own (removed with its content on uninstall)
 }
 
 fetch() {  # fetch REPO_PATH DEST
+  if [ -d "$REPO_RAW" ]; then cp "$REPO_RAW/$1" "$2"; return; fi
   wget -q --no-hsts --tries=3 --timeout=60 -O "$2" "${REPO_RAW}/$1"
+}
+
+version_in() {  # $1 = a nodeapps.py
+  sed -n "s/^VERSION = '\([0-9][0-9.]*\)'.*/\1/p" "$1" 2>/dev/null | head -n 1 || true
+}
+
+record_version() {  # $1 = version. Root's own note: /opt/avakiosc belongs to the kiosk user
+  if [ -d "$STATE_DIR" ] && [ -n "$1" ]; then echo "$1" > "$STATE_DIR/version"; fi
+}
+
+# The version that runs, as a package: the way back when a new one does not start. Not during an update of
+# avakiosc-update: it keeps the old package until the new version has shown that it runs.
+save_package() {  # $1 = version
+  local dir top part dest="$STATE_DIR/package.tar.gz"
+  if [ ! -d "$STATE_DIR" ] || [ -n "${AVK_BY_UPDATE:-}" ]; then return 0; fi
+  # downloaded file by file, or no version: an old package would not be the version that runs
+  if [ ! -d "$REPO_RAW" ] || [ -z "$1" ]; then rm -f "$dest"; return 0; fi
+  dir="$(mktemp -d)"
+  top="$dir/avakiosc-kiosk-$1"
+  mkdir -p "$top/electron"
+  for part in scripts app player video nodeapps packaging Debian-installer config electron/webadmin; do
+    if [ -e "$REPO_RAW/$part" ]; then cp -r "$REPO_RAW/$part" "$top/$part"; fi
+  done
+  find "$dir" -name __pycache__ -prune -exec rm -rf {} +
+  echo "$1" > "$top/PACKAGE"
+  if tar -czf "$dest.new" --owner=0 --group=0 -C "$dir" "${top##*/}" && sync "$dest.new"; then
+    mv -f "$dest.new" "$dest"
+  else
+    rm -f "$dest.new" "$dest"
+    echo "WARNING: no copy of this version was kept: an update from here has no way back." >&2
+  fi
+  rm -rf "$dir"
 }
 
 apt_install() {
@@ -586,13 +628,26 @@ setup_user() {
     usermod -aG "$grp" "${KIOSK_USER}"
     echo "$grp" >> "$STATE_DIR/groups-added"
   done
-  local tool; tool="$(mktemp)"
-  fetch app/network-tool.py "$tool"
-  setup_root_actions "$tool"
-  rm -f "$tool"
+  local dir; dir="$(mktemp -d)"
+  fetch app/network-tool.py "$dir/network-tool.py"
+  fetch app/update-tool.py "$dir/update-tool.py"
+  fetch "${UNIT_SRC}/avakiosc-update-resume.service" "$dir/avakiosc-update-resume.service"
+  setup_root_actions "$dir/network-tool.py"
+  setup_update "$dir/update-tool.py" "$dir/avakiosc-update-resume.service"
+  rm -rf "$dir"
 }
 
-# The only ones the kiosk user may take: restart the services, set the clock and the IP settings.
+# The helper behind the Update button of the web admin, and what finishes an update that a power cut stopped.
+# Both belong to root. $1 = update-tool.py, $2 = the unit
+setup_update() {
+  put "$UPDATE_TOOL" 0755 root:root < "$1"
+  put /etc/systemd/system/avakiosc-update-resume.service 0644 < "$2"
+  track /etc/systemd/system/multi-user.target.wants/avakiosc-update-resume.service
+  systemctl daemon-reload
+  systemctl enable avakiosc-update-resume.service >/dev/null 2>&1 || echo "WARNING: avakiosc-update-resume.service is not enabled" >&2
+}
+
+# The only ones the kiosk user may take: restart the services, set the clock and the IP settings, start an update.
 # Also run by --update. $1 = the downloaded network-tool.py: its copy belongs to root, unlike those in /opt/avakiosc
 setup_root_actions() {
   put /usr/local/sbin/avakiosc-network 0755 root:root < "$1"
@@ -622,7 +677,7 @@ exec systemctl restart systemd-timesyncd.service
 NTP
   track /etc/systemd/timesyncd.conf.d/zz-avakiosc-webadmin.conf
   put "/etc/sudoers.d/${KIOSK_USER}-limited" 0440 root:root <<SUDO
-${KIOSK_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart avakiosc.service, /usr/bin/systemctl restart avakiosc-webadmin.service, /bin/systemctl restart avakiosc.service, /bin/systemctl restart avakiosc-webadmin.service, /usr/local/sbin/avakiosc-ntp, /usr/local/sbin/avakiosc-network
+${KIOSK_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart avakiosc.service, /usr/bin/systemctl restart avakiosc-webadmin.service, /bin/systemctl restart avakiosc.service, /bin/systemctl restart avakiosc-webadmin.service, /usr/local/sbin/avakiosc-ntp, /usr/local/sbin/avakiosc-network, /usr/local/sbin/avakiosc-update start
 SUDO
   visudo -cf "/etc/sudoers.d/${KIOSK_USER}-limited" >/dev/null
 }
@@ -1047,7 +1102,7 @@ start_kiosk() {
 }
 
 app_version() {  # of the installed files
-  sed -n "s/^VERSION = '\([0-9][0-9.]*\)'.*/\1/p" /opt/avakiosc/app/nodeapps.py 2>/dev/null | head -n 1 || true
+  version_in /opt/avakiosc/app/nodeapps.py
 }
 
 report_version() {  # which version the kiosk runs now
@@ -1149,6 +1204,10 @@ REPORT
   copy="$(mktemp)"
   if stage_installer "$copy"; then save_installer_copy "$copy"; else echo "WARNING: no copy of this script was kept for --uninstall: keep the script." >&2; fi
   rm -f "$copy"
+  local version
+  version="$(app_version)"
+  record_version "$version"
+  save_package "$version"
   date '+%Y-%m-%d %H:%M:%S' > "$STATE_DIR/complete"
   TXN_ACTIVE=0
 
@@ -1175,18 +1234,47 @@ stage_app() {  # $1 = folder with the downloads: each file beside the one it is 
 
 download_update() {  # $1 = folder
   local f
-  for f in ${APP_FILES} app/network-tool.py "${UNIT_SRC}/avakiosc.service" "${UNIT_SRC}/avakiosc-webadmin.service"; do
+  for f in ${APP_FILES} app/network-tool.py app/update-tool.py "${UNIT_SRC}/avakiosc.service" "${UNIT_SRC}/avakiosc-webadmin.service" \
+           "${UNIT_SRC}/avakiosc-update-resume.service"; do
     fetch "$f" "$1/${f##*/}" && [ -s "$1/${f##*/}" ] || return 1
   done
   if [ -d "$STATE_DIR" ]; then stage_installer "$1/setup-avakiosc.sh" || return 1; fi
 }
 
+update_busy() {  # an update of avakiosc-update is under way, and this is not its own call
+  [ -z "${AVK_BY_UPDATE:-}" ] || return 1
+  case "$(systemctl show -p ActiveState --value avakiosc-update.service 2>/dev/null || true)" in
+    active|activating) echo "An update of AVAkiOSC is running: wait until it has ended." >&2 ;;
+    *) return 1 ;;
+  esac
+}
+
+# This script on its own (the copy kept for --uninstall): the newest published package does the update
+update_with_newest() {
+  local dir root rc=0
+  if [ ! -x "$UPDATE_TOOL" ]; then
+    echo "ERROR: the files of AVAkiOSC are not beside this script. Update with get-avakiosc.sh: sudo bash get-avakiosc.sh --update" >&2
+    return 1
+  fi
+  dir="$(mktemp -d)"
+  if ! root="$("$UPDATE_TOOL" fetch "$dir")"; then
+    rm -rf "$dir"
+    echo "ERROR: nothing was changed." >&2
+    return 1
+  fi
+  bash "$root/scripts/setup-avakiosc.sh" --update || rc=$?
+  rm -rf "$dir"
+  return "$rc"
+}
+
 do_update() {
-  local tmp f
+  local tmp f version
   if [ ! -f /etc/systemd/system/avakiosc.service ]; then
     echo "AVAkiOSC is not installed." >&2
     exit 1
   fi
+  if update_busy; then exit 1; fi
+  if [ -z "$REPO_RAW" ]; then update_with_newest; return; fi
   use_installed_user
   if ! id -u "$KIOSK_USER" >/dev/null 2>&1; then
     echo "ERROR: there is no user ${KIOSK_USER}. Give the user of the kiosk: sudo KIOSK_USER=name bash $0 --update" >&2
@@ -1224,6 +1312,8 @@ do_update() {
     echo "$KIOSK_USER" > "$STATE_DIR/kiosk-user"
   fi
   setup_root_actions "$tmp/network-tool.py"
+  setup_update "$tmp/update-tool.py" "$tmp/avakiosc-update-resume.service"
+  version="$(version_in "$tmp/nodeapps.py")"
   rm -rf "$tmp"
   setup_mdns
   setup_console
@@ -1238,6 +1328,10 @@ do_update() {
   log_step "Restarting AVAkiOSC (settings are kept)"
   systemctl daemon-reload
   systemctl try-restart avakiosc-webadmin.service avakiosc.service || true
+  record_version "$version"
+  save_package "$version"
+  # done by hand: an update that was cut off earlier must not come back
+  if [ -z "${AVK_BY_UPDATE:-}" ]; then rm -f "$STATE_DIR/update/pending.json"; fi
   echo "AVAkiOSC updated."
   report_version
 }
@@ -1274,6 +1368,8 @@ do_uninstall() {  # undo everything in the install record; keeps going past indi
 
   log_step "Stopping AVAkiOSC"
   systemctl disable --now avakiosc.service avakiosc-webadmin.service >/dev/null 2>&1
+  systemctl disable avakiosc-update-resume.service >/dev/null 2>&1
+  rm -rf /run/avakiosc-update
   if id -u "${KIOSK_USER}" >/dev/null 2>&1 && [ -f "$STATE_DIR/user-created" ]; then
     systemctl --user -M "${KIOSK_USER}@" stop 'avakiosc-app@*' >/dev/null 2>&1
   fi
@@ -1368,7 +1464,7 @@ for arg in "$@"; do
     --uninstall)   ACTION=uninstall ;;
     --appliance)   APPLIANCE=yes ;;
     --yes|-y)      ASSUME_YES=yes ;;
-    -h|--help)     sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help)     sed -n '2,13p' "$0"; exit 0 ;;
     *) echo "Unknown option: $arg (see --help)" >&2; exit 1 ;;
   esac
 done
@@ -1379,8 +1475,13 @@ if [ "$ACTION" != detect ] && [ "$(id -u)" -ne 0 ]; then
 fi
 case "$ACTION" in
   update)    do_update; exit 0 ;;
-  uninstall) do_uninstall; exit $? ;;
+  uninstall) if update_busy; then exit 1; fi; do_uninstall; exit $? ;;
 esac
+
+if [ "$ACTION" = install ] && [ -z "$REPO_RAW" ]; then
+  echo "ERROR: the files of AVAkiOSC are not beside this script. Install with get-avakiosc.sh, or from the source folder." >&2
+  exit 1
+fi
 
 probe_hardware
 if [ "$(id -u)" -eq 0 ]; then

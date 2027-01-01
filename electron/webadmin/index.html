@@ -169,6 +169,9 @@
     #net-prefix { width: 70px; }
     .schedule, #saver-backgrounds { flex-wrap: wrap; }
     .schedule select { width: auto; }
+    /* A sentence that says what went wrong needs the width */
+    .row > .value.bad { color: var(--red-text); }
+    #upd-progress { width: 100%; max-width: 240px; accent-color: var(--blue); }
     #saver-logo { max-width: 120px; max-height: 36px; border-radius: 4px; background: #000; }
     #saver-backgrounds { justify-content: flex-start; gap: 12px; }
     .background { position: relative; flex: none !important; }
@@ -194,6 +197,8 @@
       .row { flex-wrap: wrap; }
       .row:has(> .value) { flex-wrap: nowrap; }
       .row:has(> .value) > :first-child { flex-basis: 90px; }
+      .row:has(> .value.bad) { flex-wrap: wrap; }
+      .row > .value.bad { flex-basis: 100%; text-align: left; }
       .row > .control { flex: 1 1 100%; justify-content: flex-start; }
     }
     @media (pointer: coarse) {
@@ -417,6 +422,19 @@
       </div>
     </div>
     <p class="note" data-why="quit" hidden></p>
+    <h3>Update</h3>
+    <div class="group">
+      <div class="row"><span>Installed version</span><span class="value" id="upd-installed">—</span></div>
+      <div class="row"><span>Newest version<small id="upd-checked"></small></span><span class="value" id="upd-latest" role="status">—</span></div>
+      <div class="row" id="upd-progress-row" hidden><span id="upd-step"></span><div class="control"><progress id="upd-progress" max="100" aria-label="Progress of the update"></progress></div></div>
+      <div class="actions">
+        <button class="btn" id="upd-check" onclick="checkUpdate()" disabled>Check for updates</button>
+        <a id="upd-notes" target="_blank" rel="noopener" hidden>What is new</a>
+        <button class="btn btn-primary end" id="upd-install" onclick="installUpdate()" hidden>Update</button>
+      </div>
+    </div>
+    <p class="note" id="upd-note" role="status" hidden></p>
+    <p class="note" id="upd-manual" hidden><a id="upd-download" target="_blank" rel="noopener">Download it by hand</a></p>
   </section>
 
   <section data-page="commands" hidden>
@@ -662,11 +680,63 @@
     parts.push(new Uint8Array(1024))
     return new File(parts, `${top}.tar`)
   }
+  const UPDATE_BUSY = ['checking', 'downloading', 'installing']
+
+  /** Only links to https: the addresses come from outside */
+  const webAddress = (url) => /^https:\/\//.test(url || '') ? url : ''
+
+  /**
+   * What the group Update shows. u: the last answer of /api/update, or null. local: 'checking' or 'starting' while
+   * what this page asked for is on its way. lost: for how many milliseconds the device has not answered, or null.
+   * progress: null without a bar, -1 for a bar without a number.
+   */
+  function updateView (u, local = '', lost = null) {
+    const view = { installed: '—', latest: '—', isBad: false, checked: '', step: '', progress: null, canCheck: false, install: '', canInstall: false, note: '', notes: '', download: '' }
+    if (!u) return view
+    const isBusy = !!local || UPDATE_BUSY.includes(u.state)
+    const isInstalling = local === 'starting' || u.state === 'downloading' || u.state === 'installing'
+    const newer = u.available && u.latest ? u.latest : ''
+    const blocked = typeof u.can_install === 'string' ? u.can_install : ''
+    const when = u.checked_at ? new Date(u.checked_at) : null
+    view.installed = u.version
+    view.checked = when && !isNaN(when) ? 'Checked ' + when.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : ''
+    if (u.state === 'checking' || local === 'checking') view.latest = 'Checking…'
+    else if (u.error && !isInstalling) [view.latest, view.isBad] = [u.error, true]
+    else if (newer) view.latest = `Version ${newer} is available`
+    else view.latest = u.latest || u.state === 'done' ? 'Up to date' : 'Not checked yet'
+    const target = u.latest ? `version ${u.latest}` : 'the new version'
+    if (isInstalling) {
+      view.progress = -1
+      if (lost != null) view.step = 'Restarting…'
+      else if (local === 'starting') view.step = 'Starting the update…'
+      else {
+        const percent = Number.isFinite(u.progress) ? Math.min(Math.max(Math.round(u.progress), 0), 100) : null
+        view.step = (u.state === 'downloading' ? `Downloading ${target}…` : `Installing ${target}…`) + (percent == null ? '' : ` ${percent} %`)
+        if (percent != null) view.progress = percent
+      }
+    }
+    view.canCheck = !isBusy && lost == null
+    if (newer || blocked) view.install = newer ? `Update to ${newer}` : 'Update'
+    view.canInstall = !!newer && !blocked && !isBusy && lost == null
+    if (isInstalling) {
+      view.note = lost > 300000 ? 'No answer for some minutes. Look at the screen of the device. This page keeps asking.'
+        : u.needs_confirmation || 'The screen goes dark for a moment. This page waits and then loads itself again.'
+    } else if (u.state === 'done' && u.updated_from) view.note = `Updated from ${u.updated_from} to ${u.version}`
+    else if (blocked) view.note = blocked
+    if (u.latest) view.notes = webAddress(u.notes_url)
+    if (blocked && !isInstalling) view.download = webAddress(u.download_url)
+    return view
+  }
+
+  /** Whether opening the System page asks for the newest version: not over the result of an update */
+  function isCheckDue (u, now) {
+    return u.state === 'idle' && !(now - Date.parse(u.checked_at) < 3600000)
+  }
   // ── End of the part without the page ──
 
   // ── API helpers ────────────────────────────────────────────────────────
   /** wait: give up after that many milliseconds, so that one lost answer does not end the polling */
-  async function api (method, path, body, wait) {
+  async function api (method, path, body, wait, hasErrorField) {
     const options = { method, headers: { 'X-AVAkiOSC': '1' } }
     if (body !== undefined) {
       options.headers['Content-Type'] = 'application/json'
@@ -685,7 +755,7 @@
     } catch {
       throw new Error('No connection to the device')
     } finally { clearTimeout(timer) }
-    if (!r.ok || data.error) throw new Error(data.error || `HTTP ${r.status}`)
+    if (!r.ok || (data.error && !hasErrorField)) throw new Error(data.error || `HTTP ${r.status}`)
     return data
   }
 
@@ -707,6 +777,7 @@
     }
     toggleMenu(false)
     $('view').scrollTop = 0
+    if (current.dataset.page === 'system') openUpdate()
     for (const box of current.querySelectorAll('.log-box')) box.scrollTop = box.scrollHeight // is forgotten while hidden
   }
 
@@ -798,6 +869,9 @@
     $('sys-version').textContent = s.version || '—'
     $('sys-platform').textContent = PLATFORMS[s.platform] || s.platform || '—'
     $('sys-browser').textContent = s.browser || '—'
+    // An update that was started elsewhere: the group finds out whether this page has to be loaded again
+    if (!pageVersion) pageVersion = s.version
+    else if (s.version && s.version !== pageVersion) loadUpdate()
 
     setChecked('hide_cursor', s.hide_cursor)
     setChecked('disable_touch', s.disable_touch)
@@ -813,7 +887,7 @@
     $('watchdog-text').textContent = 'Starts AVAkiOSC or the browser again when it hangs. After a crash they always start again' + (s.restarts ? `. Restarts so far: ${s.restarts}` : '')
     $('hardware-video-text').textContent = 'Smooth H.264 up to 1080p60, with less load. The page is loaded again' +
       (!hasDecoder || !s.hardware_video || !s.active || s.hardware_video_active ? ''
-        : s.has_video_helper === false ? '. Not in use now, because a file is missing: run setup-avakiosc.sh --update once more'
+        : s.has_video_helper === false ? '. Not in use now, because a file is missing: run get-avakiosc.sh --update once more'
           : '. Not in use now, because the browser crashed with it. Off and on tries it again')
     $('mdns-state').textContent = s.mdns ? 'Shown to OSC apps that search the network (mDNS)'
       : 'The network does not see it: ' + (s.platform === 'kiosk' ? 'avahi-daemon is not installed or not running' : 'announcing it (mDNS) does not work here')
@@ -1766,6 +1840,104 @@
     toast('The clock is set')
     refresh()
   }
+
+  // ── Update ─────────────────────────────────────────────────────────────
+  let update = null       // the last answer of /api/update
+  let updateLocal = ''    // 'checking' or 'starting', see updateView
+  let updateLostAt = 0    // since when there is no answer
+  let updateStart = null  // when Update was pressed, and what was shown then
+  let updateAskedAt = 0
+  let pageVersion = ''    // of the program that this page came from
+
+  const askUpdate = (method, path, wait) => api(method, path, undefined, wait, true)
+
+  const loadUpdate = once(async () => {
+    updateAskedAt = Date.now()
+    let answer
+    try { answer = await askUpdate('GET', '/api/update', 5000) } catch { /* the program restarts: ask again, say nothing */ }
+    showUpdate(answer)
+  })
+
+  function showUpdate (answer) {
+    if (!answer || !answer.version || !answer.state) {
+      updateLostAt = updateLostAt || Date.now()
+      return renderUpdate()
+    }
+    updateLostAt = 0
+    update = answer
+    // The new program may already answer while it is still being checked, and go back afterwards
+    if (pageVersion && answer.version !== pageVersion && !UPDATE_BUSY.includes(answer.state)) return location.reload()
+    pageVersion = pageVersion || answer.version
+    // The work may show only a moment after Update was pressed
+    if (updateLocal === 'starting' && updateStart && (UPDATE_BUSY.includes(answer.state) ||
+        (answer.state === 'failed' && answer.error !== updateStart.error) || Date.now() - updateStart.at > 15000)) updateLocal = ''
+    renderUpdate()
+  }
+
+  function renderUpdate () {
+    const view = updateView(update, updateLocal, updateLostAt ? Date.now() - updateLostAt : null)
+    for (const key of ['installed', 'latest', 'checked', 'step', 'note']) {
+      const el = $('upd-' + key)
+      if (el.textContent !== view[key]) el.textContent = view[key]
+    }
+    $('upd-latest').classList.toggle('bad', view.isBad)
+    $('upd-progress-row').hidden = view.progress == null
+    if (view.progress >= 0 && view.progress != null) $('upd-progress').value = view.progress
+    else $('upd-progress').removeAttribute('value')
+    $('upd-check').disabled = !view.canCheck
+    $('upd-install').hidden = !view.install
+    $('upd-install').textContent = view.install
+    $('upd-install').disabled = !view.canInstall
+    $('upd-note').hidden = !view.note
+    $('upd-notes').hidden = !view.notes
+    if (view.notes) $('upd-notes').href = view.notes
+    $('upd-manual').hidden = !view.download
+    if (view.download) $('upd-download').href = view.download
+  }
+
+  /** The only time that the internet is asked: with the button, and when the System page is opened. */
+  async function checkUpdate (isByItself) {
+    updateLocal = 'checking'
+    renderUpdate()
+    try {
+      const answer = await askUpdate('POST', '/api/update/check', 25000)
+      updateLocal = ''
+      showUpdate(answer)
+    } catch (e) {
+      updateLocal = ''
+      renderUpdate()
+      if (!isByItself) fail(e.message)
+    }
+  }
+
+  async function openUpdate () {
+    await loadUpdate()
+    if (update && !updateLostAt && !updateLocal && isCheckDue(update, Date.now())) checkUpdate(true)
+  }
+
+  async function installUpdate () {
+    const { latest: version, needs_confirmation: asks, error } = update
+    const question = [`Update AVAkiOSC to version ${version}?`, 'The screen goes dark for a moment. Settings and apps stay.', asks]
+    if (!confirm(question.filter(Boolean).join('\n\n'))) return
+    updateLocal = 'starting'
+    updateStart = null
+    renderUpdate()
+    try {
+      await api('POST', '/api/update/install', { version }, 30000)
+    } catch (e) {
+      updateLocal = ''
+      fail(e.message)
+      return loadUpdate()
+    }
+    updateStart = { at: Date.now(), error }
+  }
+
+  /** Every second while an update runs, also through the restart. Otherwise now and then on the System page. */
+  setInterval(() => {
+    if (document.hidden || loadUpdate.isBusy()) return
+    const isFollowing = updateLocal === 'starting' || UPDATE_BUSY.includes(update && update.state)
+    if (isFollowing || (location.hash === '#system' && Date.now() - updateAskedAt >= 5000)) loadUpdate()
+  }, 1000)
 
   // ── Init ───────────────────────────────────────────────────────────────
   /** Not while the page is in the background, and not again before the last answer. */
