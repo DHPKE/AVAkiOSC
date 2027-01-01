@@ -5,9 +5,16 @@ import io, json, os, shutil, subprocess, sys, tempfile, unittest, zipfile
 from unittest import mock
 
 BASE = tempfile.mkdtemp()
-os.environ.update(AVAKIOSC_BASE=BASE, XDG_RUNTIME_DIR=tempfile.mkdtemp())
+CONFIG = os.path.join(BASE, 'config.yaml')
+os.environ.update(AVAKIOSC_BASE=BASE, AVAKIOSC_CONFIG=CONFIG, XDG_RUNTIME_DIR=tempfile.mkdtemp())
+with open(CONFIG, 'w') as f:
+    f.write('start_url: http://website/\nweb_user: a\nweb_pass: b\n')
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'app'))
 import nodeapps
+try:
+    import webadmin
+except ImportError:   # needs Flask and python-osc
+    webadmin = None
 
 nodeapps.NODE_BIN = os.path.dirname(shutil.which('node'))
 
@@ -67,6 +74,46 @@ class Apps(unittest.TestCase):
         self.assertEqual(self.did(), ['stop house', 'enable house', 'restart house'])
         nodeapps.apply_enabled(False)
         self.assertEqual(self.did(), [])
+
+    @unittest.skipUnless(webadmin, 'needs Flask')
+    def test_load_at_start_can_be_switched_off(self):
+        self.install(name='house')
+        self.install(dict(PROJECT, **{'project.json': json.dumps({'title': 'Bar', 'server': {'port': 3901}, 'rooms': ['1']})}), 'bar')
+        restarts = []
+        patch = mock.patch.object(webadmin, 'restart_avakiosc_service', lambda: restarts.append(1))
+        patch.start()
+        self.addCleanup(patch.stop)
+        client = webadmin.app.test_client()
+
+        def call(method, path, body=None):
+            answer = client.open('/api/' + path, method=method, json=body, auth=('a', 'b'), headers={'X-AVAkiOSC': '1'})
+            self.assertEqual(answer.status_code, 200, answer.text)
+            return answer.json
+
+        def state():
+            found = call('GET', 'apps')
+            return found['home'], [a['name'] for a in found['apps'] if a['autostart']]
+
+        for name in ('house', 'bar'):   # an app that only runs in the background stays as it is
+            call('POST', f'apps/{name}/autostart', {'enabled': name == 'bar'})
+        self.assertEqual(state(), (None, ['bar']))
+        call('POST', 'apps/house/home', {'enabled': True, 'page': '/1'})
+        self.assertEqual((state(), len(restarts)), (('house', ['bar', 'house']), 1))
+        self.did()
+        call('POST', 'apps/bar/home', {'enabled': False})   # was not on
+        self.assertEqual((state(), self.did()), (('house', ['bar', 'house']), []))
+        call('POST', 'apps/house/home', {'enabled': False})
+        self.assertEqual((state(), self.did()), ((None, ['bar']), ['disable house']))
+        self.assertEqual(len(restarts), 1)   # the screen stays as it is
+        self.assertEqual(nodeapps.home_url(webadmin.read_config()), 'http://website/')
+        call('POST', 'apps/house/home', {'page': '/1'})
+        call('POST', 'apps/bar/home', {'page': '/1'})   # takes its place
+        self.assertEqual(state(), ('bar', ['bar']))
+        call('POST', 'config', {'start_mode': 'website', 'start_url': 'http://localhost:3901/1'})   # its page as an address
+        self.assertEqual(state(), (None, ['bar']))
+        call('POST', 'apps/bar/home', {'page': '/1'})
+        call('POST', 'config', {'start_mode': 'website', 'start_url': 'http://website/'})
+        self.assertEqual(state(), (None, []))
 
     def test_the_switch_is_for_other_apps(self):
         files = {'index.js': '', 'package.json': '{"name": "demo"}', 'node_modules/a/index.js': ''}

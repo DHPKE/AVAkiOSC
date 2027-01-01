@@ -83,6 +83,7 @@
     .btn-danger { color: var(--red-text); }
     .btn-danger:hover { background: var(--red); color: white; }
     .btn:disabled { background: var(--fill-secondary); color: var(--label-secondary); opacity: .7; }
+    .btn[aria-pressed=true] { background: var(--green); color: black; }
     .icon-button { place-items: center; width: 30px; height: 28px; flex: none; border-radius: 7px; color: var(--label-secondary); }
     .icon-button:hover { background: var(--fill-secondary); color: var(--label); }
     .end { margin-left: auto; }
@@ -591,14 +592,12 @@
 
   // ── What loads at the start ────────────────────────────────────────────
   let startApp = ''      // the saved choice, which may be an app that was deleted
-  let savedMode = ''
   let startPageOf = null // the app that the page field belongs to
 
   const getStartMode = () => document.querySelector('[name=start-mode]:checked').value
 
   function loadStart (c) {
     startApp = c.start_app || ''
-    savedMode = c.start_mode
     startPageOf = null
     $('cfg-start-url').value = c.start_url || ''
     document.querySelector(`[name=start-mode][value=${c.start_mode === 'app' ? 'app' : 'website'}]`).checked = true
@@ -978,6 +977,21 @@
     }
   }
 
+  /** The app that loads at the start */
+  const isHome = (a) => appsState.home === a.name
+
+  /** Green while it is on. An app that lost its page can still be switched off. */
+  function startButton (a, isReady, page) {
+    const isOn = isHome(a) && (page === undefined || pageOf(a) === page)
+    return `<button class="btn" aria-pressed="${isOn}" ${isOn || isReady ? '' : 'disabled'} onclick="${esc(`loadAtStart('${a.name}', ${!isOn}, ${JSON.stringify(page)})`)}">Load at start</button>`
+  }
+
+  async function loadAtStart (name, enabled, page) {
+    if (await appsCall('POST', `/${name}/home`, { enabled, page }, enabled ? 'Loads at the start now' : 'No longer starts by itself. The website loads at the start')) loadSettings()
+  }
+
+  const autostartSwitch = (a) => `<label class="actions muted end" ${isHome(a) ? 'title="Always on for what loads at the start"' : ''}>Start with AVAkiOSC <input type="checkbox" role="switch" class="switch" ${a.autostart || isHome(a) ? 'checked' : ''} ${isHome(a) ? 'disabled' : ''} onchange="appsCall('POST', '/${a.name}/autostart', { enabled: this.checked })"></label>`
+
   function appHead (a) {
     const [text, look] = a.status === 'installing' ? ['installing…', 'warn'] : a.status === 'failed' ? ['not installed', 'bad'] : APP_STATES[a.state]
     const isOn = a.state !== 'inactive'
@@ -995,10 +1009,10 @@
         ${act('show', 'Show on kiosk', ready && !!a.url, 'btn-primary')}
         ${a.status === 'failed' ? act('retry', 'Try again') : isOn ? act('stop', 'Stop') : act('start', 'Start')}
         ${act('restart', 'Restart', ready && isOn)}
-        ${act('home', 'Load at start', ready && !!a.url)}
+        ${startButton(a, ready && !!a.url)}
         <button class="btn" onclick="togglePanel('${a.name}', 'data')">Data</button>
         <button class="btn" onclick="togglePanel('${a.name}', 'log')">Log</button>
-        <label class="actions muted end">Start with AVAkiOSC <input type="checkbox" role="switch" class="switch" ${a.autostart ? 'checked' : ''} onchange="appsCall('POST', '/${a.name}/autostart', { enabled: this.checked })"></label>
+        ${autostartSwitch(a)}
         <button class="btn btn-danger" onclick="deleteApp('${a.name}')">Delete…</button>
       </div>`
   }
@@ -1011,28 +1025,27 @@
     const isReady = a.status !== 'failed' && !!a.url
     const button = (code, label, on = true, look = '') => `<button class="btn ${look}" ${on ? '' : 'disabled'} onclick="${esc(code)}">${label}</button>`
     const act = (action, label, on) => button(`appAction('${a.name}', '${action}')`, label, on)
-    const isStart = (page) => savedMode === 'app' && startApp === a.name && pageOf(a) === page
     const row = (page, name, note) => `<div class="row"><span>${esc(name)}${note ? `<small>${esc(note)}</small>` : ''}</span><span class="control">
         ${button(`showRoom('${a.name}', ${JSON.stringify(page)})`, 'Show on kiosk', isReady, 'btn-primary')}
-        ${isStart(page) ? '<span class="pill ok">loads at start</span>' : button(`showRoom('${a.name}', ${JSON.stringify(page)}, true)`, 'Load at start', isReady)}</span></div>`
+        ${startButton(a, isReady, page)}</span></div>`
+    const pages = rooms.map(r => ['/' + encodeURIComponent(r.id), r.title === r.id ? 'Room ' + r.id : r.title])
+    if (rooms.length > 1) pages.push(['/', 'List of rooms', 'To choose a room on the screen'])
+    // Another page may have been entered under Startup. It needs a button too, to switch it off
+    if (isHome(a) && !pages.some(([page]) => page === pageOf(a))) pages.push([pageOf(a), 'Page ' + pageOf(a)])
     return `<div class="app-head"><strong>${esc(title || a.name)}</strong><span class="pill ${look}">${text}</span></div>
       ${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}
       <div class="row"><span>Q-SYS Core</span><span class="value">${esc(core || (isOn ? 'connecting…' : '—'))}</span></div>
-      ${rooms.map(r => row('/' + encodeURIComponent(r.id), r.title === r.id ? 'Room ' + r.id : r.title)).join('')}
-      ${rooms.length > 1 ? row('/', 'List of rooms', 'To choose a room on the screen') : ''}
+      ${pages.map(page => row(...page)).join('')}
       <div class="actions">
         ${button(`togglePanel('${a.name}', 'data')`, 'Connection')}
         ${button(`togglePanel('${a.name}', 'log')`, 'Log')}
         ${a.status === 'failed' ? act('retry', 'Try again') : isOn ? act('stop', 'Stop') + act('restart', 'Restart', isReady) : act('start', 'Start')}
-        <label class="actions muted end">Start with AVAkiOSC <input type="checkbox" role="switch" class="switch" ${a.autostart ? 'checked' : ''} onchange="appsCall('POST', '/${a.name}/autostart', { enabled: this.checked })"></label>
+        ${autostartSwitch(a)}
         <button class="btn btn-danger" onclick="deleteApp('${a.name}')">Delete…</button>
       </div>`
   }
 
-  async function showRoom (name, page, isStart) {
-    if (await appsCall('POST', `/${name}/${isStart ? 'home' : 'show'}`, { page }, isStart ? 'Loads at the start now' : 'Shown on the kiosk') && isStart) await loadSettings()
-    loadApps()
-  }
+  const showRoom = (name, page) => appsCall('POST', `/${name}/show`, { page }, 'Shown on the kiosk')
 
   function importProject () {
     const file = $('room-file').files[0]
@@ -1045,8 +1058,8 @@
   }
 
   async function appAction (name, action) {
-    const done = { show: 'shown on the kiosk', home: 'loads at the start now', stop: 'stopped', start: 'started', restart: 'restarted', retry: 'is being installed' }
-    if (await appsCall('POST', `/${name}/${action}`, {}, `${name} ${done[action]}`) && action === 'home') loadSettings()
+    const done = { show: 'shown on the kiosk', stop: 'stopped', start: 'started', restart: 'restarted', retry: 'is being installed' }
+    await appsCall('POST', `/${name}/${action}`, {}, `${name} ${done[action]}`)
   }
 
   async function deleteApp (name) {

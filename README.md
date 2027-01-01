@@ -174,7 +174,9 @@ AVAkiOSC runs your own apps on the kiosk and shows their pages, on macOS, Window
 
 1. Open the web admin panel and switch on **Run apps** on the **Apps** page. It is off at first.
 2. Choose a file or a folder, or paste flows from the clipboard, and press **Upload**.
-3. Press **Show on kiosk** to show it now, or **Load at start** to show it after every start. The same choice is on the **Startup** page: **Load at start: Website / App**.
+3. Press **Show on kiosk** to show it now. **Load at start** is green while the app starts with AVAkiOSC and loads first. Press it again to switch that off: the app no longer starts by itself, and the website loads at the next start. The same choice is on the **Startup** page: **Load at start: Website / App**.
+
+An app that only has to run in the background starts by itself while **Start with AVAkiOSC** is on (**Autostart** on the Linux kiosk).
 
 | Upload | What happens |
 |---|---|
@@ -210,7 +212,7 @@ AVAkiOSC runs projects of Roomwire Studio, the tool for user interfaces of rooms
 1. In Roomwire Studio, download the package for the web server.
 2. Open the **Roomwire** page of the web admin and import the `.zip` as it is. On a Linux kiosk without Node.js, the page first offers to download it.
 3. Under **Connection**, enter the IP address of the Core and save. The page then shows whether the Core and every room are connected.
-4. Press **Show on kiosk** or **Load at start** next to a room.
+4. Press **Show on kiosk** or **Load at start** next to a room. **Load at start** is green while it is on, and pressing it again switches it off. For panels that open the rooms from this kiosk while it shows something else, switch on **Start with AVAkiOSC** (**Autostart** on the Linux kiosk).
 
 **Stop** ends a project until the next start of the device. To keep it off, also switch off **Autostart** (desktop app: **Start with AVAkiOSC**) in its row.
 

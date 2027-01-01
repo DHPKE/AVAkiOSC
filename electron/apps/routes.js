@@ -40,7 +40,8 @@ async function saveUpload (req, file) {
 
 /**
  * @param {import('./manager.js').AppManager} manager
- * @param {{ setEnabled: (on: boolean) => void, show: (url: string) => void, setHome: (name: string, page?: string) => void }} kiosk
+ * @param {{ setEnabled: (on: boolean) => void, show: (url: string) => void, getHomeApp: () => string,
+ *   setHome: (name: string, page?: string) => void, clearHome: (name: string) => void }} kiosk
  * @returns {(req, res, url: URL) => Promise<void>}
  */
 function createAppRoutes (manager, kiosk) {
@@ -61,13 +62,13 @@ function createAppRoutes (manager, kiosk) {
     inputs: (name, body) => manager.setInputs(name, body.inputs),
     page: (name, body) => manager.setPage(name, body.page),
     show: (name, body) => kiosk.show(getUrl(name, body.page)),
-    home: (name, body) => getUrl(name, body.page) && kiosk.setHome(name, body.page)
+    home: (name, body) => body.enabled === false ? kiosk.clearHome(name) : getUrl(name, body.page) && kiosk.setHome(name, body.page)
   }
 
   async function handle (req, url) {
     const [name, action] = url.pathname.split('/').slice(3).map(decodeURIComponent)
     if (req.method === 'GET') {
-      if (!name) return { enabled: manager.isEnabled(), runtime: manager.runtimeInfo(), apps: manager.list() }
+      if (!name) return { enabled: manager.isEnabled(), runtime: manager.runtimeInfo(), home: kiosk.getHomeApp(), apps: manager.list() }
       if (action === 'log') return { log: manager.getLog(name) }
       if (action === 'data') return manager.getData(name)
       return null
