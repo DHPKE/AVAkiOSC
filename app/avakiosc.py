@@ -999,6 +999,126 @@ def limit_memory():
         restart_browser()
 
 
+# ── Monitor ───────────────────────────────────────────────────────────────────
+# X keeps running without a monitor, but nothing there sets the picture up again when one is connected
+# later. Cage does, without the rotation. WPE has the screen for itself.
+MONITOR_STATES = '/sys/class/drm/card*-*/status'
+MONITOR_SETTLE = 3    # seconds without a change: a TV that is switched on reports itself more than once
+MONITOR_TRIES = 12    # one every 5 s, X may still be starting
+MONITOR_SETS = 3      # of these may set the mode, it lets the screen go dark for a moment
+TOUCH_DELAYS = (0, 5, 15)   # the touch input of a monitor is a USB device of its own, and can come later
+
+
+def connected_monitors():
+    """Outputs with a monitor, as the kernel knows them. Unlike "xrandr --query" this does not ask the monitor."""
+    connected = set()
+    for path in glob.glob(MONITOR_STATES):
+        try:
+            with open(path) as f:
+                if f.read().strip() == 'connected':
+                    connected.add(os.path.basename(os.path.dirname(path)))
+        except OSError:
+            pass   # unplugged just now
+    return connected
+
+
+def saved_rotation():
+    """From the file: the WebAdmin turns the screen without a restart of this service"""
+    try:
+        with open(config_path()) as f:
+            rotation = (yaml.safe_load(f) or {}).get('screen_rotation')
+    except (OSError, AttributeError, yaml.YAMLError):
+        rotation = state['config'].get('screen_rotation')
+    return rotation if rotation in nodeapps.TOUCH_MATRIX else 'normal'
+
+
+def picture_options(listing, rotation):
+    """What xrandr has to do for a picture, from what "xrandr --query" prints: [] when there is one
+    already, None when there is no monitor it could be done for"""
+    outputs = []
+    for line in listing.splitlines():
+        m = re.match(r'(\S+) (connected|disconnected)\b(?: primary)?( \d+x\d+\+\d+\+\d+)?', line)
+        if m:
+            outputs.append({'name': m[1], 'connected': m[2] == 'connected', 'on': bool(m[3]), 'modes': 0, 'fits': False})
+        elif line.startswith('   ') and outputs:
+            outputs[-1]['modes'] += 1
+            outputs[-1]['fits'] |= '*' in line
+    if any(o['connected'] and o['on'] and o['fits'] for o in outputs):
+        return []
+    monitor = next((o for o in outputs if o['connected'] and o['modes']), None)
+    if not monitor:
+        return None
+    options = [part for o in outputs if o['on'] and not o['connected'] for part in ('--output', o['name'], '--off')]
+    # "on" with a mode that the monitor does not have: it is of the one before
+    return options + ['--output', monitor['name'], '--preferred' if monitor['on'] else '--auto', '--rotate', rotation]
+
+
+def restore_picture():
+    """After a monitor was connected: sets its mode if X did not. Never touches a screen that has a picture."""
+    sets = 0
+    for attempt in range(MONITOR_TRIES):
+        if attempt:
+            time.sleep(5)
+        if not state['running'] or not connected_monitors():
+            return False
+        try:
+            options = picture_options(subprocess.check_output(['xrandr', '--query'], text=True, timeout=10, stderr=subprocess.DEVNULL), saved_rotation())
+            if options == []:
+                return True
+            if options and sets < MONITOR_SETS:
+                sets += 1
+                if sets == MONITOR_SETS and '--rotate' in options:
+                    options = options[:-2]   # a picture that is not turned is better than none
+                logger.info(f"Monitor without a picture: xrandr {' '.join(options)}")
+                done = subprocess.run(['xrandr', *options], timeout=10, text=True, stderr=subprocess.PIPE)   # the next look tells if it worked
+                if done.returncode:
+                    logger.warning(f"Monitor: {done.stderr.strip() or done.returncode}")
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.warning(f"Monitor: {e}")
+    logger.error('Monitor connected, but it cannot be given a picture')
+    return False
+
+
+def monitor_connected():
+    if on_wayland():
+        if saved_rotation() != 'normal':
+            apply_wayland_rotation()
+        return
+    if restore_picture() and saved_rotation() != 'normal':
+        for delay in TOUCH_DELAYS:
+            time.sleep(delay)
+            nodeapps.apply_touch_rotation(saved_rotation())
+
+
+def watch_monitors(known):
+    """One look. Returns what is connected, for the next one; None when that is not known."""
+    now = connected_monitors()
+    if now == known:
+        return now
+    time.sleep(MONITOR_SETTLE)
+    if connected_monitors() != now:
+        return None   # still changing, and the picture may be gone by now: look again
+    if now - (known or set()):
+        monitor_connected()
+    return now
+
+
+def init_monitor_thread():
+    if browser_engine() == 'wpe':
+        return
+
+    def loop():
+        known = connected_monitors() if on_wayland() else None   # X may have started without a monitor
+        while state['running']:
+            try:
+                known = watch_monitors(known)
+            except Exception as e:
+                logger.error(f"Monitor check: {e}")
+            time.sleep(1)
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
 # ── Always on top ─────────────────────────────────────────────────────────────
 
 def x_property(name, *window):
@@ -1882,6 +2002,7 @@ def main():
     keep_trying('UDP', init_udp_protocol)
     init_screensaver_thread()
     init_browser_monitor_thread()
+    init_monitor_thread()
     init_scheduler_thread()
     
     signal.signal(signal.SIGTERM, handle_signal)

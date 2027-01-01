@@ -173,6 +173,38 @@ def has_video_decoder():
     return False
 
 
+# Coordinate Transformation Matrix per rotation, so touch input stays aligned with the rotated display.
+TOUCH_MATRIX = {
+    'normal':   ('1', '0', '0', '0', '1', '0', '0', '0', '1'),
+    'left':     ('0', '-1', '1', '1', '0', '0', '0', '0', '1'),
+    'right':    ('0', '1', '0', '-1', '0', '1', '0', '0', '1'),
+    'inverted': ('-1', '0', '1', '0', '-1', '1', '0', '0', '1'),
+}
+
+
+def get_touch_device_ids():
+    ids = []
+    try:
+        out = subprocess.check_output(['xinput', 'list'], text=True, timeout=3)
+        for line in out.splitlines():
+            if 'slave  pointer' in line and 'XTEST' not in line and 'touch' in line.lower():
+                m = re.search(r'id=(\d+)', line)
+                if m:
+                    ids.append(m.group(1))
+    except Exception:
+        pass
+    return ids
+
+
+def apply_touch_rotation(rotation):
+    matrix = TOUCH_MATRIX.get(rotation, TOUCH_MATRIX['normal'])
+    for dev_id in get_touch_device_ids():
+        subprocess.run(
+            ['xinput', 'set-prop', dev_id, 'Coordinate Transformation Matrix', *matrix],
+            check=False, timeout=3
+        )
+
+
 def screensaver_backgrounds():
     """Names of the uploaded pictures, the oldest first"""
     try:
