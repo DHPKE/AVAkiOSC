@@ -160,8 +160,8 @@ class Manifest(Case):
 
     def test_shipped_address_and_keys(self):
         shipped = load()
-        self.assertEqual(shipped.MANIFEST_URL, 'https://github.com/DHPKE/AvaScanPorts/releases/download/updates/avakiosc.json')
-        self.assertEqual(shipped.URL_PREFIX, 'https://github.com/DHPKE/AvaScanPorts/releases/download/')
+        self.assertEqual(shipped.MANIFEST_URL, 'https://github.com/DHPKE/AVAkiOSC/releases/latest/download/avakiosc.json')
+        self.assertEqual(shipped.URL_PREFIX, 'https://github.com/DHPKE/AVAkiOSC/releases/download/')
         self.assertEqual(len(shipped.PUBLIC_KEYS), 2)
         with open(TOOL) as f:
             source = f.read()

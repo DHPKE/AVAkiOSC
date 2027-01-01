@@ -10,7 +10,7 @@ const path = require('path')
 const zlib = require('zlib')
 const { spawnSync } = require('child_process')
 
-const REPO = 'DHPKE/AvaScanPorts'
+const REPO = 'DHPKE/AVAkiOSC'
 const PAGE = `https://github.com/${REPO}/releases`
 const ROOT = path.join(__dirname, '..')
 const MANIFEST_LIMIT = 1024 * 1024
@@ -181,22 +181,20 @@ function fill (template, values) {
 
 const quote = (file) => `"${file.replace(/\\/g, '/')}"`
 
-function commands (out, version, names) {
-  const tag = `avakiosc-v${version}`
+function commands (out, version, names, commit) {
+  const tag = `v${version}`
   const repo = `--repo ${REPO}`
   const file = (name) => quote(path.join(out, name))
   return [
-    '# 1. The packages',
-    `gh release create ${tag} ${repo} --prerelease --latest=false --title "AVAkiOSC ${version}" --notes-file ${file('notes-version.md')} ${[...names, 'get-avakiosc.sh', 'SHA256SUMS'].map(file).join(' ')}`,
-    '# 2. The release "updates": make it once, if "gh release view" says that there is none',
-    `gh release view updates ${repo}`,
-    `gh release create updates ${repo} --prerelease --latest=false --title "Updates" --notes-file ${file('notes-updates.md')}`,
-    `gh release edit updates ${repo} --prerelease --notes-file ${file('notes-updates.md')}`,
-    `gh release upload updates ${repo} --clobber ${file('get-avakiosc.sh')}`,
-    '# 3. Last, because from now on every device is offered this version',
-    `gh release upload updates ${repo} --clobber ${file('avakiosc.json')}`,
-    '# 4. This must still print r and a number (the web edition of AvaScan)',
-    `gh api repos/${REPO}/releases/latest --jq .tag_name`
+    '# 1. The branch of this commit has to be on GitHub. Not main yet: kiosks of 0.2.5 and older read it',
+    `gh api repos/${REPO}/commits/${commit} --jq .sha`,
+    '# 2. Everything in one draft, which nobody sees',
+    `gh release create ${tag} ${repo} --draft --target ${commit} --title "AVAkiOSC ${version}" --notes-file ${file('notes.md')} ${[...names, 'get-avakiosc.sh', 'SHA256SUMS', 'avakiosc.json'].map(file).join(' ')}`,
+    `gh release view ${tag} ${repo} --json assets --jq ".assets[].name"`,
+    '# 3. From now on every device is offered this version',
+    `gh release edit ${tag} ${repo} --draft=false --latest`,
+    '# 4. Right after it',
+    `git push origin ${commit}:main`
   ].join('\n')
 }
 
@@ -225,7 +223,7 @@ function makeRelease ({ root = ROOT, dist, out = path.join(dist, 'release'), key
   fs.writeFileSync(path.join(out, kioskName), makeKioskPackage(root, version))
   packages.push({ key: 'kiosk', name: kioskName })
 
-  const url = (name) => `${base}avakiosc-v${version}/${name}`
+  const url = (name) => `${base}v${version}/${name}`
   const files = {}
   const sums = []
   for (const { key, name } of packages) {
@@ -246,27 +244,27 @@ function makeRelease ({ root = ROOT, dist, out = path.join(dist, 'release'), key
   fs.writeFileSync(path.join(out, 'get-avakiosc.sh'), script, { mode: 0o755 })
   sums.push(`${sha256(script)}  get-avakiosc.sh\n`)
 
-  const payload = { app: 'avakiosc', version, date: date.toISOString().slice(0, 10), notes_url: `${PAGE}/tag/avakiosc-v${version}`, files }
+  const payload = { app: 'avakiosc', version, date: date.toISOString().slice(0, 10), notes_url: `${PAGE}/tag/v${version}`, files }
   const manifest = signManifest(payload, privateKey)
   if (manifest.length > MANIFEST_LIMIT) throw new Error('avakiosc.json is larger than the programs accept')
   fs.writeFileSync(path.join(out, 'avakiosc.json'), manifest)
   verifyManifest(fs.readFileSync(path.join(out, 'avakiosc.json'), 'utf8'), keys)
 
   fs.writeFileSync(path.join(out, 'SHA256SUMS'), sums.sort((a, b) => a.slice(66).localeCompare(b.slice(66))).join(''))
-  fs.writeFileSync(path.join(out, 'notes-version.md'), intro)
-  fs.writeFileSync(path.join(out, 'notes-updates.md'), [
-    `The newest AVAkiOSC is ${version}. Installed programs get it with the button "Update" on their System page.`,
+  fs.writeFileSync(path.join(out, 'notes.md'), [
+    intro,
+    'Installed programs from 0.3.1 on get it with the button "Update" on their System page.',
     '',
-    ...packages.map((p) => `- [${p.name}](${url(p.name)})`),
+    `A new Linux kiosk, or one of version 0.2.5 or older: download [get-avakiosc.sh](${PAGE}/latest/download/get-avakiosc.sh) and run \`sudo bash get-avakiosc.sh\` (to update: \`sudo bash get-avakiosc.sh --update\`).`,
     '',
-    `A new Linux kiosk, or one of version 0.2.5 or older: download [get-avakiosc.sh](${base}updates/get-avakiosc.sh) and run \`sudo bash get-avakiosc.sh\` (to update: \`--update\`).`,
-    ''
+    ...(files['mac-arm64'] || files['mac-x64'] ? [] : [`There is no new package for macOS yet: [0.2.4](${PAGE}/tag/v0.2.4) stays the newest one for it.`, ''])
   ].join('\n'))
 
   const missing = PACKAGES.map(([k]) => k).filter((k) => k && !files[k])
   if (missing.length) log(`WARNING: no package for ${missing.join(', ')}. Devices of these kinds are told that there is none`)
   log(`AVAkiOSC ${version} is ready in ${out}\n`)
-  const text = commands(out, version, packages.map((p) => p.name))
+  const commit = git(root, 'rev-parse', 'HEAD').toString().trim()
+  const text = commands(out, version, packages.map((p) => p.name), commit)
   log(text)
   return { out, payload, commands: text }
 }

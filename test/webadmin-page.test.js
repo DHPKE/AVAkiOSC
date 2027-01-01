@@ -149,9 +149,9 @@ describe('web admin: words and values', () => {
 })
 
 describe('web admin: the group Update', () => {
-  const releases = 'https://github.com/DHPKE/AvaScanPorts/releases/tag/'
-  const u = (more) => ({ version: '0.3.1', latest: '0.3.1', available: false, notes_url: releases + 'avakiosc-v0.3.1', download_url: releases + 'updates', checked_at: '2027-01-02T10:00:00Z', state: 'idle', progress: null, error: null, updated_from: null, can_install: true, needs_confirmation: null, ...more })
-  const newer = (more) => u({ latest: '0.3.2', available: true, notes_url: releases + 'avakiosc-v0.3.2', ...more })
+  const releases = 'https://github.com/DHPKE/AVAkiOSC/releases/'
+  const u = (more) => ({ version: '0.3.1', latest: '0.3.1', available: false, notes_url: releases + 'tag/v0.3.1', download_url: releases + 'latest', checked_at: '2027-01-02T10:00:00Z', state: 'idle', progress: null, error: null, updated_from: null, can_install: true, needs_confirmation: null, ...more })
+  const newer = (more) => u({ latest: '0.3.2', available: true, notes_url: releases + 'tag/v0.3.2', ...more })
   const view = (...args) => page.updateView(...args)
 
   test('before the device has answered', () => {
@@ -163,7 +163,7 @@ describe('web admin: the group Update', () => {
     const same = view(u())
     assert.deepEqual([same.installed, same.latest, same.canCheck, same.install, same.note], ['0.3.1', 'Up to date', true, '', ''])
     assert.match(same.checked, /^Checked .*2027/)
-    assert.equal(same.notes, releases + 'avakiosc-v0.3.1')
+    assert.equal(same.notes, releases + 'tag/v0.3.1')
     const more = view(newer())
     assert.deepEqual([more.latest, more.install, more.canInstall, more.note, more.download], ['Version 0.3.2 is available', 'Update to 0.3.2', true, '', ''])
     const never = view(u({ latest: null, notes_url: null, checked_at: null }))
@@ -215,7 +215,7 @@ describe('web admin: the group Update', () => {
   test('where it is not possible: the button is off, with the sentence and the page to download from', () => {
     const why = 'Only an installed AVAkiOSC can update itself'
     const v = view(newer({ can_install: why }))
-    assert.deepEqual([v.install, v.canInstall, v.note, v.download], ['Update to 0.3.2', false, why, releases + 'updates'])
+    assert.deepEqual([v.install, v.canInstall, v.note, v.download], ['Update to 0.3.2', false, why, releases + 'latest'])
     const none = view(u({ can_install: why }))
     assert.deepEqual([none.latest, none.install, none.canInstall, none.note], ['Up to date', 'Update', false, why])
     const missing = 'There is no package of 0.3.2 for this device yet'

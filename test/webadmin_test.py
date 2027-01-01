@@ -543,7 +543,7 @@ class Update(Case):
         answer = self.call('GET', '/api/update')
         self.assertEqual(answer, {
             'version': nodeapps.VERSION, 'latest': None, 'available': False, 'notes_url': None,
-            'download_url': 'https://github.com/DHPKE/AvaScanPorts/releases/tag/updates', 'checked_at': None,
+            'download_url': 'https://github.com/DHPKE/AVAkiOSC/releases/latest', 'checked_at': None,
             'state': 'idle', 'progress': None, 'error': None, 'updated_from': None, 'can_install': True,
             'needs_confirmation': None})
 

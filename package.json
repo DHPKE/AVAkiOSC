@@ -6,7 +6,7 @@
     "name": "DHPKE",
     "email": "dhpke@users.noreply.github.com"
   },
-  "homepage": "https://github.com/DHPKE/AvaScanPorts",
+  "homepage": "https://github.com/DHPKE/AVAkiOSC",
   "main": "electron/main.js",
   "scripts": {
     "start": "electron .",

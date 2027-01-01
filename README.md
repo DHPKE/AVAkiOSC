@@ -41,7 +41,7 @@ AVAkiOSC also shows content without another web server or player:
 
 ### Download a release
 
-Go to the [download page](https://github.com/DHPKE/AvaScanPorts/releases/tag/updates) and take the file for your platform:
+Go to the [download page](https://github.com/DHPKE/AVAkiOSC/releases/latest) and take the file for your platform:
 
 | Platform | File |
 |---|---|
@@ -55,7 +55,7 @@ macOS 13 (Ventura) or newer is required. A release may come without the `.dmg` f
 
 These files are the desktop app. The Linux kiosk is installed with a script: see [Linux kiosk machine setup](#linux-kiosk-machine-setup).
 
-The source code and the builds are private. The finished files are published in [DHPKE/AvaScanPorts](https://github.com/DHPKE/AvaScanPorts/releases/tag/updates).
+The last version with files for macOS is [0.2.4](https://github.com/DHPKE/AVAkiOSC/releases/tag/v0.2.4), as long as a newer release has none.
 
 ### Run in development mode (no kiosk)
 
@@ -92,7 +92,7 @@ Where the button cannot work, it is switched off and says why. Then update by ha
 
 ### From 0.2.5 or older: once by hand
 
-Those versions have no Update button. Take the new files from the [download page](https://github.com/DHPKE/AvaScanPorts/releases/tag/updates). Settings, apps and screensaver pictures stay. The steps for each kind of device are in [INSTALL.md](INSTALL.md#updating).
+Those versions have no Update button. Take the new files from the [download page](https://github.com/DHPKE/AVAkiOSC/releases/latest). Settings, apps and screensaver pictures stay. The steps for each kind of device are in [INSTALL.md](INSTALL.md#updating).
 
 ### What the update contacts
 
@@ -643,19 +643,19 @@ Version 0.3.1 has an **Update** button on every kind of device (see [Updating](#
 - The old version keeps running while an update installs. A crashing app is started again after 2 seconds, then after longer pauses.
 - The Linux kiosk needs free space for two versions of an app while it updates.
 
-**Linux kiosk:** the settings of a damaged `config.yaml` are taken from a copy, and deleted login or browser lines are filled in from it. How to update: [INSTALL.md](INSTALL.md#updating).
+**Linux kiosk:** when the browser does not start any more, the screen session and then the device are started again, and a device whose kernel stopped restarts by itself ([details](INSTALL.md#when-the-device-hangs)). The settings of a damaged `config.yaml` are taken from a copy, and deleted login or browser lines are filled in from it. How to update: [INSTALL.md](INSTALL.md#updating).
 
 ---
 
 ## Building from source
 
-The source is in the private repository `DHPKE/AvaScan`, folder `avakiosc`: you need access to it. How a version is released: [docs/RELEASE.md](docs/RELEASE.md).
+How a version is released: [docs/RELEASE.md](docs/RELEASE.md).
 
 **Prerequisites:** Node.js 22+, npm
 
 ```bash
-git clone -b avakiosc https://github.com/DHPKE/AvaScan.git
-cd AvaScan/avakiosc
+git clone https://github.com/DHPKE/AVAkiOSC.git
+cd AVAkiOSC
 npm install
 
 # Development (windowed, F12 = DevTools)
@@ -721,10 +721,10 @@ Same as desktop — all commands listed in the [OSC reference](#osc-command-refe
 For a dedicated Debian/Ubuntu kiosk machine that boots straight into the browser, use the installer (it installs Chromium and the Python service). [INSTALL.md](INSTALL.md#3-dedicated-debianubuntu-kiosk-machine-python-installer) has the full instructions.
 
 ```bash
-wget -O get-avakiosc.sh https://github.com/DHPKE/AvaScanPorts/releases/download/updates/get-avakiosc.sh &&
+wget -O get-avakiosc.sh https://github.com/DHPKE/AVAkiOSC/releases/latest/download/get-avakiosc.sh &&
 sudo bash get-avakiosc.sh
 ```
 
 The Debian kiosk can also host **Node.js apps and Node-RED flows** and show them in the kiosk browser: upload them on the *Apps* page of the WebAdmin, and AVAkiOSC installs and runs them. Node.js and npm are installed by the setup script. See [INSTALL.md › Node.js apps](INSTALL.md#nodejs-apps).
 
-On a Linux computer with a desktop, install the `.deb` from the [download page](https://github.com/DHPKE/AvaScanPorts/releases/tag/updates) instead: see [INSTALL.md](INSTALL.md#1-macos--windows--ubuntu-desktop-electron-app) for how to start it at the login.
+On a Linux computer with a desktop, install the `.deb` from the [download page](https://github.com/DHPKE/AVAkiOSC/releases/latest) instead: see [INSTALL.md](INSTALL.md#1-macos--windows--ubuntu-desktop-electron-app) for how to start it at the login.

@@ -41,7 +41,7 @@ NTP_TOOL = '/usr/local/sbin/avakiosc-ntp'
 NETWORK_TOOL = '/usr/local/sbin/avakiosc-network'
 UPDATE_TOOL = '/usr/local/sbin/avakiosc-update'
 UPDATE_RECORD = '/var/lib/avakiosc-install'   # the helper needs the install record; only its existence can be seen
-UPDATE_PAGE = 'https://github.com/DHPKE/AvaScanPorts/releases/tag/updates'   # for people
+UPDATE_PAGE = 'https://github.com/DHPKE/AVAkiOSC/releases/latest'   # for people
 # from setup-avakiosc.sh, for avahi-daemon; the service user may write into them
 MDNS_FILES = {'osc': '/etc/avahi/services/avakiosc-osc.service', 'http': '/etc/avahi/services/avakiosc-admin.service'}
 CONFIG_FILE = os.environ.get('AVAKIOSC_CONFIG', '/etc/avakiosc/config.yaml')

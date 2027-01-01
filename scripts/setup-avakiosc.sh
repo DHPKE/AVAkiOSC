@@ -348,6 +348,7 @@ source_folder() {  # $1 = this script
 }
 REPO_RAW="${AVK_REPO_RAW:-$(source_folder "${BASH_SOURCE[0]}" || true)}"
 UPDATE_TOOL=/usr/local/sbin/avakiosc-update
+GET_SCRIPT=https://github.com/DHPKE/AVAkiOSC/releases/latest/download/get-avakiosc.sh
 UNIT_SRC="packaging/systemd"
 INSTALLER_SRC="scripts/setup-avakiosc.sh"
 # nodeapps.py first: an older avakiosc.py starts with a newer one, not the other way round (power cut in an update)
@@ -644,6 +645,7 @@ setup_user() {
   fetch "${UNIT_SRC}/avakiosc-update-resume.service" "$dir/avakiosc-update-resume.service"
   setup_root_actions "$dir/network-tool.py"
   setup_update "$dir/update-tool.py" "$dir/avakiosc-update-resume.service"
+  setup_recovery
   rm -rf "$dir"
 }
 
@@ -657,7 +659,8 @@ setup_update() {
   systemctl enable avakiosc-update-resume.service >/dev/null 2>&1 || echo "WARNING: avakiosc-update-resume.service is not enabled" >&2
 }
 
-# The only ones the kiosk user may take: restart the services, set the clock and the IP settings, start an update.
+# The only ones the kiosk user may take: restart the services, set the clock and the IP settings, start an update,
+# and what setup_recovery installs.
 # Also run by --update. $1 = the downloaded network-tool.py: its copy belongs to root, unlike those in /opt/avakiosc
 setup_root_actions() {
   put /usr/local/sbin/avakiosc-network 0755 root:root < "$1"
@@ -687,9 +690,82 @@ exec systemctl restart systemd-timesyncd.service
 NTP
   track /etc/systemd/timesyncd.conf.d/zz-avakiosc-webadmin.conf
   put "/etc/sudoers.d/${KIOSK_USER}-limited" 0440 root:root <<SUDO
-${KIOSK_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart avakiosc.service, /usr/bin/systemctl restart avakiosc-webadmin.service, /bin/systemctl restart avakiosc.service, /bin/systemctl restart avakiosc-webadmin.service, /usr/local/sbin/avakiosc-ntp, /usr/local/sbin/avakiosc-network, /usr/local/sbin/avakiosc-update start
+${KIOSK_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart avakiosc.service, /usr/bin/systemctl restart avakiosc-webadmin.service, /bin/systemctl restart avakiosc.service, /bin/systemctl restart avakiosc-webadmin.service, /usr/local/sbin/avakiosc-ntp, /usr/local/sbin/avakiosc-network, /usr/local/sbin/avakiosc-update start, /usr/local/sbin/avakiosc-recover screen, /usr/local/sbin/avakiosc-recover reboot, /usr/local/sbin/avakiosc-recover done
 SUDO
   visudo -cf "/etc/sudoers.d/${KIOSK_USER}-limited" >/dev/null
+}
+
+# The helper for a browser that does not start any more, and what brings back a device that froze. Also run by --update.
+setup_recovery() {
+  put /usr/local/sbin/avakiosc-recover 0755 root:root <<'RECOVER'
+#!/bin/sh
+# From AVAkiOSC: what it does as root, through sudo, when the browser does not start any more.
+#   avakiosc-recover screen   starts the screen session (X or Cage) again
+#   avakiosc-recover reboot   restarts the device: at most once in 6 hours, and twice until the browser runs again
+#   avakiosc-recover done     the browser runs again
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+STATE_DIR=/var/lib/avakiosc-install
+NOTE=$STATE_DIR/recovery-reboot   # when the last one was, and how many there were without a browser since
+PAUSE=21600
+MOST=2
+refuse() { echo "$*" >&2; exit 1; }
+locked() {  # a lock of the kind that apt uses, which flock does not see
+  inode=$(stat -c %i "$1" 2>/dev/null) && grep -q ":$inode " /proc/locks
+}
+last=0 count=0
+if [ -f "$NOTE" ]; then read -r last count < "$NOTE"; fi
+case "$last" in ''|*[!0-9]*) last=0 ;; esac
+case "$count" in ''|*[!0-9]*) count=0 ;; esac
+note() { { echo "$1 $2" > "$NOTE" && sync "$NOTE"; } 2>/dev/null; }   # TIME COUNT
+if [ "$1" = done ]; then
+  [ "$count" -eq 0 ] || note "$last" 0
+  exit
+fi
+if [ -e "$STATE_DIR/update/lock" ] && ! flock -n "$STATE_DIR/update/lock" true; then
+  refuse "Not during an update of AVAkiOSC"
+fi
+case "$1" in
+  screen)
+    exec systemctl --no-block restart getty@tty1.service ;;
+  reboot)
+    if locked /var/lib/dpkg/lock-frontend || locked /var/lib/dpkg/lock; then refuse "Not while packages are being installed"; fi
+    read -r up _ < /proc/uptime
+    [ "${up%%.*}" -ge 600 ] || refuse "The device has only just started"
+    [ "$count" -lt "$MOST" ] || refuse "The device was restarted $count times because of this, and that did not help"
+    now=$(date +%s)
+    # a note from the future: a board without a clock started with an old time. Then the time since its start counts
+    since=$((now - last))
+    if [ "$since" -lt 0 ]; then since=${up%%.*}; fi
+    [ "$since" -ge "$PAUSE" ] || refuse "The device was restarted because of this less than 6 hours ago"
+    # without the note there is no limit, so no restart either
+    note "$now" $((count + 1)) || refuse "The restart cannot be noted in $STATE_DIR"
+    exec systemctl --no-block reboot ;;
+  *) refuse "Usage: avakiosc-recover screen | reboot | done" ;;
+esac
+RECOVER
+
+  # Kernels that give up after a hang stand still for ever by default
+  local now ours=/etc/sysctl.d/zz-avakiosc.conf
+  now="$(cat "${AVK_PROC:-/proc}/sys/kernel/panic" 2>/dev/null || true)"
+  if [ "$now" = 0 ] || [ -f "$ours" ]; then
+    put "$ours" 0644 <<'PANIC'
+# From AVAkiOSC: restart the device 10 seconds after its kernel has stopped
+kernel.panic = 10
+PANIC
+    sysctl -q -p "$ours" >/dev/null 2>&1 || echo "NOTE: $ours counts from the next start on" >&2
+  fi
+  # A small board has a watchdog of its own, which restarts it when nothing runs any more. Only when nobody uses it yet
+  ours=/etc/systemd/system.conf.d/zz-avakiosc.conf
+  if [ -e "${AVK_PROC:-/proc}/device-tree/model" ] && [ -e "${AVK_DEV:-/dev}/watchdog0" ] \
+    && { [ -f "$ours" ] || [ "$(systemctl show -p RuntimeWatchdogUSec --value 2>/dev/null)" = 0 ]; }; then
+    put "$ours" 0644 <<'WATCHDOG'
+# From AVAkiOSC: the built-in watchdog restarts the board when systemd does not run any more
+[Manager]
+RuntimeWatchdogSec=1min
+RebootWatchdogSec=2min
+WATCHDOG
+  fi
+  systemctl daemon-reload
 }
 
 setup_mdns() {  # the kiosk by its name (name.local), and its OSC port for apps that search the network; also run by --update
@@ -1274,18 +1350,25 @@ lock_update() {
 
 # This script on its own (the copy kept for --uninstall): the newest published package does the update
 update_with_newest() {
-  local dir root rc=0
-  if [ ! -x "$UPDATE_TOOL" ]; then
-    echo "ERROR: the files of AVAkiOSC are not beside this script. Update with get-avakiosc.sh: sudo bash get-avakiosc.sh --update" >&2
-    return 1
-  fi
+  local dir root rc=0 yes=""
+  if [ "${ASSUME_YES:-no}" = yes ]; then yes=--yes; fi
   dir="$(mktemp -d)"
+  if [ ! -x "$UPDATE_TOOL" ]; then   # the first update from 0.2.5 or older
+    if ! wget -q --no-hsts --tries=3 --timeout=60 -O "$dir/get-avakiosc.sh" "$GET_SCRIPT" || [ ! -s "$dir/get-avakiosc.sh" ]; then
+      rm -rf "$dir"
+      echo "ERROR: the download failed (is there a network?). Nothing was changed." >&2
+      return 1
+    fi
+    bash "$dir/get-avakiosc.sh" --update $yes || rc=$?
+    rm -rf "$dir"
+    return "$rc"
+  fi
   if ! root="$("$UPDATE_TOOL" fetch "$dir")"; then
     rm -rf "$dir"
     echo "ERROR: nothing was changed." >&2
     return 1
   fi
-  bash "$root/scripts/setup-avakiosc.sh" --update || rc=$?
+  bash "$root/scripts/setup-avakiosc.sh" --update $yes || rc=$?
   rm -rf "$dir"
   return "$rc"
 }
@@ -1346,6 +1429,7 @@ do_update() {
   fi
   setup_root_actions "$tmp/network-tool.py"
   setup_update "$tmp/update-tool.py" "$tmp/avakiosc-update-resume.service"
+  setup_recovery
   rm -rf "$tmp"
   setup_mdns
   setup_console

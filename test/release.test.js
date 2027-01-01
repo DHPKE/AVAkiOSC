@@ -15,7 +15,8 @@ const KEYS = [
   'MCowBQYDK2VwAyEALc9EOjIQdXWMUCeFcvnfhh99q/C8xiMt8TGde83EXL8=',
   'MCowBQYDK2VwAyEADEnmrGjv2Zs7Xo48h2j5NkAeOewAHl4eSWcfqI9JYvI='
 ]
-const DOWNLOADS = 'https://github.com/DHPKE/AvaScanPorts/releases/download/'
+const DOWNLOADS = 'https://github.com/DHPKE/AVAkiOSC/releases/download/'
+const MANIFEST = 'https://github.com/DHPKE/AVAkiOSC/releases/latest/download/avakiosc.json'
 const { version } = require('../package.json')
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex')
 
@@ -46,7 +47,7 @@ before(() => {
   dist = path.join(temp, 'dist')
   keyFile = path.join(temp, 'key.pem')
   write(keyFile, pair.privateKey.export({ type: 'pkcs8', format: 'pem' }))
-  // As in the real repository, AVAkiOSC is a folder and another program lies around it
+  // In a folder of a larger repository, which has to work too: only files of AVAkiOSC may get into the package
   fs.cpSync(ROOT, path.join(repo, 'avakiosc'), {
     recursive: true,
     filter: (source) => !['node_modules', 'dist', '.git', '__pycache__'].includes(path.basename(source))
@@ -117,10 +118,10 @@ describe('release: what it makes', () => {
     assert.equal(manifest.app, 'avakiosc')
     assert.equal(manifest.version, version)
     assert.match(manifest.date, /^\d{4}-\d\d-\d\d$/)
-    assert.equal(manifest.notes_url, `https://github.com/DHPKE/AvaScanPorts/releases/tag/avakiosc-v${version}`)
+    assert.equal(manifest.notes_url, `https://github.com/DHPKE/AVAkiOSC/releases/tag/v${version}`)
     assert.deepEqual(Object.keys(manifest.files).sort(), ['appimage-arm64', 'appimage-x64', 'deb-arm64', 'deb-x64', 'kiosk', 'mac-arm64', 'mac-x64', 'win-x64'])
     for (const file of Object.values(manifest.files)) {
-      assert.equal(file.url, `${DOWNLOADS}avakiosc-v${version}/${file.name}`)
+      assert.equal(file.url, `${DOWNLOADS}v${version}/${file.name}`)
       const data = fs.readFileSync(out(file.name))
       assert.equal(file.size, data.length)
       assert.equal(file.sha256, sha256(data))
@@ -164,14 +165,29 @@ describe('release: what it makes', () => {
     assert.ok(files.get(`${top}video/video-decoder.so`).data.equals(fs.readFileSync(path.join(ROOT, 'video/video-decoder.so'))))
   })
 
-  test('commands that publish the manifest last and never make a release "latest"', () => {
-    const lines = made.commands.split('\n').filter((line) => line.startsWith('gh '))
-    assert.match(lines[0], /get-avakiosc\.sh" .*SHA256SUMS"$/) // every file that SHA256SUMS names
-    for (const line of lines.filter((l) => l.startsWith('gh release create'))) assert.match(line, /--prerelease --latest=false/)
-    for (const line of lines.filter((l) => /^gh release/.test(l))) assert.match(line, /--repo DHPKE\/AvaScanPorts/)
-    const uploads = lines.filter((line) => line.startsWith('gh release upload'))
-    assert.match(uploads.at(-1), /avakiosc\.json"$/)
-    assert.match(lines.at(-1), /releases\/latest/)
+  test('commands that make one draft with every file, publish it, and only then touch main', () => {
+    const lines = made.commands.split('\n').filter((line) => !line.startsWith('#'))
+    const commit = git('rev-parse', 'HEAD').toString().trim()
+    const at = (pattern) => lines.findIndex((line) => pattern.test(line))
+    const create = lines[at(/^gh release create /)]
+    assert.match(create, new RegExp(`create v${version.replace(/\./g, '\\.')} .*--draft --target ${commit} `))
+    for (const name of [...Object.values(made.payload.files).map((f) => f.name), 'get-avakiosc.sh', 'SHA256SUMS', 'avakiosc.json']) {
+      assert.ok(create.includes(`/${name}"`), name)
+    }
+    assert.ok(at(/^gh release create/) < at(/--draft=false --latest$/) && at(/--draft=false/) < at(/^git push/))
+    assert.equal(lines.at(-1), `git push origin ${commit}:main`)
+    for (const line of lines.filter((l) => /^gh release/.test(l))) assert.match(line, /--repo DHPKE\/AVAkiOSC( |$)/)
+  })
+
+  test('notes that say how to get it, and where macOS stays without a package', () => {
+    const notes = () => fs.readFileSync(out('notes.md'), 'utf8')
+    assert.match(notes(), /releases\/latest\/download\/get-avakiosc\.sh/)
+    assert.doesNotMatch(notes(), /macOS/)
+    fakeDist(NAMES.filter((name) => !name.includes('mac')))
+    release.makeRelease(options())
+    assert.match(notes(), /macOS.*0\.2\.4/)
+    fakeDist(NAMES)
+    made = release.makeRelease(options())
   })
 })
 
@@ -228,7 +244,7 @@ describe('release: the keys and the address in the code', () => {
     test(`${file}: no other key, and the address of the manifest`, () => {
       const text = read(file)
       assert.deepEqual(keysIn(text), [...KEYS].sort())
-      assert.ok(new RegExp(`^(const )?${name} = '${DOWNLOADS}updates/avakiosc\\.json'`, 'm').test(text))
+      assert.ok(text.split('\n').some((line) => line.replace('const ', '') === `${name} = '${MANIFEST}'`))
     })
   }
 })

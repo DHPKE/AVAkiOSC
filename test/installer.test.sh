@@ -211,9 +211,74 @@ is "marked as unpacked, for its Update button" "$(ls "$T/app/resources/update")"
   setup_root_actions "$T/tool"
 )
 is "sudo: start, and no other arguments" "$(grep -o '/usr/local/sbin/avakiosc-update[^,]*' "$T/sudoers")" "/usr/local/sbin/avakiosc-update start"
+is "sudo: what recovery needs" "$(grep -o '/usr/local/sbin/avakiosc-recover[^,]*' "$T/sudoers" | tr '\n' ' ')" "/usr/local/sbin/avakiosc-recover screen /usr/local/sbin/avakiosc-recover reboot /usr/local/sbin/avakiosc-recover done "
 
-# Where the files come from: never the old repository
-is "no address of the old repository" "$(grep -l 'DHPKE/AVAkiOSC' scripts/* Debian-installer/*.sh || true)" ""
+# The helper for a browser that does not start, with stand-ins: nothing here restarts this computer
+mkdir -p "$T/rec1/bin" "$T/rec1/state/update"
+recovery() {  # $1 = kernel.panic now, $2 = systemd's watchdog now, $3 = the board, if it is one; prints the files and their settings
+  rm -rf "$T/rec1/proc" "$T/rec1/out"; mkdir -p "$T/rec1/proc/sys/kernel" "$T/rec1/proc/device-tree" "$T/rec1/out"
+  echo "$1" > "$T/rec1/proc/sys/kernel/panic"; touch "$T/rec1/watchdog0"
+  if [ -n "${3:-}" ]; then echo "$3" > "$T/rec1/proc/device-tree/model"; fi
+  (
+    # shellcheck source=/dev/null
+    source scripts/setup-avakiosc.sh
+    AVK_PROC="$T/rec1/proc" AVK_DEV="$T/rec1"
+    put() { cat > "$T/rec1/out/$(echo "$1" | tr / _)"; }
+    sysctl() { :; }
+    eval "systemctl() { [ \"\$1\" != show ] || echo '$2'; }"
+    setup_recovery
+  )
+  grep -h '^[A-Za-z].*=' "$T"/rec1/out/_etc_* 2>/dev/null | tr -d ' ' | tr '\n' ' ' || true
+}
+is "a board that nobody restarts: both" "$(recovery 0 0 'Tinker Board')" "kernel.panic=10 RuntimeWatchdogSec=1min RebootWatchdogSec=2min "
+is "a Raspberry Pi has its watchdog already" "$(recovery 0 1min 'Raspberry Pi 4')" "kernel.panic=10 "
+is "a PC: only the kernel" "$(recovery 0 0)" "kernel.panic=10 "
+is "a setting of somebody's own stays" "$(recovery 30 1min 'Board')" ""
+recovery 0 0 >/dev/null
+sed "s|^STATE_DIR=.*|STATE_DIR=$T/rec1/state|; s|^PATH=.*|PATH=$T/rec1/bin:\$PATH|; s|/proc/uptime|$T/rec1/uptime|; s|/var/lib/dpkg|$T/rec1|g" "$T/rec1/out/_usr_local_sbin_avakiosc-recover" > "$T/rec1/recover"
+printf '#!/bin/sh\necho "systemctl $*"\n' > "$T/rec1/bin/systemctl"; chmod +x "$T/rec1/bin/systemctl"
+recover() { sh "$T/rec1/recover" "$@" 2>&1 || true; }
+NOTE="$T/rec1/state/recovery-reboot"
+echo "9000.5 1.0" > "$T/rec1/uptime"
+is "recover: the screen" "$(recover screen)" "systemctl --no-block restart getty@tty1.service"
+is "recover: nothing else" "$(recover halt)" "Usage: avakiosc-recover screen | reboot | done"
+is "recover: the device, with a note" "$(recover reboot; [ $(($(date +%s) - $(cut -d" " -f1 "$NOTE"))) -lt 60 ] && echo noted)" "systemctl --no-block reboot
+noted"
+is "recover: not twice" "$(recover reboot | grep -c '^systemctl' || true)" 0
+echo $(($(date +%s) - 22000)) > "$NOTE"
+is "recover: again after 6 hours" "$(recover reboot)" "systemctl --no-block reboot"
+is "recover: and the count" "$(cut -d" " -f2 "$NOTE")" 1
+echo "$(($(date +%s) - 22000)) 1" > "$NOTE"
+is "recover: a second time" "$(recover reboot; cut -d" " -f2 "$NOTE")" "systemctl --no-block reboot
+2"
+echo "$(($(date +%s) - 22000)) 2" > "$NOTE"
+is "recover: no third time" "$(recover reboot)" "The device was restarted 2 times because of this, and that did not help"
+is "recover: until the browser runs again" "$(recover done; recover reboot)" "systemctl --no-block reboot"
+is "recover: that does not shorten the pause" "$(recover done; recover reboot | grep -c '^systemctl' || true)" 0
+echo "$(($(date +%s) + 90000)) 1" > "$NOTE"
+is "recover: a note from the future, soon after a start" "$(recover reboot | grep -c '^systemctl' || true)" 0
+echo "22000.5 1.0" > "$T/rec1/uptime"
+is "recover: after 6 hours" "$(recover reboot)" "systemctl --no-block reboot"
+echo "broken" > "$NOTE"
+is "recover: a damaged note" "$(recover reboot)" "systemctl --no-block reboot"
+rm -f "$NOTE"; echo "120.5 1.0" > "$T/rec1/uptime"
+is "recover: not right after a start" "$(recover reboot)" "The device has only just started"
+echo "9000.5 1.0" > "$T/rec1/uptime"
+mkdir "$NOTE"
+is "recover: no restart that cannot be noted" "$(recover reboot | grep -c '^systemctl' || true)" 0
+rmdir "$NOTE"
+touch "$T/rec1/state/update/lock"
+is "recover: a lock that nobody holds" "$(recover screen | grep -c '^systemctl')" 1
+is "recover: not during an update" "$( ( flock -n 8; recover screen; recover reboot ) 8>>"$T/rec1/state/update/lock" | sort -u)" "Not during an update of AVAkiOSC"
+touch "$T/rec1/lock-frontend"
+is "recover: not while apt works" "$("$PY" -c "
+import fcntl, subprocess, sys
+with open(sys.argv[1], 'w') as f:
+    fcntl.lockf(f, fcntl.LOCK_EX)
+    print(subprocess.run(['sh', sys.argv[2], 'reboot'], capture_output=True, text=True).stderr.strip())" "$T/rec1/lock-frontend" "$T/rec1/recover")" "Not while packages are being installed"
+
+# Where the files come from: never single ones from the repository, only published packages
+is "no address of single files" "$(grep -l 'raw.githubusercontent.com/DHPKE' scripts/* Debian-installer/*.sh || true)" ""
 mkdir -p "$T/lone"; cp scripts/setup-avakiosc.sh "$T/lone/"
 lone() { env -u AVK_REPO_RAW bash -c 'source "$1"; echo "[$REPO_RAW]"' sh "$1"; }
 is "a script in its folder takes the files beside it" "$(lone scripts/setup-avakiosc.sh)" "[$(pwd -P)]"
@@ -222,11 +287,18 @@ update_alone() {  # $1 = the update helper
   (
     # shellcheck source=/dev/null
     source "$T/lone/setup-avakiosc.sh"
-    REPO_RAW="" UPDATE_TOOL="$1"
+    REPO_RAW="" UPDATE_TOOL="$1" ASSUME_YES="${2:-no}"
+    wget() {  # stands for the network
+      [ -n "${NET:-}" ] || return 4
+      echo "asked for ${*: -1}"; printf 'echo "get: $*"\n' > "$dir/get-avakiosc.sh"
+    }
     update_with_newest
   ) 2>&1 || true
 }
-is "--update of that copy without the helper" "$(update_alone "$T/none" | grep -c 'get-avakiosc.sh')" 1
+is "--update of that copy without the helper: the newest get-avakiosc.sh" "$(NET=yes update_alone "$T/none")" "asked for https://github.com/DHPKE/AVAkiOSC/releases/latest/download/get-avakiosc.sh
+get: --update"
+is "with --yes too" "$(NET=yes update_alone "$T/none" yes | tail -n 1)" "get: --update --yes"
+is "without a network it says so" "$(update_alone "$T/none" | grep -c 'Nothing was changed')" 1
 mkdir -p "$T/newest/scripts"
 printf 'echo "newest: $*"\n' > "$T/newest/scripts/setup-avakiosc.sh"
 printf '#!/bin/sh\n[ "$1" = fetch ] && echo %s\n' "$T/newest" > "$T/helper"; chmod +x "$T/helper"
@@ -268,7 +340,7 @@ updating() {  # $1 = recorded version, $2 = "yes" for --yes, $3 = AVK_BY_UPDATE
     stage_app() { echo staged; }
     as_kiosk() { :; }; chown() { :; }; put() { cat >/dev/null; }; systemctl() { :; }; tracked() { true; }
     mkdir() { case "$*" in *avakiosc/apps*) ;; *) command mkdir "$@" ;; esac; }
-    unit_for_user() { :; }; save_installer_copy() { :; }; setup_root_actions() { :; }; setup_update() { :; }
+    unit_for_user() { :; }; save_installer_copy() { :; }; setup_root_actions() { :; }; setup_update() { :; }; setup_recovery() { :; }
     setup_mdns() { :; }; setup_console() { :; }; quiet_policies() { :; }; report_version() { :; }
     dpkg() { :; }
     save_package() { echo "package $1"; }

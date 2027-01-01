@@ -7,7 +7,7 @@ AVAkiOSC ships two different ways to run it. Pick the one that matches your mach
 | **Electron app** (`.deb` / `.dmg` / `.exe` / `.AppImage`) | Desktop machines (macOS, Windows, Ubuntu Desktop), Raspberry Pi | Chromium embedded in Electron |
 | **Debian/Ubuntu kiosk installer** (`get-avakiosc.sh`) | Dedicated headless/kiosk box that boots straight into a locked-down browser | Chromium (apt) on X11 or Cage, Google Chrome on X11, or WPE WebKit |
 
-All files are on the [download page](https://github.com/DHPKE/AvaScanPorts/releases/tag/updates). The source code and the builds are private.
+All files are on the [download page](https://github.com/DHPKE/AVAkiOSC/releases/latest). A release may come without files for macOS: then take them from [0.2.4](https://github.com/DHPKE/AVAkiOSC/releases/tag/v0.2.4), the last version that has them.
 
 - [Updating](#updating), also from 0.2.5 or older
 - [Desktop app](#1-macos--windows--ubuntu-desktop-electron-app)
@@ -35,7 +35,7 @@ All files are on the [download page](https://github.com/DHPKE/AvaScanPorts/relea
 Raspberry Pi with the desktop app, as the desktop user:
 
 ```bash
-wget -O get-avakiosc.sh https://github.com/DHPKE/AvaScanPorts/releases/download/updates/get-avakiosc.sh &&
+wget -O get-avakiosc.sh https://github.com/DHPKE/AVAkiOSC/releases/latest/download/get-avakiosc.sh &&
 bash get-avakiosc.sh --pi &&
 sudo reboot
 ```
@@ -45,14 +45,14 @@ The settings stay. If you installed with `--no-slim`, `--no-dsi`, `--no-autostar
 Linux kiosk, over SSH:
 
 ```bash
-wget -O get-avakiosc.sh https://github.com/DHPKE/AvaScanPorts/releases/download/updates/get-avakiosc.sh &&
+wget -O get-avakiosc.sh https://github.com/DHPKE/AVAkiOSC/releases/latest/download/get-avakiosc.sh &&
 sudo bash get-avakiosc.sh --update
 ```
 
 - At the end it says which version is running.
 - It needs the network. If the download fails, it says so and nothing is changed.
 - If the power is cut during the update, run it again.
-- Use this freshly downloaded file. Do **not** use the copy in `/var/lib/avakiosc-install` of a version up to 0.2.5: it downloads from an address that is no longer public.
+- Use this freshly downloaded file. The copy in `/var/lib/avakiosc-install` of a version up to 0.2.5 does not know all files yet: if you use it, run it twice.
 - An update changes no setting, and the X session (`~kiosk/.xinitrc`) stays as the installation wrote it.
 
 From 0.3.1 on the kiosk also keeps the package of the running version: if a version installed with the button does not start, the former one comes back by itself.
@@ -61,7 +61,7 @@ From 0.3.1 on the kiosk also keeps the package of the running version: if a vers
 
 ## 1. macOS / Windows / Ubuntu Desktop (Electron app)
 
-Download the file for your platform from the [download page](https://github.com/DHPKE/AvaScanPorts/releases/tag/updates):
+Download the file for your platform from the [download page](https://github.com/DHPKE/AVAkiOSC/releases/latest):
 
 | Platform | File |
 |---|---|
@@ -121,7 +121,7 @@ Then restart AVAkiOSC. These are the two commands that AVAkiOSC runs. They let e
 Run as the desktop user (not root):
 
 ```bash
-wget -O get-avakiosc.sh https://github.com/DHPKE/AvaScanPorts/releases/download/updates/get-avakiosc.sh &&
+wget -O get-avakiosc.sh https://github.com/DHPKE/AVAkiOSC/releases/latest/download/get-avakiosc.sh &&
 bash get-avakiosc.sh --pi --url https://example.com
 ```
 
@@ -147,7 +147,7 @@ This downloads the arm64 AppImage of the newest version, checks it, installs it 
 The graphics chip of the Pi 4 is too slow to paint a 1080p60 video. Its display can show the picture of the hardware decoder directly, next to the page. `--direct-video` installs the [Python kiosk](#3-dedicated-debianubuntu-kiosk-machine-python-installer) on Cage with a Chromium and a wlroots that can do that, instead of the desktop app:
 
 ```bash
-wget -O get-avakiosc.sh https://github.com/DHPKE/AvaScanPorts/releases/download/updates/get-avakiosc.sh &&
+wget -O get-avakiosc.sh https://github.com/DHPKE/AVAkiOSC/releases/latest/download/get-avakiosc.sh &&
 bash get-avakiosc.sh --pi --direct-video avakiosc-video-rpi4-155.0.8059.79.tar.zst
 ```
 
@@ -169,7 +169,7 @@ For a headless machine that should boot straight into a locked-down Chromium kio
 Run on Debian 12/13 or Ubuntu:
 
 ```bash
-wget -O get-avakiosc.sh https://github.com/DHPKE/AvaScanPorts/releases/download/updates/get-avakiosc.sh &&
+wget -O get-avakiosc.sh https://github.com/DHPKE/AVAkiOSC/releases/latest/download/get-avakiosc.sh &&
 sudo bash get-avakiosc.sh
 ```
 
@@ -227,12 +227,29 @@ Who may send commands: `allowed_ips` limits OSC and UDP text to those addresses 
 
 AVAkiOSC keeps a copy of the last good `/etc/avakiosc/config.yaml` as `config.yaml.last`. A file that is damaged or empty, for example after a power cut, is kept as `config.yaml.bad` and replaced by that copy. `web_user`, `web_pass`, `browser_engine`, `display_server` and `chrome_cmd_template` also come back from the copy when only their lines were deleted: to reset one of these, change its value instead. Your other changes in the file stay. Only a damaged or cut-off file is replaced as a whole. Without a copy, what can still be read is kept, and if the password of the web admin is lost with the file, a random one is written into the new `config.yaml`. A file without `web_user` or `web_pass`, and without a copy that has them, lets nobody in: `admin` / `changeme` is only what the installer writes.
 
+### When the device hangs
+
+With the watchdog on (**System** page), AVAkiOSC goes on step by step when Chromium does not start any more:
+
+1. It starts the browser again. One that runs but does not answer is ended after 3 minutes.
+2. After 3 failed starts, and at least 2 minutes, it starts the screen session (X or Cage) again.
+3. If that does not help either, it restarts the device 10 minutes later: at most once in 6 hours, never during an update, and no more than twice until the browser runs again.
+
+This only happens with a browser command that has already worked on this device. One that never answered, such as Google Chrome with its usual profile, is left alone.
+
+Below that, the installer and every update set up what brings back a device that stopped as a whole:
+
+- **Kernel:** it restarts 10 seconds after it has stopped (`/etc/sysctl.d/zz-avakiosc.conf`). Without this, most systems stay dark until somebody switches them off and on.
+- **Small boards with a built-in watchdog**, such as the Tinker Board: the board also restarts when nothing has run for a minute, without any message of the kernel (`/etc/systemd/system.conf.d/zz-avakiosc.conf`). Settings that are there already stay. A PC does not have this part.
+
+WPE has only this second part. A restart can hide a fault: `uptime` and `journalctl -t sudo` show whether there was one.
+
 ### Small ARM boards: Tinker Board, Raspberry Pi 4 and 5
 
 With `--sbc`, the installer above runs and then everything is removed from the system that a kiosk does not need. Start from a small image without a desktop: Armbian minimal on the Tinker Board, Raspberry Pi OS Lite (64-bit) on a Pi.
 
 ```bash
-wget -O get-avakiosc.sh https://github.com/DHPKE/AvaScanPorts/releases/download/updates/get-avakiosc.sh &&
+wget -O get-avakiosc.sh https://github.com/DHPKE/AVAkiOSC/releases/latest/download/get-avakiosc.sh &&
 sudo bash get-avakiosc.sh --sbc --url https://my-show-page.com --password a-strong-password &&
 sudo reboot
 ```

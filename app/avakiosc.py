@@ -83,6 +83,14 @@ state = {
     'hardware_video': None,       # (version, start) of a browser that was started with the video decoder of the device
     'video_crashes': [],          # when it crashed with that
     'cache_check': 0,
+    'launched': float('-inf'),    # the last start of the browser
+    'tab_answered': False,        # a page of this browser has answered: Chromium itself can do so while its graphics hang
+    'connected_since': None,      # and since then
+    'failed_starts': 0,           # browsers in a row that never answered
+    'failing_since': None,        # the first of them
+    'next_recovery': 0,           # when more is done than starting the browser again
+    'screen_restarted': False,    # that was tried last
+    'start_confirmed': False,     # a browser of this service ran well, and avakiosc-recover knows it
     'memory_restart': float('-inf'),
     'browser_lock': threading.RLock(),   # launch / terminate / crash restart, one at a time
 }
@@ -639,6 +647,7 @@ def _launch_browser(target_url=None):
     logger.info(f"Launching: {[short(part) for part in cmd]}")
     # Output is discarded: an unread PIPE fills up and eventually blocks the browser.
     state['chrome_process'] = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    state['launched'] = time.monotonic()
 
     # Chromium opens its DevTools port only once it is up, which takes well over the old fixed
     # 3 s on slow ARM boards: keep trying, otherwise every OSC/WebAdmin command is ignored.
@@ -771,6 +780,7 @@ def _connect_devtools():
     tabs[0].start()
     try:
         prepare_tab(tabs[0])
+        tab_answered()
     except Exception as e:
         logger.warning(f"Pointer and message box settings: {e}")
     state['chrome_tab'] = tabs[0]
@@ -905,6 +915,97 @@ def launch_wpe(url):
     schedule_auto_reset()
 
 
+# ── Recovery ──────────────────────────────────────────────────────────────────
+# When the browser starts again and again but never answers, a new one does not help: the screen session below
+# it, or the graphics driver, hangs. Then that is started again, and after that the device.
+# Only for a browser command that has worked on this device. One that never did is not repaired by that, and it may
+# show its page all the same: Google Chrome, for example, does not answer with its usual profile.
+RECOVER_TOOL = '/usr/local/sbin/avakiosc-recover'   # root's, with limits of its own; from setup-avakiosc.sh
+WORKED_FILE = os.path.join(nodeapps.BASE_DIR, 'browser-worked.json')
+START_TIMEOUT = 180       # from the start of the browser until it has to answer; longer where it was slow before
+START_STABLE = 2 * 60     # of answering, then it counts as started
+STARTS = 3                # failed ones, before anything else is tried
+SCREEN_AFTER = 2 * 60     # from the first failed start: a browser package may just be being replaced
+RECOVERY_PAUSE = 10 * 60  # between one try and the next
+
+
+def browser_key():
+    return [browser_command(), state['config'].get('debug_port', 9222)]
+
+
+def worked_after():
+    """The most seconds that this browser command took to answer on this device; None if it never has"""
+    try:
+        with open(WORKED_FILE) as f:
+            saved = json.load(f)
+        return float(saved['seconds']) if saved['browser'] == browser_key() else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def tab_answered():
+    """A page of this browser has answered"""
+    if state['tab_answered']:
+        return
+    now = time.monotonic()
+    state['tab_answered'], state['connected_since'] = True, now
+    seconds, before = round(now - max(state['launched'], 0), 1), worked_after()
+    if state['launched'] < 0 or (before is not None and seconds <= before):
+        return
+    try:
+        with open(WORKED_FILE + '.new', 'w') as f:
+            json.dump({'browser': browser_key(), 'seconds': seconds}, f)
+        os.replace(WORKED_FILE + '.new', WORKED_FILE)
+    except OSError as e:
+        logger.error(f"Save {WORKED_FILE}: {e}")
+
+
+def can_recover():
+    """Only with the watchdog on, like every hang. WPE has neither DevTools nor a screen session."""
+    return bool(state['config'].get('watchdog', True)) and browser_engine() != 'wpe' and worked_after() is not None
+
+
+def start_limit():
+    """Seconds that the browser may take to answer"""
+    return max(START_TIMEOUT, 2 * state['config'].get('devtools_wait', 60), min(600, 3 * (worked_after() or 0)))
+
+
+def never_answered():
+    """The browser runs, but is not there although it had its time"""
+    return (not state['was_connected'] and can_recover()
+            and time.monotonic() - state['launched'] > start_limit())
+
+
+def start_failed():
+    """Counts a browser that ended, or is ended, without ever having answered. More than one: see above."""
+    if state['tab_answered'] or not can_recover():
+        return
+    now = time.monotonic()
+    if not state['failing_since']:
+        state['failing_since'], state['next_recovery'] = now, now + SCREEN_AFTER
+    state['failed_starts'] += 1
+    if state['failed_starts'] < STARTS or now < state['next_recovery']:
+        return
+    state['failed_starts'], state['next_recovery'] = 0, now + RECOVERY_PAUSE
+    state['screen_restarted'] = not state['screen_restarted']
+    if state['screen_restarted']:
+        logger.warning("The browser does not start, starting the screen session again")
+        run_as_root(RECOVER_TOOL, 'screen')
+    else:
+        logger.warning("The browser still does not start, asking for a restart of the device")
+        run_as_root(RECOVER_TOOL, 'reboot')
+
+
+def browser_runs_well():
+    """For some time now: what was tried before is forgotten"""
+    if state['start_confirmed'] and not state['failing_since']:
+        return
+    state['failed_starts'], state['failing_since'], state['screen_restarted'] = 0, None, False
+    state['start_confirmed'] = True
+    if os.path.exists(RECOVER_TOOL):
+        run_as_root(RECOVER_TOOL, 'done')
+
+
 def check_browser():
     """Start the browser again when it is gone without having been stopped, and connect to it
     again when the DevTools connection is lost"""
@@ -915,6 +1016,7 @@ def check_browser():
         if proc is None or proc.poll() is not None:
             if proc:
                 logger.warning(f"Browser exited with code {proc.returncode}, starting it again")
+                start_failed()
                 if state['hardware_video'] and time.monotonic() - state['hardware_video'][1] < VIDEO_START_TIME:
                     video_crashed()
                 _terminate_browser()
@@ -922,9 +1024,19 @@ def check_browser():
             else:
                 _launch_browser(restart_url())
         elif browser_engine() != 'wpe' and not state['chrome_tab']:
-            _connect_devtools()
+            try:
+                _connect_devtools()
+            except Exception:
+                if not never_answered():
+                    raise
+                logger.warning(f"The browser does not answer {start_limit():.0f} seconds after its start, starting it again")
+                start_failed()
+                restart_browser()
+                return
             logger.info("Chrome connected")
             schedule_auto_reset()
+        elif state['connected_since'] and time.monotonic() - state['connected_since'] > START_STABLE:
+            browser_runs_well()
 
 
 def can_connect(url):
@@ -1182,12 +1294,14 @@ def restart_hung_page():
                     raise RuntimeError('no connection')
                 state['chrome_tab'].call_method('Runtime.evaluate', _timeout=5, expression='1')
                 state['page_hangs'], state['silent_since'] = 0, None
+                tab_answered()
             except Exception:
                 state['page_hangs'] += 1
         if state['page_hangs'] < PAGE_HANGS:
             return
         state['page_hangs'] = 0
         logger.warning("The page does not respond, starting the browser again")
+        start_failed()
         restart_browser(url_after_crash)
 
 
@@ -1520,7 +1634,7 @@ def _terminate_browser():
     
     _close_tab()
     state['chrome_browser'] = None
-    state['was_connected'] = False
+    state['was_connected'], state['tab_answered'], state['connected_since'] = False, False, None
     state['loading_since'] = state['silent_since'] = None
     
     if state['chrome_process']:

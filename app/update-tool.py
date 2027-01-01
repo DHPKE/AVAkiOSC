@@ -32,8 +32,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
-MANIFEST_URL = 'https://github.com/DHPKE/AvaScanPorts/releases/download/updates/avakiosc.json'
-URL_PREFIX = 'https://github.com/DHPKE/AvaScanPorts/releases/download/'
+MANIFEST_URL = 'https://github.com/DHPKE/AVAkiOSC/releases/latest/download/avakiosc.json'
+URL_PREFIX = 'https://github.com/DHPKE/AVAkiOSC/releases/download/'
 PUBLIC_KEYS = ('MCowBQYDK2VwAyEALc9EOjIQdXWMUCeFcvnfhh99q/C8xiMt8TGde83EXL8=',
                'MCowBQYDK2VwAyEADEnmrGjv2Zs7Xo48h2j5NkAeOewAHl4eSWcfqI9JYvI=')
 

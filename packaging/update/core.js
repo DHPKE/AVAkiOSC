@@ -6,10 +6,10 @@
 const crypto = require('crypto')
 const fs = require('fs')
 
-const ADDRESS = 'https://github.com/DHPKE/AvaScanPorts/releases/download/updates/avakiosc.json'
-const PREFIX = 'https://github.com/DHPKE/AvaScanPorts/releases/download/'
-const DOWNLOAD_PAGE = 'https://github.com/DHPKE/AvaScanPorts/releases/tag/updates'
-const NOTES_PREFIX = 'https://github.com/DHPKE/AvaScanPorts/'
+const ADDRESS = 'https://github.com/DHPKE/AVAkiOSC/releases/latest/download/avakiosc.json'
+const PREFIX = 'https://github.com/DHPKE/AVAkiOSC/releases/download/'
+const DOWNLOAD_PAGE = 'https://github.com/DHPKE/AVAkiOSC/releases/latest'
+const NOTES_PREFIX = 'https://github.com/DHPKE/AVAkiOSC/'
 const PROTOCOL = 'https:'
 const KEYS = [
   'MCowBQYDK2VwAyEALc9EOjIQdXWMUCeFcvnfhh99q/C8xiMt8TGde83EXL8=',

@@ -70,7 +70,7 @@ function publish (version, files = {}, extra = {}) {
     serve(`/download/v${version}/${key}`, content)
     entries[key] = { name: key, url: `${base}download/v${version}/${key}`, size: content.length, sha256: sha256(content) }
   }
-  serve('/updates/avakiosc.json', envelope({ app: 'avakiosc', version, notes_url: `https://github.com/DHPKE/AvaScanPorts/releases/tag/v${version}`, files: entries, ...extra }))
+  serve('/updates/avakiosc.json', envelope({ app: 'avakiosc', version, notes_url: `https://github.com/DHPKE/AVAkiOSC/releases/tag/v${version}`, files: entries, ...extra }))
 }
 
 const newFolder = () => fs.mkdtempSync(path.join(work, 't-'))
@@ -86,7 +86,7 @@ async function until (isDone, what = 'it') {
 describe('what is accepted', () => {
   test('the shipped code has the address, both keys and only https', () => {
     const shipped = require('../packaging/update/core.js')
-    assert.equal(shipped.ADDRESS, 'https://github.com/DHPKE/AvaScanPorts/releases/download/updates/avakiosc.json')
+    assert.equal(shipped.ADDRESS, 'https://github.com/DHPKE/AVAkiOSC/releases/latest/download/avakiosc.json')
     const text = fs.readFileSync(path.join(REPO, 'packaging/update/core.js'), 'utf8')
     assert.match(text, /const PROTOCOL = 'https:'/)
     assert.equal(text.match(/MCowBQYDK2VwAyE[A-Za-z0-9+/=]+/g).length, 2)
@@ -275,7 +275,7 @@ describe('GET, check and install', () => {
     answers.set('/updates/avakiosc.json', (_req, res) => { asked++; res.end() })
     const { updater } = await appImageApp()
     assert.deepEqual(updater.status(), {
-      version: '0.3.1', latest: null, available: false, notes_url: null, download_url: 'https://github.com/DHPKE/AvaScanPorts/releases/tag/updates',
+      version: '0.3.1', latest: null, available: false, notes_url: null, download_url: 'https://github.com/DHPKE/AVAkiOSC/releases/latest',
       checked_at: null, state: 'idle', progress: null, error: null, updated_from: null, can_install: true, needs_confirmation: null
     })
     assert.equal(asked, 0)

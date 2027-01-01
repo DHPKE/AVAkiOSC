@@ -1,7 +1,13 @@
 # Releasing AVAkiOSC
 
-The source stays in the private repository `DHPKE/AvaScan` (folder `avakiosc`). The finished files go to the
-public repository `DHPKE/AvaScanPorts`. Every device gets its updates from there, when somebody presses Update.
+Source and finished files are in the public repository `DHPKE/AVAkiOSC`. Every device gets its updates from its
+newest release (`releases/latest`), when somebody presses Update.
+
+So every release there that is marked as the latest one has to carry `avakiosc.json`, `get-avakiosc.sh` and the
+packages. Without them no device finds an update.
+
+**The branch `main` is live.** A Linux kiosk of 0.2.5 or older that is updated with its own copy of
+`setup-avakiosc.sh` takes single files from it. `main` gets a new version right after its release, never before.
 
 ## The keys
 
@@ -35,18 +41,18 @@ public repository `DHPKE/AvaScanPorts`. Every device gets its updates from there
 
    It writes everything into `FOLDER/release` and prints the commands. It publishes nothing by itself.
    Read its warnings: a kind of device without a package is told that there is no package for it.
-6. Run the printed commands in their order. `avakiosc.json` goes last: from then on the version is offered.
-   If `gh release create avakiosc-v…` says that the release exists, stop and use a higher version. Never
-   replace the packages of a published version.
+6. Run the printed commands in their order. The release is a draft until the third step: from then on the version
+   is offered. If a published release of this version exists already, stop and use a higher version. Never replace
+   the packages of a published version.
 7. Keep `FOLDER/release` of every version.
 
 ## The Linux packages
 
-On Linux, from a fresh copy of the commit on the Linux disk (`REPO` is the clone of `DHPKE/AvaScan`):
+On Linux, from a fresh copy of the commit on the Linux disk (`REPO` is the clone):
 
     umask 022
     mkdir ~/avk-release
-    git -C REPO archive HEAD:avakiosc | tar -x -C ~/avk-release
+    git -C REPO archive HEAD | tar -x -C ~/avk-release
     cd ~/avk-release && npm ci && npx electron-builder --linux --publish never
 
 Then, for both `.deb` files, this must print nothing (links always show all rights and are left out):
@@ -72,26 +78,22 @@ the program folder.
 
 ## After publishing
 
-- `gh api repos/DHPKE/AvaScanPorts/releases/latest --jq .tag_name` must print `r` and a number. The web edition
-  of AvaScan and the Enzo WebUI install from it. All releases of AVAkiOSC are prereleases and never "latest".
-- https://github.com/DHPKE/AvaScanPorts/releases/tag/updates shows the new files, and the links work.
+- https://github.com/DHPKE/AVAkiOSC/releases/latest shows the new version, and the links work.
 - This address gives the same file as `FOLDER/release/avakiosc.json`:
-  https://github.com/DHPKE/AvaScanPorts/releases/download/updates/avakiosc.json
+  https://github.com/DHPKE/AVAkiOSC/releases/latest/download/avakiosc.json
 - On one test device of each kind you have: System page, "Check for updates", "Update". It must come back and
   say which version it was updated from.
 
 ## Taking a bad version back
 
-Putting the former `avakiosc.json` back does **not** downgrade any device: a program only installs a higher
+Making the former release the latest one again does **not** downgrade any device: a program only installs a higher
 version. It only stops more devices from getting the bad one, so do it first:
 
-    gh release upload updates --repo DHPKE/AvaScanPorts --clobber FORMER/get-avakiosc.sh
-    gh release upload updates --repo DHPKE/AvaScanPorts --clobber FORMER/avakiosc.json
-    gh release edit updates --repo DHPKE/AvaScanPorts --notes-file FORMER/notes-updates.md
+    gh release edit vFORMER --repo DHPKE/AVAkiOSC --latest
 
 Then publish a higher version with the fault repaired (or with the former program under a new number). That is
 the only way for devices that already have the bad one.
 
 A kiosk goes back by itself if the new version does not start, and so does an AppImage (on macOS this is not
 tried yet). Windows goes back if the installation is cut off. Any other computer where the new version does not
-start gets the former version by hand, with the installer from its release `avakiosc-v…`.
+start gets the former version by hand, with the installer from its release.
