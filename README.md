@@ -212,6 +212,8 @@ AVAkiOSC runs projects of Roomwire Studio, the tool for user interfaces of rooms
 3. Under **Connection**, enter the IP address of the Core and save. The page then shows whether the Core and every room are connected.
 4. Press **Show on kiosk** or **Load at start** next to a room.
 
+**Stop** ends a project until the next start of the device. To keep it off, also switch off **Autostart** (desktop app: **Start with AVAkiOSC**) in its row.
+
 ### Connection
 
 Everything that stays empty is as in Roomwire Studio, and what you enter has priority. A project without a Core runs as a simulation.

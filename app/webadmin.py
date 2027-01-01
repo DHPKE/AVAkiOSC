@@ -1385,7 +1385,8 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
         ${button(`togglePanel('${a.name}', 'data')`, 'Connection')}
         ${button(`togglePanel('${a.name}', 'log')`, 'Log')}
         ${a.status === 'failed' ? act('reinstall', 'Try again') : isOn ? act('stop', 'Stop') + act('restart', 'Restart', isReady) : act('start', 'Start', isReady)}
-        <button class="btn btn-danger end" onclick="deleteApp('${a.name}')">Delete…</button>
+        <label class="actions muted end">Autostart <input type="checkbox" role="switch" class="switch" ${a.autostart ? 'checked' : ''} onchange="appAction('${a.name}', 'autostart', {enabled: this.checked})"></label>
+        <button class="btn btn-danger" onclick="deleteApp('${a.name}')">Delete…</button>
       </div>`
   }
 
