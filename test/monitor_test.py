@@ -13,6 +13,7 @@ SCREEN = 'Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 4096 x 4096\
 MODES = '   1920x1080     60.00{}+  50.00    59.94\n   1280x720      60.00    50.00\n'
 SIDES = '(normal left inverted right x axis y axis) 480mm x 270mm\n'
 ON = SCREEN + 'HDMI-1 connected primary 1920x1080+0+0 ' + SIDES + MODES.format('*')
+TURNED = ON.replace('1920x1080+0+0 (', '1080x1920+0+0 left (')
 OFF = SCREEN + 'HDMI-1 connected primary ' + SIDES + MODES.format(' ')
 GONE = SCREEN + 'HDMI-1 disconnected primary (normal left inverted right x axis y axis)\n'
 GONE_BUT_ON = SCREEN + 'HDMI-1 disconnected primary 1920x1080+0+0 (normal left inverted right x axis y axis) 0mm x 0mm\n'
@@ -63,13 +64,13 @@ class Monitor(unittest.TestCase):
             f.write(text + '\n')
 
     def test_what_xrandr_has_to_do(self):
-        for listing, options in ((ON, []), (GONE, None), (GONE_BUT_ON, None), (NO_MODES, None), ('', None),
+        for listing, options in ((GONE, None), (GONE_BUT_ON, None), (NO_MODES, None), ('', None),
                                  (OFF, '--output HDMI-1 --auto --rotate left'),
                                  (OTHER_MONITOR, '--output HDMI-1 --preferred --rotate left'),
                                  (GONE_BUT_ON + OFF.replace(SCREEN, '').replace('HDMI-1', 'DP-1'), '--output HDMI-1 --off --output DP-1 --auto --rotate left'),
-                                 (OFF + ON.replace(SCREEN, '').replace('HDMI-1', 'DP-1'), []),   # one picture is enough
-                                 (ON.replace('1920x1080+0+0 (', '1080x1920+0+0 left ('), [])):
-            self.assertEqual(kiosk.picture_options(listing, 'left'), options.split() if options else options, listing)
+                                 (OFF + TURNED.replace(SCREEN, '').replace('HDMI-1', 'DP-1'), []),   # one picture is enough
+                                 (TURNED, []), (ON, '--output HDMI-1 --rotate left')):
+            self.assertEqual(kiosk.picture_options(kiosk.read_outputs(listing), 'left'), options.split() if options else options, listing)
 
     def test_connected_later(self):
         self.connect('card0-HDMI-A-1', 'disconnected')
@@ -108,15 +109,32 @@ class Monitor(unittest.TestCase):
         self.connect('card0-HDMI-A-1')
         kiosk.state['config'] = {'screen_rotation': 'normal'}   # old: the WebAdmin saved another one since
         self.config('right')
-        self.screens = [OFF, ON]
+        self.screens = [OFF, TURNED.replace('left (', 'right (')]
         kiosk.watch_monitors(None)
         self.assertIn('--output HDMI-1 --auto --rotate right', self.calls)
         self.assertEqual(self.touch, ['right'] * len(kiosk.TOUCH_DELAYS))
 
+    def test_x_shows_it_but_not_turned(self):
+        self.connect('card0-HDMI-A-1')
+        self.config('left')
+        self.screens = [ON, TURNED]
+        kiosk.watch_monitors(None)
+        self.assertEqual(self.calls, ['query', '--output HDMI-1 --rotate left', 'query'])
+        self.assertEqual(self.touch, ['left'] * len(kiosk.TOUCH_DELAYS))
+
+    def test_touch_fits_a_picture_that_cannot_be_turned(self):
+        self.connect('card0-HDMI-A-1')
+        self.config('left')
+        self.screens = [OFF, OFF, OFF, ON]
+        kiosk.watch_monitors(None)
+        self.assertEqual([call for call in self.calls if call != 'query'][-1], '--output HDMI-1 --auto')
+        self.assertEqual(self.touch, ['normal'] * len(kiosk.TOUCH_DELAYS))
+        self.assertEqual(self.calls.count('query'), 4)
+
     def test_it_gives_up(self):
         self.connect('card0-HDMI-A-1')
         self.screens = [OFF]
-        self.assertFalse(kiosk.restore_picture())
+        self.assertIsNone(kiosk.restore_picture())
         self.assertEqual(self.calls.count('query'), kiosk.MONITOR_TRIES)
         sets = [call for call in self.calls if call != 'query']
         self.assertEqual(len(sets), kiosk.MONITOR_SETS)
@@ -125,14 +143,14 @@ class Monitor(unittest.TestCase):
     def test_x_is_not_there_yet(self):
         self.connect('card0-HDMI-A-1')
         self.screens = [subprocess.CalledProcessError(1, 'xrandr'), FileNotFoundError('xrandr'), NO_MODES, OFF, ON]
-        self.assertTrue(kiosk.restore_picture())
+        self.assertEqual(kiosk.restore_picture(), 'normal')
         self.assertEqual(len(self.calls), 6)
 
     def test_unplugged_while_trying(self):
         self.connect('card0-HDMI-A-1')
         self.screens = [NO_MODES]
         self.on_sleep = lambda: self.connect('card0-HDMI-A-1', 'disconnected')
-        self.assertFalse(kiosk.restore_picture())
+        self.assertIsNone(kiosk.restore_picture())
         self.assertEqual(self.calls, ['query'])
 
     def test_cage_only_needs_the_rotation(self):

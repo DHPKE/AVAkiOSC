@@ -1032,51 +1032,63 @@ def saved_rotation():
     return rotation if rotation in nodeapps.TOUCH_MATRIX else 'normal'
 
 
-def picture_options(listing, rotation):
-    """What xrandr has to do for a picture, from what "xrandr --query" prints: [] when there is one
-    already, None when there is no monitor it could be done for"""
+def read_outputs(listing):
+    """The outputs that "xrandr --query" prints"""
     outputs = []
     for line in listing.splitlines():
-        m = re.match(r'(\S+) (connected|disconnected)\b(?: primary)?( \d+x\d+\+\d+\+\d+)?', line)
+        m = re.match(r'(\S+) (connected|disconnected)\b(?: primary)?(?: (\d+x\d+\+\d+\+\d+)(?: (left|inverted|right)\b)?)?', line)
         if m:
-            outputs.append({'name': m[1], 'connected': m[2] == 'connected', 'on': bool(m[3]), 'modes': 0, 'fits': False})
+            outputs.append({'name': m[1], 'connected': m[2] == 'connected', 'on': bool(m[3]), 'rotation': m[4] or 'normal', 'modes': 0, 'fits': False})
         elif line.startswith('   ') and outputs:
             outputs[-1]['modes'] += 1
-            outputs[-1]['fits'] |= '*' in line
-    if any(o['connected'] and o['on'] and o['fits'] for o in outputs):
-        return []
+            outputs[-1]['fits'] |= '*' in line   # without it the mode is of the monitor before
+    return outputs
+
+
+def picture_of(outputs):
+    """The output with a picture, or None"""
+    return next((o for o in outputs if o['connected'] and o['on'] and o['fits']), None)
+
+
+def picture_options(outputs, rotation):
+    """What xrandr has to do for a picture: [] when there is one already, None when there is no monitor it could be done for"""
+    shown = picture_of(outputs)
+    if shown:
+        return [] if shown['rotation'] == rotation else ['--output', shown['name'], '--rotate', rotation]
     monitor = next((o for o in outputs if o['connected'] and o['modes']), None)
     if not monitor:
         return None
     options = [part for o in outputs if o['on'] and not o['connected'] for part in ('--output', o['name'], '--off')]
-    # "on" with a mode that the monitor does not have: it is of the one before
     return options + ['--output', monitor['name'], '--preferred' if monitor['on'] else '--auto', '--rotate', rotation]
 
 
 def restore_picture():
-    """After a monitor was connected: sets its mode if X did not. Never touches a screen that has a picture."""
+    """After a monitor was connected: sets its mode and rotation if X did not. Never touches a screen that
+    is right. Returns the rotation that the picture has, None without a picture."""
     sets = 0
     for attempt in range(MONITOR_TRIES):
         if attempt:
             time.sleep(5)
         if not state['running'] or not connected_monitors():
-            return False
+            return None
         try:
-            options = picture_options(subprocess.check_output(['xrandr', '--query'], text=True, timeout=10, stderr=subprocess.DEVNULL), saved_rotation())
-            if options == []:
-                return True
+            outputs = read_outputs(subprocess.check_output(['xrandr', '--query'], text=True, timeout=10, stderr=subprocess.DEVNULL))
+            options = picture_options(outputs, saved_rotation())
+            shown = picture_of(outputs)
+            if options == [] or shown and sets >= MONITOR_SETS:   # perhaps it cannot be turned
+                return shown['rotation']
             if options and sets < MONITOR_SETS:
                 sets += 1
-                if sets == MONITOR_SETS and '--rotate' in options:
+                if sets == MONITOR_SETS and not shown:
                     options = options[:-2]   # a picture that is not turned is better than none
-                logger.info(f"Monitor without a picture: xrandr {' '.join(options)}")
+                logger.info(f"Monitor: xrandr {' '.join(options)}")
                 done = subprocess.run(['xrandr', *options], timeout=10, text=True, stderr=subprocess.PIPE)   # the next look tells if it worked
                 if done.returncode:
                     logger.warning(f"Monitor: {done.stderr.strip() or done.returncode}")
         except (OSError, subprocess.SubprocessError) as e:
             logger.warning(f"Monitor: {e}")
     logger.error('Monitor connected, but it cannot be given a picture')
-    return False
+    return None
 
 
 def monitor_connected():
@@ -1084,10 +1096,11 @@ def monitor_connected():
         if saved_rotation() != 'normal':
             apply_wayland_rotation()
         return
-    if restore_picture() and saved_rotation() != 'normal':
+    rotation = restore_picture()
+    if rotation and (rotation != 'normal' or saved_rotation() != 'normal'):
         for delay in TOUCH_DELAYS:
             time.sleep(delay)
-            nodeapps.apply_touch_rotation(saved_rotation())
+            nodeapps.apply_touch_rotation(rotation)   # of the picture, also when that could not be turned
 
 
 def watch_monitors(known):
