@@ -183,7 +183,7 @@ Under **Network**: DHCP, or an address, gateway and DNS servers of your own (IPv
 
 ### Watchdog, crashes and memory
 
-A program, browser or page that **crashes** is always started or loaded again. A page that crashes, or takes the browser down, 3 times in 10 minutes is replaced by the start page. One that **hangs** for two minutes is too, while the watchdog is on (**System** page, or `watchdog: false`). In the desktop app a small second process does this; if AVAkiOSC keeps crashing, the pause before the next start grows up to a minute. A program of which only one process is ended, for example in the task manager, comes back, so end it with **Quit** on the **System** page. It does not run with `--no-kiosk`. On the Linux kiosk, systemd does the same.
+A program, browser or page that **crashes** is always started or loaded again. One that **hangs** for two minutes is too, while the watchdog is on (**System** page, or `watchdog: false`). A page that does this 3 times in 10 minutes is replaced by the start page. In the desktop app a small second process does this; if AVAkiOSC keeps crashing, the pause before the next start grows up to a minute. A program of which only one process is ended, for example in the task manager, comes back, so end it with **Quit** on the **System** page. It does not run with `--no-kiosk`. On the Linux kiosk, systemd does the same.
 
 After a crash of the graphics process, such as during the update of a driver, the desktop app loads the page again, and starts again after several of them. The Linux kiosk with Chromium starts the browser again, at most once an hour, and otherwise only loads the page again.
 

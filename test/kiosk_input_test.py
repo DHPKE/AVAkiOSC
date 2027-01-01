@@ -394,7 +394,7 @@ class Screensaver(unittest.TestCase):
 class Watchdog(unittest.TestCase):
     def setUp(self):
         avk.state['config'] = dict(avk.DEFAULT_CONFIG)
-        avk.state.update(running=True, page_hangs=0, was_connected=True, wanted_url='http://a/', on_test_picture=False, on_screensaver=False, chrome_tab=mock.MagicMock())
+        avk.state.update(running=True, page_hangs=0, deaths=[], was_connected=True, wanted_url='http://a/', on_test_picture=False, on_screensaver=False, chrome_tab=mock.MagicMock())
 
     def pings(self, stalled, **config):
         avk.state['config'].update(config)

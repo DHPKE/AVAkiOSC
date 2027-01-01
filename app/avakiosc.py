@@ -946,7 +946,7 @@ NAVIGATE_TIMEOUT = 5     # then the browser is left to go on by itself, and comm
 LOAD_TIMEOUT = 2 * 60
 MAX_PAUSE = 30
 TRY_ANYWAY = 60          # seconds of "does not answer", then a browser with a proxy of its own tries nevertheless
-CRASH_LIMIT = 3          # so often within CRASH_TIME the same page takes the browser down, then the start page is shown
+CRASH_LIMIT = 3          # so often within CRASH_TIME the same page takes the browser down or hangs, then the start page is shown
 CRASH_TIME = 10 * 60
 PROBE_TIMEOUT = 5
 APP_CHECK = 5            # seconds between two looks at whether the app on the screen was started again
@@ -1141,7 +1141,7 @@ def restart_url():
 
 
 def url_after_crash():
-    """restart_url() for a browser that follows a crash: the start page when this page took it down again and again"""
+    """restart_url() for a browser that follows a crash: the start page when this page took it down, or hung, again and again"""
     url = restart_url()
     if not url or state['stopped']:
         return url
@@ -1188,7 +1188,7 @@ def restart_hung_page():
             return
         state['page_hangs'] = 0
         logger.warning("The page does not respond, starting the browser again")
-        restart_browser()
+        restart_browser(url_after_crash)
 
 
 def is_graphics_process(pid):

@@ -531,6 +531,16 @@ class CrashLoop(Base):
             self.assertIsNone(avk.url_after_crash())   # the start page
         self.assertEqual(avk.url_after_crash(), 'http://shown/')
 
+    def test_a_page_that_hangs_counts_too(self):
+        avk.state.update(deaths=[], crashed=False, was_connected=True, loading_since=None)
+        opened = []
+        with mock.patch.object(avk, '_terminate_browser'), mock.patch.object(avk, '_launch_browser', opened.append):
+            for _ in range(3):
+                avk.state['page_hangs'] = avk.PAGE_HANGS
+                with self.assertLogs(avk.logger, 'WARNING'):
+                    avk.restart_hung_page()
+        self.assertEqual(opened, ['http://shown/'] * 2 + [None])
+
     def test_black_stays_black(self):
         self.run_commands(('stop',))
         self.assertEqual([avk.url_after_crash() for _ in range(4)], ['about:blank'] * 4)
