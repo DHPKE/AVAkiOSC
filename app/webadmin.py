@@ -257,7 +257,7 @@ def run_root_tool(tool, *args):
 
 
 def missing_tool_text(tool):
-    return f'Run setup-avakiosc.sh --update on the device first: it brings {os.path.basename(tool)}, which is needed for this'
+    return f'Run get-avakiosc.sh --update on the device first: it brings {os.path.basename(tool)}, which is needed for this'
 
 
 def run_ntp_tool(*args):
@@ -1399,6 +1399,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     if (u.state === 'checking' || local === 'checking') view.latest = 'Checking…'
     else if (u.error && !isInstalling) [view.latest, view.isBad] = [u.error, true]
     else if (newer) view.latest = `Version ${newer} is available`
+    else if (isInstalling) view.latest = u.latest ? `Version ${u.latest} is being installed` : 'Being installed' // not yet up to date
     else view.latest = u.latest || u.state === 'done' ? 'Up to date' : 'Not checked yet'
     const target = u.latest ? `version ${u.latest}` : 'the new version'
     if (isInstalling) {
@@ -3080,7 +3081,10 @@ def install_update():
             raise nodeapps.AppError('This is not the newest version that is known. Check for updates first')
         if view['can_install'] is not True:
             raise nodeapps.AppError(view['can_install'])
-        run_root_tool(UPDATE_TOOL, 'start')
+        try:
+            run_root_tool(UPDATE_TOOL, 'start')
+        except nodeapps.AppError as e:   # sudo can warn about the host name first: the last line is the sentence
+            raise nodeapps.AppError(str(e).splitlines()[-1])
     return jsonify({'ok': True})
 
 

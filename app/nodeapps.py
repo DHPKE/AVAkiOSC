@@ -689,7 +689,7 @@ def _run_tool(args, work, log=subprocess.DEVNULL, name=None):
     """Runs app-tool.js. Raises its message for the user. name: delete() of that app ends it."""
     if not os.path.isfile(os.path.join(TOOLS, 'app-tool.js')):
         # an installer from before these files were there updated only the files that it knew
-        raise AppError('app-tool.js is missing: run setup-avakiosc.sh --update once more')
+        raise AppError('app-tool.js is missing: run get-avakiosc.sh --update once more')
     error_file = os.path.join(work, 'error.txt')
     if os.path.exists(error_file):
         os.remove(error_file)
@@ -1020,7 +1020,7 @@ def install_upload(fileobj, filename, name=None, port=None, is_roomwire=False):
         raise AppError('Node.js is not installed')
     if is_roomwire and not os.path.isfile(os.path.join(TOOLS, 'app-roomwire.js')):
         # like app-tool.js above
-        raise AppError('app-roomwire.js is missing: run setup-avakiosc.sh --update once more')
+        raise AppError('app-roomwire.js is missing: run get-avakiosc.sh --update once more')
     os.makedirs(STATE_DIR, exist_ok=True)
     staging = tempfile.mkdtemp(prefix='.upload-', dir=APPS_DIR)
     try:

@@ -13,6 +13,8 @@ const CACHE = '/var/cache/avakiosc-update'
 const LOCK = '/run/avakiosc-desktop-update.lock'
 const ACTIONS = '/usr/share/polkit-1/actions'
 const POLICY = 'com.dhpke.avakiosc.update.policy'
+const UNITS = '/etc/systemd/system'
+const RECOVER = 'avakiosc-desktop-recover.service'
 const SPACE_FACTOR = 5 // the download, what is unpacked from it, and the old program until it is gone
 
 const say = (message) => { try { process.stdout.write(JSON.stringify(message) + '\n') } catch { /* nobody listens */ } }
@@ -47,12 +49,21 @@ function lock () {
   throw new core.UpdateError('An update is already running')
 }
 
-function installDeb (file, version) {
+/** What dpkg knows of the package, or null. isBroken: an installation of it was cut off. */
+function debState () {
+  const { isOk, output } = run('dpkg-query', ['-W', '-f=${Status}\\n${Version}', 'avakiosc'])
+  const [status, version] = output.split('\n')
+  return isOk && core.parseVersion(version) ? { version, isBroken: status !== 'install ok installed' } : null
+}
+
+function installDeb (file, version, isBroken) {
   const about = run('dpkg-deb', ['-f', file, 'Package', 'Version'])
   if (!/^Package: avakiosc$/m.test(about.output) || !about.output.split('\n').includes(`Version: ${version}`)) {
     throw new core.UpdateError('The package is not AVAkiOSC of that version. Nothing was installed')
   }
-  const install = () => run('apt-get', ['install', '-y', '-o', 'DPkg::Lock::Timeout=600', file])
+  // After a power cut apt refuses everything until dpkg has finished what it was doing, and nobody is there to do that
+  run('dpkg', ['--configure', '-a', '--force-confdef', '--force-confold'])
+  const install = () => run('apt-get', ['install', '-y', ...(isBroken ? ['--reinstall'] : []), '-o', 'DPkg::Lock::Timeout=600', file])
   let result = install()
   // A new version may need a package that the old lists of apt do not know
   if (!result.isOk && run('apt-get', ['update']).isOk) result = install()
@@ -79,6 +90,12 @@ function installUnpacked (file, work) {
   fs.writeFileSync(path.join(fresh, 'resources/update/unpacked'), '') // without it the next update would not know this kind
   for (const name of ['avakiosc', 'resources/update/avakiosc-update']) fs.chmodSync(path.join(fresh, name), 0o755)
   run('chmod', ['-R', 'a+rX,go-w', fresh])
+  // Between the two renames there is no program: this puts the old one back when the computer starts again
+  try {
+    fs.copyFileSync(path.join(fresh, 'resources/update', RECOVER), path.join(UNITS, RECOVER))
+    run('systemctl', ['daemon-reload'])
+    run('systemctl', ['enable', RECOVER])
+  } catch { /* no systemd */ }
   run('sync', [])
 
   fs.renameSync(INSTALL, old)
@@ -98,11 +115,14 @@ function installUnpacked (file, work) {
 async function update () {
   const resources = path.join(INSTALL, 'resources')
   if (path.resolve(__dirname) !== path.join(resources, 'update')) throw new core.UpdateError(`Only the AVAkiOSC in ${INSTALL} can be updated this way`)
-  const version = fs.readFileSync(path.join(resources, 'update/version'), 'utf8').trim()
   const isUnpacked = fs.existsSync(path.join(resources, 'update/unpacked'))
+  // Of a .deb dpkg knows better: its files can be newer than what it has installed
+  const deb = isUnpacked ? null : debState()
+  const version = deb?.version ?? fs.readFileSync(path.join(resources, 'update/version'), 'utf8').trim()
 
   const manifest = await core.fetchManifest()
-  if (!core.isNewer(manifest.version, version)) throw new core.UpdateError(`Version ${version} is installed, and there is no newer one`)
+  // An installation that was cut off is done again, never with a lower version
+  if (!core.isNewer(manifest.version, version) && !(deb?.isBroken && manifest.version === version)) throw new core.UpdateError(`Version ${version} is installed, and there is no newer one`)
   const file = core.fileFor(manifest, `${isUnpacked ? 'appimage' : 'deb'}-${process.arch}`)
   if (!file) throw new core.UpdateError(`There is no package of ${manifest.version} for this device yet`)
   say({ version: manifest.version })
@@ -119,7 +139,7 @@ async function update () {
     })
     say({ state: 'installing' })
     if (isUnpacked) installUnpacked(target, CACHE)
-    else installDeb(target, manifest.version)
+    else installDeb(target, manifest.version, deb?.isBroken)
   } finally {
     fs.rmSync(CACHE, { recursive: true, force: true })
   }

@@ -331,7 +331,7 @@ def page_of(url):
     if not is_stream(url):
         return url
     if not os.path.exists(PLAYER_PAGE):   # an older installer does not download it
-        logger.error("The player for streams is missing. Update AVAkiOSC once more: setup-avakiosc.sh --update")
+        logger.error("The player for streams is missing. Update AVAkiOSC once more: get-avakiosc.sh --update")
         return url
     return f"{player_address()}?{quote(url, safe='')}"
 
@@ -514,7 +514,7 @@ def hardware_video_problem():
     except (OSError, ValueError):
         pass
     if not os.path.isfile(VIDEO_HELPER):
-        return 'video-decoder.so is missing: run setup-avakiosc.sh --update once more'
+        return 'video-decoder.so is missing: run get-avakiosc.sh --update once more'
     if not video_helper_loads():
         return 'video-decoder.so does not fit to this system'
     return None

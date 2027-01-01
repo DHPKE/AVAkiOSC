@@ -56,7 +56,7 @@ is "allowed_ips as one text" "$(take 'allowed_ips: "192.0.2.1, 192.0.2.2 192.0.2
 (
   # shellcheck source=/dev/null
   source scripts/setup-avakiosc.sh
-  sed() { command sed "${@/#\/opt\/avakiosc\/app\/nodeapps.py/app/nodeapps.py}"; }
+  APP_VERSION_FILE=app/nodeapps.py
   app_version > "$T/version"
 )
 is "version of the installed files" "$(cat "$T/version")" "$(sed -n 's/^  "version": "\(.*\)",.*/\1/p' package.json)"
@@ -255,6 +255,105 @@ kept 1 "$(pwd)"
 is "during an update the old one stays" "$(cat "$T/kept/package.tar.gz")" old
 kept "" https://example.invalid
 is "files from the network: no package of another version stays" "$(ls "$T/kept")" ""
+
+# An update by hand, with stand-ins for all that would change the computer
+updating() {  # $1 = recorded version, $2 = "yes" for --yes, $3 = AVK_BY_UPDATE
+  (
+    # shellcheck source=/dev/null
+    source scripts/setup-avakiosc.sh
+    STATE_DIR="$T/upd" CONFIG_FILE="$T/upd-config" APP_VERSION_FILE="$T/upd-nodeapps"
+    ASSUME_YES="$2" AVK_BY_UPDATE="$3"
+    mkdir -p "$STATE_DIR"; echo "$1" > "$STATE_DIR/version"
+    use_installed_user() { KIOSK_USER=root SERVICE_USER=root; }
+    stage_app() { echo staged; }
+    as_kiosk() { :; }; chown() { :; }; put() { cat >/dev/null; }; systemctl() { :; }; tracked() { true; }
+    mkdir() { case "$*" in *avakiosc/apps*) ;; *) command mkdir "$@" ;; esac; }
+    unit_for_user() { :; }; save_installer_copy() { :; }; setup_root_actions() { :; }; setup_update() { :; }
+    setup_mdns() { :; }; setup_console() { :; }; quiet_policies() { :; }; report_version() { :; }
+    dpkg() { :; }
+    save_package() { echo "package $1"; }
+    record_version() { echo "record $1"; }
+    eval "$(declare -f do_update | sed 's|\[ ! -f /etc/systemd/system/avakiosc.service \]|false|')"
+    do_update
+  ) 2>&1 || true
+}
+NOW="$(sed -n 's/^  "version": "\(.*\)",.*/\1/p' package.json)"
+is "the package is kept before the version is noted" "$(updating "$NOW" no "" | grep '^package\|^record' | tr '\n' ' ')" "package $NOW record $NOW "
+is "an older script does not downgrade" "$(updating 99.0.0 no "" | grep -c 'Nothing was changed\|^staged')" 1
+is "and changes nothing" "$(updating 99.0.0 no "" | grep -c '^staged' || true)" 0
+is "unless --yes says so" "$(updating 99.0.0 yes "" | grep -c '^staged')" 1
+is "the way back of the helper may" "$(updating 99.0.0 no 1 | grep -c '^staged')" 1
+is "versions are compared as numbers" "$(updating 0.3.10 no "" | grep -c '^staged' || true)" 0
+
+# While avakiosc-update works, nothing is done by hand, and the other way round
+mkdir -p "$T/upd/update"
+held() {  # runs "$@" while somebody else has the lock
+  ( flock -n 8 || exit 1; "$@" ) 8>>"$T/upd/update/lock"
+}
+is "--update while the helper has the lock" "$(held updating "$NOW" no "" | grep -c '^staged\|wait until')" 1
+is "it says to wait" "$(held updating "$NOW" no "" | grep -c 'wait until')" 1
+is "its own call goes on" "$(held updating "$NOW" no 1 | grep -c '^staged')" 1
+uninstalling() {  # the line of the main part, with stand-ins
+  (
+    # shellcheck source=/dev/null
+    source scripts/setup-avakiosc.sh
+    STATE_DIR="$T/upd"
+    update_busy() { return 1; }
+    do_uninstall() { echo removed; }
+    eval "case uninstall in $(grep '^  uninstall)' scripts/setup-avakiosc.sh) esac"
+  ) 2>&1 || true
+}
+is "--uninstall while the helper has the lock" "$(held uninstalling | grep -c '^removed' || true)" 0
+is "and without" "$(uninstalling)" removed
+
+# The record is replaced in one step
+(
+  # shellcheck source=/dev/null
+  source scripts/setup-avakiosc.sh
+  STATE_DIR="$T/rec"; mkdir -p "$STATE_DIR"
+  echo 0.3.0 > "$STATE_DIR/version"; ln "$STATE_DIR/version" "$T/before"
+  record_version 0.3.1
+)
+is "the version record is written anew, not over" "$(cat "$T/before") $(cat "$T/rec/version") $(ls "$T/rec")" "0.3.0 0.3.1 version"
+
+# The kiosk user can put a pipe where root reads
+mkfifo "$T/pipe"
+named() { timeout 20 bash -c 'source scripts/setup-avakiosc.sh; version_in "$1"; echo end' sh "$1" || echo hangs; }
+is "a pipe instead of the app does not hang" "$(named "$T/pipe")" end
+cp "$T/pipe" "$T/upd-config" 2>/dev/null & CP=$!; sleep 0.2; kill "$CP" 2>/dev/null || true
+rm -f "$T/upd-config"; mkfifo "$T/upd-config"
+export -f updating; export T
+is "nor instead of the settings" "$(timeout 20 bash -c 'set -euo pipefail; updating "$1" no "" | grep -c "AVAkiOSC updated"' sh "$NOW" || echo hangs)" 1
+rm -f "$T/upd-config"
+
+# What is in the home of the kiosk user is removed and restored as that user
+(
+  # shellcheck source=/dev/null
+  source scripts/setup-avakiosc.sh
+  set +e
+  STATE_DIR="$T/un" kiosk_home="$T/home"
+  mkdir -p "$STATE_DIR/backup$T/home" "$T/home" "$T/sys"
+  echo old > "$STATE_DIR/backup$T/home/.profile"; chmod 600 "$STATE_DIR/backup$T/home/.profile"
+  echo new > "$T/home/.profile"; echo x > "$T/sys/file"
+  as_kiosk() { echo "kiosk: $1" >> "$T/as"; "$@"; }
+  touch "$T/as"
+  remove_recorded "$T/sys/file"
+  restore_recorded "$T/home/.profile"
+  kiosk_home=""; remove_recorded "$T/sys/other"   # no such user: nothing is "in its home"
+  true
+) 2>/dev/null
+is "in the home: as the kiosk user" "$(tr '\n' ' ' < "$T/as")" "kiosk: rm kiosk: tar "
+is "restored with its rights" "$(cat "$T/home/.profile") $(stat -c %a "$T/home/.profile") $([ -e "$T/sys/file" ] || echo gone)" "old 600 gone"
+
+# A power cut while the desktop app is replaced: a unit outside of its folder puts it back
+unit="$(sed -n '/^sudo tee "\/etc\/systemd\/system\/\$RECOVER"/,/^UNIT$/p' scripts/install-rpi4.sh)"
+is "the Pi installer brings the recovery unit" "$(grep -c '^ExecStart=/bin/mv ${INSTALL_DIR}.old ${INSTALL_DIR}$\|^ConditionPathExists=!${INSTALL_DIR}$\|^ConditionPathIsDirectory=${INSTALL_DIR}.old$' <<<"$unit")" 3
+is "and enables it" "$(grep -c '^sudo systemctl enable "\$RECOVER"' scripts/install-rpi4.sh)" 1
+line_of() { grep -n -m1 "$1" scripts/install-rpi4.sh | cut -d: -f1; }
+enable="$(line_of '^sudo systemctl enable "\$RECOVER"')"
+is "before the program is replaced for the first time" "$([ -n "$enable" ] && [ "$enable" -lt "$(line_of '^install_program "')" ] && echo before)" before
+directives() { grep -v '^#\|^Description=\|^$' | sed 's|\${INSTALL_DIR}|/opt/AVAkiOSC|g'; }
+is "the same unit as the Update button installs" "$(sed '1d;$d' <<<"$unit" | directives)" "$(directives < packaging/update/avakiosc-desktop-recover.service)"
 
 # get-avakiosc.sh with a package of its own
 mkdir -p "$T/get/avakiosc-kiosk-1.2.3/scripts" "$T/bin"

@@ -44,6 +44,7 @@ CHROME_DEB_URL="https://dl.google.com/linux/direct/google-chrome-stable_current_
 VENV_DIR="/opt/avakiosc/venv"
 SERVICE_USER="${KIOSK_USER}"
 CONFIG_FILE="/etc/avakiosc/config.yaml"
+APP_VERSION_FILE=/opt/avakiosc/app/nodeapps.py
 
 # ── Display & browser capability detection ────────────────────────────────────
 # Decides, from plain sysfs/procfs facts, whether this machine can show a browser-rendered
@@ -430,7 +431,7 @@ put() {  # put PATH MODE [OWNER] < content
 # links there, and root would follow them.
 put_home() {  # put_home PATH MODE < content
   track "$1"
-  runuser -u "$KIOSK_USER" -- sh -c 'mkdir -p "${1%/*}" && t=$(mktemp "$1.XXXXXX") && cat > "$t" && chmod "$2" "$t" && sync "$t" && mv -fT "$t" "$1"' sh "$1" "$2" \
+  as_kiosk sh -c 'mkdir -p "${1%/*}" && t=$(mktemp "$1.XXXXXX") && cat > "$t" && chmod "$2" "$t" && sync "$t" && mv -fT "$t" "$1"' sh "$1" "$2" \
     || echo "WARNING: $1 could not be written" >&2
 }
 
@@ -464,12 +465,21 @@ fetch() {  # fetch REPO_PATH DEST
   wget -q --no-hsts --tries=3 --timeout=60 -O "$2" "${REPO_RAW}/$1"
 }
 
+# The installed one belongs to the kiosk user: a pipe or a device in its place must not hang root
 version_in() {  # $1 = a nodeapps.py
-  sed -n "s/^VERSION = '\([0-9][0-9.]*\)'.*/\1/p" "$1" 2>/dev/null | head -n 1 || true
+  [ -f "$1" ] || return 0
+  timeout 10 sed -n "s/^VERSION = '\([0-9][0-9.]*\)'.*/\1/p" "$1" 2>/dev/null | head -n 1 || true
 }
 
 record_version() {  # $1 = version. Root's own note: /opt/avakiosc belongs to the kiosk user
-  if [ -d "$STATE_DIR" ] && [ -n "$1" ]; then echo "$1" > "$STATE_DIR/version"; fi
+  local file="$STATE_DIR/version"
+  if [ ! -d "$STATE_DIR" ] || [ -z "$1" ]; then return 0; fi
+  # in one step and on the disk: an empty or half record would let any older version be installed
+  echo "$1" > "$file.new" && sync "$file.new" && mv -f "$file.new" "$file" && sync "$STATE_DIR"
+}
+
+is_older() {  # $1 = a version, $2 = another one
+  [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
 }
 
 # The version that runs, as a package: the way back when a new one does not start. Not during an update of
@@ -497,7 +507,7 @@ save_package() {  # $1 = version
 }
 
 apt_install() {
-  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@" 9>&-   # see lock_update
 }
 
 purge_added() {  # $1 = file of package names: purge those still installed that nothing else needs
@@ -1102,7 +1112,7 @@ start_kiosk() {
 }
 
 app_version() {  # of the installed files
-  version_in /opt/avakiosc/app/nodeapps.py
+  version_in "$APP_VERSION_FILE"
 }
 
 report_version() {  # which version the kiosk runs now
@@ -1206,8 +1216,8 @@ REPORT
   rm -f "$copy"
   local version
   version="$(app_version)"
+  save_package "$version"   # before the record: cut off in between, the record names the older one
   record_version "$version"
-  save_package "$version"
   date '+%Y-%m-%d %H:%M:%S' > "$STATE_DIR/complete"
   TXN_ACTIVE=0
 
@@ -1219,7 +1229,8 @@ REPORT
   report_version
 }
 
-as_kiosk() { runuser -u "$KIOSK_USER" -- "$@"; }
+# without the lock of lock_update: a process of the kiosk user must not be able to hold it
+as_kiosk() { runuser -u "$KIOSK_USER" -- "$@" 9>&-; }
 
 # /opt/avakiosc belongs to the kiosk user, who can put a link in place of a folder: root does not write there.
 # The files arrive on stdin, because the downloads are for root only.
@@ -1249,6 +1260,18 @@ update_busy() {  # an update of avakiosc-update is under way, and this is not it
   esac
 }
 
+# The lock of avakiosc-update: while one of the two works, the other one must not. Not during its own call,
+# which has it already.
+lock_update() {
+  if [ -n "${AVK_BY_UPDATE:-}" ] || [ ! -d "$STATE_DIR" ]; then return 0; fi
+  ( umask 077; mkdir -p "$STATE_DIR/update" )
+  exec 9>>"$STATE_DIR/update/lock"
+  if ! flock -n 9; then
+    echo "An update of AVAkiOSC is running: wait until it has ended." >&2
+    return 1
+  fi
+}
+
 # This script on its own (the copy kept for --uninstall): the newest published package does the update
 update_with_newest() {
   local dir root rc=0
@@ -1268,13 +1291,14 @@ update_with_newest() {
 }
 
 do_update() {
-  local tmp f version
+  local tmp f version recorded
   if [ ! -f /etc/systemd/system/avakiosc.service ]; then
     echo "AVAkiOSC is not installed." >&2
     exit 1
   fi
   if update_busy; then exit 1; fi
-  if [ -z "$REPO_RAW" ]; then update_with_newest; return; fi
+  if [ -z "$REPO_RAW" ]; then update_with_newest; return; fi   # the script that it starts takes the lock
+  if ! lock_update; then exit 1; fi
   use_installed_user
   if ! id -u "$KIOSK_USER" >/dev/null 2>&1; then
     echo "ERROR: there is no user ${KIOSK_USER}. Give the user of the kiosk: sudo KIOSK_USER=name bash $0 --update" >&2
@@ -1285,6 +1309,15 @@ do_update() {
   if ! download_update "$tmp"; then   # all of it before anything is replaced
     rm -rf "$tmp"
     echo "ERROR: the download failed (is there a network?). Nothing was changed." >&2
+    exit 1
+  fi
+  # a get-avakiosc.sh that was kept from an earlier release: going back is not done by the way
+  recorded="$(cat "$STATE_DIR/version" 2>/dev/null || true)"
+  version="$(version_in "$tmp/nodeapps.py")"
+  if [ -z "${AVK_BY_UPDATE:-}" ] && [ "${ASSUME_YES:-no}" != yes ] && is_older "$version" "$recorded"; then
+    rm -rf "$tmp"
+    echo "ERROR: AVAkiOSC $recorded is installed, and this would put back the older $version. Nothing was changed." >&2
+    echo "If that is what you want, add --yes: --update --yes" >&2
     exit 1
   fi
   if ! stage_app "$tmp"; then
@@ -1313,11 +1346,11 @@ do_update() {
   fi
   setup_root_actions "$tmp/network-tool.py"
   setup_update "$tmp/update-tool.py" "$tmp/avakiosc-update-resume.service"
-  version="$(version_in "$tmp/nodeapps.py")"
   rm -rf "$tmp"
   setup_mdns
   setup_console
-  if grep -q '^browser_engine: *"\?wpe' "${CONFIG_FILE}" && ! dpkg -s gstreamer1.0-plugins-bad gstreamer1.0-libav >/dev/null 2>&1; then
+  # the settings belong to the kiosk user: only a real file, and not for ever
+  if [ -f "${CONFIG_FILE}" ] && timeout 10 grep -q '^browser_engine: *"\?wpe' "${CONFIG_FILE}" && ! dpkg -s gstreamer1.0-plugins-bad gstreamer1.0-libav >/dev/null 2>&1; then
     log_step "Installing what WPE needs to play videos and streams"
     apt-get update -qq || true
     apt_install gstreamer1.0-plugins-bad gstreamer1.0-libav || echo "NOTE: that did not work. Everything else is updated, but WPE cannot play streams yet." >&2
@@ -1328,8 +1361,8 @@ do_update() {
   log_step "Restarting AVAkiOSC (settings are kept)"
   systemctl daemon-reload
   systemctl try-restart avakiosc-webadmin.service avakiosc.service || true
+  save_package "$version"   # before the record: cut off in between, the record names the older one
   record_version "$version"
-  save_package "$version"
   # done by hand: an update that was cut off earlier must not come back
   if [ -z "${AVK_BY_UPDATE:-}" ]; then rm -f "$STATE_DIR/update/pending.json"; fi
   echo "AVAkiOSC updated."
@@ -1354,14 +1387,42 @@ leftover_report() {
   if [ -n "$changed" ]; then echo "  changed:"; echo "$changed" | head -50 | sed 's/^/    /'; fi
 }
 
+# The kiosk user can put a link in place of a folder in its home: what is there is removed and restored as that
+# user, so that root does not follow it.
+in_kiosk_home() {  # $1 = path; kiosk_home is set by do_uninstall
+  [ -n "$kiosk_home" ] || return 1
+  case "$1" in "$kiosk_home"/*) return 0 ;; *) return 1 ;; esac
+}
+
+remove_recorded() {  # $1 = path
+  if in_kiosk_home "$1"; then as_kiosk rm -rf -- "$1" </dev/null; else rm -rf -- "$1"; fi
+}
+
+restore_recorded() {  # $1 = path; the backups are for root only, so they arrive on stdin
+  remove_recorded "$1"
+  if in_kiosk_home "$1"; then
+    tar -C "$STATE_DIR/backup${1%/*}" -cf - -- "${1##*/}" | as_kiosk tar -C "${1%/*}" -xpf -
+  else
+    cp -a "$STATE_DIR/backup$1" "$1"
+  fi
+}
+
+remove_recorded_dirs() {  # those that are empty
+  tac "$STATE_DIR/created-dirs" | while IFS= read -r p; do
+    if in_kiosk_home "$p"; then as_kiosk rmdir -- "$p" </dev/null 2>/dev/null; else rmdir -- "$p" 2>/dev/null; fi
+  done
+}
+
 do_uninstall() {  # undo everything in the install record; keeps going past individual errors
   set +e
-  local p uid g restore_locale=no
+  local p uid g restore_locale=no kiosk_home=""
   if [ ! -d "$STATE_DIR" ]; then
     echo "No install record in ${STATE_DIR}: this AVAkiOSC was installed by an older installer." >&2
     return 3
   fi
   use_installed_user
+  kiosk_home="$(getent passwd "${KIOSK_USER}" | cut -d: -f6)"
+  kiosk_home="${kiosk_home%/}"
   [ -f "$STATE_DIR/pkgs-added" ] || installed_pkgs | LC_ALL=C comm -13 "$STATE_DIR/pkgs-before" - > "$STATE_DIR/pkgs-added"
   [ -f "$STATE_DIR/users-added" ] || cut -d: -f1 /etc/passwd | LC_ALL=C sort | LC_ALL=C comm -13 "$STATE_DIR/users-before" - | grep -vx "${KIOSK_USER}" > "$STATE_DIR/users-added"
   [ -f "$STATE_DIR/groups-new" ] || cut -d: -f1 /etc/group | LC_ALL=C sort | LC_ALL=C comm -13 "$STATE_DIR/groups-before" - | grep -vx "${KIOSK_USER}" > "$STATE_DIR/groups-new"
@@ -1377,14 +1438,12 @@ do_uninstall() {  # undo everything in the install record; keeps going past indi
   log_step "Removing the files it added and restoring the ones it changed"
   grep -qx /etc/locale.gen "$STATE_DIR/modified" && restore_locale=yes
   tac "$STATE_DIR/created" | while IFS= read -r p; do
-    case "$p" in /?*) rm -rf -- "$p" ;; esac
+    case "$p" in /?*) remove_recorded "$p" ;; esac
   done
   tac "$STATE_DIR/modified" | while IFS= read -r p; do
-    case "$p" in /?*) ;; *) continue ;; esac
-    rm -rf -- "$p"
-    cp -a "$STATE_DIR/backup$p" "$p"
+    case "$p" in /?*) restore_recorded "$p" ;; esac
   done
-  tac "$STATE_DIR/created-dirs" | while IFS= read -r p; do rmdir -- "$p" 2>/dev/null; done
+  remove_recorded_dirs
   rm -rf "$DIRECT_VIDEO_DIR".new "$DIRECT_VIDEO_DIR".old "$DIRECT_VIDEO_DIR".gone   # of install-rpi4.sh, after a power cut
   systemctl daemon-reload
   systemctl reset-failed getty@tty1.service 2>/dev/null
@@ -1421,7 +1480,7 @@ do_uninstall() {  # undo everything in the install record; keeps going past indi
     if grep -qx "$p" "$STATE_DIR/modified"; then rm -f "$p"; cp -a "$STATE_DIR/backup$p" "$p"
     elif grep -qx "$p" "$STATE_DIR/created"; then rm -f "$p"; fi
   done
-  tac "$STATE_DIR/created-dirs" | while IFS= read -r p; do rmdir -- "$p" 2>/dev/null; done
+  remove_recorded_dirs
   if [ "$restore_locale" = yes ]; then locale-gen >/dev/null 2>&1; fi
   systemctl try-restart systemd-timesyncd 2>/dev/null
   systemctl daemon-reload
@@ -1475,7 +1534,7 @@ if [ "$ACTION" != detect ] && [ "$(id -u)" -ne 0 ]; then
 fi
 case "$ACTION" in
   update)    do_update; exit 0 ;;
-  uninstall) if update_busy; then exit 1; fi; do_uninstall; exit $? ;;
+  uninstall) if update_busy || ! lock_update; then exit 1; fi; do_uninstall; exit $? ;;
 esac
 
 if [ "$ACTION" = install ] && [ -z "$REPO_RAW" ]; then

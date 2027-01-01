@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -41,7 +42,6 @@ WORK_DIR = STATE_DIR + '/update'
 PACKAGE = STATE_DIR + '/package.tar.gz'     # of the version that runs: the way back
 RUN_DIR = '/run/avakiosc-update'
 CONFIG_FILE = '/etc/avakiosc/config.yaml'
-APP_VERSION_FILE = '/opt/avakiosc/app/nodeapps.py'
 UNIT = 'avakiosc-update'
 SERVICES = ('avakiosc.service', 'avakiosc-webadmin.service')
 
@@ -49,10 +49,13 @@ MAX_MANIFEST = 1024 * 1024
 MAX_FILE = 1024 * 1024 * 1024
 MAX_UNPACKED = 1024 * 1024 * 1024
 FREE_EXTRA = 100 * 1024 * 1024
+KEPT_EXTRA = 5 * 1024 * 1024    # for the way back: a full disk must not keep the kiosk on the broken version
 NETWORK_SECONDS = 30           # for one step of a connection
 CHECK_SECONDS = 17             # the web admin waits 20
 DOWNLOAD_SECONDS = 2 * 3600
 SETUP_SECONDS = 30 * 60
+UNIT_SECONDS = 4 * 3600         # download, both installations and both health checks: then it hangs
+ANSWER_SECONDS = 5              # for the whole answer of the web admin or the browser
 HEALTH_SECONDS = 120
 STABLE_SECONDS = 35            # longer than WatchdogSec of avakiosc.service: a hang shows in that time
 POLL_SECONDS = 2
@@ -230,7 +233,7 @@ def is_signed(payload, signature):
                 result = subprocess.run(['openssl', 'pkeyutl', '-verify', '-rawin', '-pubin', '-inkey', key,
                                          '-in', data, '-sigfile', sig], capture_output=True, timeout=30)
             except FileNotFoundError:
-                raise Failed('openssl is missing on this device: run setup-avakiosc.sh --update')
+                raise Failed('openssl is missing on this device: run get-avakiosc.sh --update')
             if result.returncode == 0:
                 return True
     return False
@@ -275,9 +278,10 @@ def get_manifest(seconds=CHECK_SECONDS):
     return read_manifest(b''.join(chunks))
 
 
-def check_space(folder, needed):
-    if shutil.disk_usage(folder).free < needed + FREE_EXTRA:
-        raise Failed(f'Not enough free space on this device: {(needed + FREE_EXTRA) // (1024 * 1024)} MB are needed')
+def check_space(folder, needed, extra=None):
+    needed += FREE_EXTRA if extra is None else extra
+    if shutil.disk_usage(folder).free < needed:
+        raise Failed(f'Not enough free space on this device: {needed // (1024 * 1024)} MB are needed')
 
 
 def fetch_file(entry, dest, progress=lambda percent: None):
@@ -315,15 +319,31 @@ def sha256_of(path):
     return digest.hexdigest()
 
 
-def unpack(package, folder):
+def top_version(name):
+    """The version in the top folder of a package, else None"""
+    top = name.split('/')[0]
+    version = top[len('avakiosc-kiosk-'):]
+    return version if top.startswith('avakiosc-kiosk-') and version_tuple(version) else None
+
+
+def package_version(path):
+    try:
+        with tarfile.open(path, 'r:gz') as tar:
+            first = tar.next()
+    except (tarfile.TarError, EOFError, ValueError, OSError):
+        return None
+    return first and top_version(first.name)
+
+
+def unpack(package, folder, extra=None):
     """Unpacks a kiosk package into the empty folder; returns its top folder and version. Only plain files and
     folders below avakiosc-kiosk-<version>/, with rights of our own."""
     try:
         with tarfile.open(package, 'r:gz') as tar:
             members = tar.getmembers()
             top = members[0].name.split('/')[0] if members else ''
-            version = top[len('avakiosc-kiosk-'):]
-            if not top.startswith('avakiosc-kiosk-') or not version_tuple(version):
+            version = top_version(top)
+            if not version:
                 raise Failed(BAD_PACKAGE)
             total = 0
             for member in members:
@@ -333,7 +353,7 @@ def unpack(package, folder):
                 total += member.size
             if total > MAX_UNPACKED:
                 raise Failed(BAD_PACKAGE)
-            check_space(folder, total)
+            check_space(folder, total, extra)
             for member in members:
                 path = os.path.join(folder, *member.name.rstrip('/').split('/'))
                 if member.isdir():
@@ -357,12 +377,10 @@ def unpack(package, folder):
 
 
 def installed_version():
-    """From the record of root, where setup-avakiosc.sh writes it; the app files belong to the kiosk user"""
+    """From the record of root, where setup-avakiosc.sh writes it, else from the kept package. Never from the app
+    files: they belong to the kiosk user, who could ask for an older version with them."""
     text = read_untrusted(os.path.join(STATE_DIR, 'version'), 100).strip()
-    if not version_tuple(text):
-        found = re.search(r"^VERSION = '([0-9.]+)'", read_untrusted(APP_VERSION_FILE, MAX_MANIFEST), re.M)
-        text = found[1] if found else ''
-    return text if version_tuple(text) else None
+    return text if version_tuple(text) else package_version(PACKAGE)
 
 
 # ── Health ────────────────────────────────────────────────────────────────────
@@ -388,14 +406,27 @@ def answers(port_name, default_port, path, bind=None):
     host = setting(bind, r'[0-9.]{7,15}', '0.0.0.0') if bind else '0.0.0.0'
     host = '127.0.0.1' if host == '0.0.0.0' else host
     port = int(setting(port_name, r'\d{1,5}', default_port))
-    connection = http.client.HTTPConnection(host, port, timeout=5)
+    return status_of(host, port, path)
+
+
+def status_of(host, port, path):
+    """The status of the answer to GET path, else None. The port is a setting of the kiosk user, whose server could
+    send a byte now and then for ever: one limit for all of it."""
+    end = time.monotonic() + ANSWER_SECONDS
+    data = b''
     try:
-        connection.request('GET', path)
-        return connection.getresponse().status
-    except (OSError, http.client.HTTPException, ValueError):
+        with socket.create_connection((host, port), timeout=ANSWER_SECONDS) as connection:
+            connection.sendall(f'GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n'.encode())
+            while b'\n' not in data and len(data) < 1024:
+                connection.settimeout(max(0.001, end - time.monotonic()))
+                chunk = connection.recv(1024)
+                if not chunk or time.monotonic() > end:
+                    break
+                data += chunk
+    except (OSError, OverflowError, ValueError):
         return None
-    finally:
-        connection.close()
+    found = re.match(rb'HTTP/\d\.\d (\d{3})[^\n]*\n', data)
+    return int(found[1]) if found else None
 
 
 def web_answers():
@@ -444,13 +475,13 @@ def run_setup(root):
         return False
 
 
-def install(package, before):
+def install(package, before, extra=None):
     """Unpacks and installs; returns None, or why it did not work: 'setup' or 'health'"""
     folder = os.path.join(WORK_DIR, 'unpacked')
     remove(folder)
     os.makedirs(folder)
     try:
-        root, _ = unpack(package, folder)
+        root, _ = unpack(package, folder, extra)
         if not run_setup(root):
             return 'setup'
         # "try-restart" of the setup script leaves a service stopped that had given up
@@ -496,14 +527,19 @@ def go_back(note, why):
         finish(note, 'failed', f'{start}, and this device has no copy of version {old} to go back to. '
                                'Install it again with get-avakiosc.sh')
         return
-    log(f'{start}: going back to {old}')
+    # an update by hand that was cut off can have left another version in the package than in the record
+    kept = package_version(PACKAGE) or old
+    log(f'{start}: going back to {kept}')
     note.update(phase='old', why=why)
-    write_json(note_path(), note)
+    try:
+        write_json(note_path(), note)
+    except OSError as e:   # a full disk: the way back matters more than the note about it
+        log(f'The note cannot be written: {e}')
     set_status('installing', old=old, new=note['to'])
-    if install(PACKAGE, before) is None:
-        finish(note, 'failed', f'{start}. Version {old} is back')
+    if install(PACKAGE, before, KEPT_EXTRA) is None:
+        finish(note, 'failed', f'{start}. Version {kept} is back')
     else:
-        finish(note, 'failed', f'{start}, and version {old} does not run either. See: journalctl -u {UNIT}')
+        finish(note, 'failed', f'{start}, and version {kept} does not run either. See: journalctl -u {UNIT}')
 
 
 def apply_new(note):
@@ -516,15 +552,22 @@ def apply_new(note):
 
 
 def resume_cut_off(note):
+    if note['phase'] != 'old' and not os.path.isfile(next_package()):
+        # cut off between taking the new package and removing the note: looked at first, because the new package is
+        # the kept one now, and "going back" to it after a full disk would say the wrong thing
+        finish(note, 'done')
+        return
     note['tries'] += 1
-    write_json(note_path(), note)   # counted before it is tried
+    try:
+        write_json(note_path(), note)   # counted before it is tried
+    except OSError as e:   # a full disk: what cannot be counted is not tried again
+        log(f'The note cannot be written: {e}')
+        go_back(note, note.get('why') or 'setup')
+        return
     if note['tries'] > TRIES_ALL:
         finish(note, 'failed', 'The update could not be finished. Install AVAkiOSC again with get-avakiosc.sh')
     elif note['phase'] == 'old':
         go_back(note, note.get('why'))
-    elif not os.path.isfile(next_package()):
-        # cut off between taking the new package and removing the note
-        finish(note, 'done')
     else:
         if note['tries'] > TRIES_NEW or sha256_of(next_package()) != note['sha256']:
             go_back(note, 'setup')
@@ -535,7 +578,7 @@ def resume_cut_off(note):
 def update():
     old = installed_version()
     if not old:
-        raise Failed('The installed version cannot be read')
+        raise Failed('The installed version cannot be read. Install it again with get-avakiosc.sh --update')
     set_status('checking', old=old)
     for name in os.listdir(WORK_DIR):   # whatever an update left that was cut off before its note
         if name != 'lock':
@@ -559,17 +602,27 @@ def update():
     apply_new(note)
 
 
+def lock_update():
+    """The open lock file, held until it is closed; None while an update or setup-avakiosc.sh has it"""
+    os.makedirs(WORK_DIR, mode=0o700, exist_ok=True)
+    lock = open(os.path.join(WORK_DIR, 'lock'), 'a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        return None
+    return lock
+
+
 def do_run(resuming=False):
     """resuming: at the start of the device, where only what was under way may be finished"""
     if not os.path.isdir(STATE_DIR):
         raise Failed(NO_RECORD)
-    os.makedirs(WORK_DIR, mode=0o700, exist_ok=True)
-    with open(os.path.join(WORK_DIR, 'lock'), 'w') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            log(RUNNING)
-            return 1
+    lock = lock_update()
+    if not lock:
+        log(RUNNING)
+        return 1
+    with lock:
         note = read_json(note_path())
         if os.path.exists(note_path()) and not (note and {'from', 'to', 'sha256', 'tries', 'phase', 'before'} <= note.keys()):
             log('The note about a cut-off update cannot be read: dropped')   # it would block every later update
@@ -602,7 +655,7 @@ def do_run(resuming=False):
 def launch(command='run'):
     """A unit of its own: the update restarts the web admin, which asked for it"""
     result = subprocess.run(['systemd-run', f'--unit={UNIT}', '--collect', '--quiet', '--property=TimeoutStopSec=30',
-                             os.path.abspath(__file__), command], capture_output=True, text=True, timeout=60)
+                             f'--property=RuntimeMaxSec={UNIT_SECONDS}', os.path.abspath(__file__), command], capture_output=True, text=True, timeout=60)
     if result.returncode:
         raise Failed(f'The update cannot be started: {result.stderr.strip()}')
 
@@ -612,6 +665,10 @@ def do_start():
         raise Failed(NO_RECORD)
     if is_running():
         raise Failed(RUNNING)
+    lock = lock_update()   # an update by hand has it: "run" would end at once and the page would not know why
+    if not lock:
+        raise Failed(RUNNING)
+    lock.close()
     old = installed_version()
     set_status('checking', old=old)   # the page asks at once
     try:

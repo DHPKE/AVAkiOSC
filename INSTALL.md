@@ -421,5 +421,7 @@ With another `KIOSK_USER`, use that name instead of `kiosk`. IP settings made in
 ```bash
 sudo rm -rf /opt/AVAkiOSC /usr/share/applications/avakiosc.desktop
 sudo rm -f /usr/share/polkit-1/actions/com.dhpke.avakiosc.update.policy
+sudo systemctl disable avakiosc-desktop-recover   # these two: if the Update button or the script has set it up
+sudo rm -f /etc/systemd/system/avakiosc-desktop-recover.service
 rm -f ~/.config/autostart/avakiosc.desktop ~/.config/autostart/avakiosc-kiosk.desktop
 ```

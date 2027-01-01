@@ -8,8 +8,8 @@ public repository `DHPKE/AvaScanPorts`. Every device gets its updates from there
 - The private signing keys are in the folder `.avakiosc-signing` in the home folder of the release PC. The
   second one is a spare. Keep a copy of both offline.
 - They never go into a repository, a package, a message or a chat.
-- The public keys are written into the programs (`electron/update.js`, `app/update-tool.py`). A program only
-  installs what one of them has signed.
+- The public keys are written into the programs (`packaging/update/core.js` for the desktop app,
+  `app/update-tool.py` for the kiosk). A program only installs what one of them has signed.
 - If a key was seen by somebody else: release a version that no longer trusts it, signed with the other one.
 
 ## Steps
@@ -62,6 +62,14 @@ it. Only a Mac can show that the program starts, that macOS accepts the signatur
 new one. Do that once before a zip made on Linux is published. There is no dmg this way, and a zip that somebody
 downloads with a browser is held back by macOS (`xattr -cr /Applications/AVAkiOSC.app` releases it).
 
+## What every later desktop version has to keep
+
+The Update button of the version before restarts the new one and judges whether it started. Every version of the
+desktop app has to write the file `update-started` into its user data folder within 3 minutes after its start (it
+does so after 15 seconds, `confirm` in `electron/update.js`). Otherwise an AppImage or a Mac puts the former
+version back. On Windows the helper expects `resources/update/version` with the new version and the uninstaller in
+the program folder.
+
 ## After publishing
 
 - `gh api repos/DHPKE/AvaScanPorts/releases/latest --jq .tag_name` must print `r` and a number. The web edition
@@ -84,5 +92,6 @@ version. It only stops more devices from getting the bad one, so do it first:
 Then publish a higher version with the fault repaired (or with the former program under a new number). That is
 the only way for devices that already have the bad one.
 
-A kiosk goes back by itself if the new version does not start. A computer where it does not start gets the
-former version by hand, with the installer from its release `avakiosc-v…`.
+A kiosk goes back by itself if the new version does not start, and so does an AppImage (on macOS this is not
+tried yet). Windows goes back if the installation is cut off. Any other computer where the new version does not
+start gets the former version by hand, with the installer from its release `avakiosc-v…`.

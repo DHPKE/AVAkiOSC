@@ -569,6 +569,15 @@ class Update(Case):
         answer = self.call('GET', '/api/update')
         self.assertEqual((answer['state'], answer['progress'], answer['error']), ('downloading', 40, None))
 
+    def test_start_refused_after_a_warning_of_sudo(self):
+        self.post('/api/update/check')
+
+        def refuse(tool, *args):
+            raise nodeapps.AppError('sudo: unable to resolve host kiosk\nAn update is already running')
+        self.patch(webadmin, 'run_root_tool', refuse)
+        self.assertEqual(self.post('/api/update/install', {'version': '9.9.9'}, status=400),
+                         {'error': 'An update is already running'})
+
     def test_not_higher(self):
         self.manifest['version'] = nodeapps.VERSION
         self.assertFalse(self.post('/api/update/check')['available'])
@@ -587,7 +596,7 @@ class Update(Case):
         self.post('/api/update/check')
         self.assertEqual(self.post('/api/update/install', {'version': '9.9.9'}, status=400), {'error': why})
         self.patch(webadmin, 'UPDATE_TOOL', os.path.join(FOLDER.name, 'gone'))
-        self.assertIn('setup-avakiosc.sh --update', self.call('GET', '/api/update')['can_install'])
+        self.assertIn('get-avakiosc.sh --update', self.call('GET', '/api/update')['can_install'])
         self.assertEqual(self.tools, [])
 
     def test_result(self):

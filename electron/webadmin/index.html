@@ -703,6 +703,7 @@
     if (u.state === 'checking' || local === 'checking') view.latest = 'Checking…'
     else if (u.error && !isInstalling) [view.latest, view.isBad] = [u.error, true]
     else if (newer) view.latest = `Version ${newer} is available`
+    else if (isInstalling) view.latest = u.latest ? `Version ${u.latest} is being installed` : 'Being installed' // not yet up to date
     else view.latest = u.latest || u.state === 'done' ? 'Up to date' : 'Not checked yet'
     const target = u.latest ? `version ${u.latest}` : 'the new version'
     if (isInstalling) {

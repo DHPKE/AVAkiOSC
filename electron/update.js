@@ -13,11 +13,16 @@ const WINDOWS_KEY = 'Software\\8c0e0eff-bf4e-5110-8e32-703682fed27c' // of the s
 const LINUX_FOLDER = '/opt/AVAkiOSC'
 const ACTION = `${APP_ID}.update`
 const LOCK = '/run/avakiosc-desktop-update.lock' // of the root helper, see packaging/update/root-update.js
+const HELPER_SILENT = 2 * 60 * 1000 // the lock of the Windows helper is older than this: it has ended
+const PKEXEC = '/usr/bin/pkexec'
+// Where Windows starts the helper once more at the next logon, if somebody ends it during an update
+const RUN_ONCE = { key: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce', name: 'AVAkiOSC-update' }
 const DAY = 24 * 60 * 60 * 1000
 const SPACE_FACTOR = 4 // the download and what is unpacked or installed from it
 
 const NOT_INSTALLED = 'Only an installed AVAkiOSC can update itself'
 const NOT_ALLOWED = 'Update AVAkiOSC on this computer with its package, because this user may not install programs'
+const NO_PKEXEC = 'This computer has no pkexec. Install the package pkexec for the Update button, or update AVAkiOSC with its package'
 const NOT_KNOWN = 'This copy of AVAkiOSC was not installed with a package, so it cannot update itself'
 const LOOKING = 'Still looking at this computer. Try again in a moment'
 const CONFIRM = 'Windows asks for permission on the screen of this computer'
@@ -25,9 +30,24 @@ const CONFIRM = 'Windows asks for permission on the screen of this computer'
 // Waits until AVAkiOSC has ended, then starts it again. Not app.relaunch(), which needs the program that was replaced.
 // A process that has ended but that its parent never collects (state Z) is gone too. After two minutes it goes on anyway
 const WAIT = 'i=0; while kill -0 "$1" 2>/dev/null && ! grep -qs "^State:.Z" "/proc/$1/status" && [ $i -lt 240 ]; do i=$((i+1)); [ $i -eq 120 ] && kill -9 "$1"; sleep 0.5; done; '
-const RESTART = WAIT + 'shift; exec "$@"'
-// macOS: open returns at once, and with an error if the program cannot be started. Then the one from before comes back
-const RESTART_MAC = WAIT + 'app="$2"; old="$3"; shift 3; open -n "$app" --args "$@" || { mv "$app" "$app.failed" && mv "$old" "$app" && open -n "$app" --args "$@"; }'
+// The pipe that keeps the old AppImage mounted is inherited. Closed, or every update leaves one behind
+const CLOSE = 'exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; '
+const RESTART = WAIT + CLOSE + 'shift; exec "$@"'
+// The new version has to write the file $mark when it is really up (see confirm below). The script of the version
+// before judges it, so every later version has to keep doing that. Otherwise the one from before comes back, and
+// $back tells it why. It is moved back before the new one is ended, which a watchdog may start again.
+const MARK = '[ ! -f "$mark" ] && [ $i -lt $limit ]'
+// AppImage. The one that was started may be gone while another one of the new version runs: a while for that
+const RESTART_APPIMAGE = WAIT + CLOSE + 'mark="$2"; back="$3"; old="$4"; file="$5"; limit="$6"; grace="$7"; shift 7; rm -f "$mark" "$back"; ' +
+  '"$@" & new=$!; i=0; gone=0; while ' + MARK + ' && [ $gone -lt $grace ]; do ' +
+  'if ! kill -0 $new 2>/dev/null || grep -qs "^State:.Z" "/proc/$new/status"; then gone=$((gone+1)); fi; i=$((i+1)); sleep 0.5; done; ' +
+  '[ -f "$mark" ] && exec rm -f "$old"; ' +
+  'mv -f "$old" "$file" && : > "$back"; kill $new 2>/dev/null; sleep 3; kill -9 $new 2>/dev/null; exec "$@"'
+// macOS: open returns at once, and with an error if the program cannot be started
+const RESTART_MAC = WAIT + CLOSE + 'mark="$2"; back="$3"; app="$4"; old="$5"; limit="$6"; shift 6; rm -f "$mark" "$back"; ' +
+  'if open -n "$app" --args "$@"; then i=0; while ' + MARK + '; do i=$((i+1)); sleep 0.5; done; ' +
+  '[ -f "$mark" ] && exec rm -rf "$old"; fi; ' +
+  '[ -d "$old" ] && mv "$app" "$app.failed" && mv "$old" "$app" && : > "$back" && { pkill -f "$app/Contents/MacOS/"; sleep 3; open -n "$app" --args "$@"; }'
 
 /** The exit code and what was written, also when the command is not there. */
 const runCommand = (command, args) => new Promise((resolve) => {
@@ -56,10 +76,13 @@ const plistValue = (plist, key) => (new RegExp(`<key>${key}</key>\\s*<string>([^
 function createUpdater ({
   version, isPackaged, userData, resources, execPath, args, endApps, quit, relaunch,
   platform = process.platform, arch = process.arch, env = process.env, pid = process.pid,
-  run = runCommand, spawn = childProcess.spawn, log = console.log, linuxFolder = LINUX_FOLDER, now = Date.now, lockFile = LOCK, poll = 2000
+  run = runCommand, spawn = childProcess.spawn, log = console.log, linuxFolder = LINUX_FOLDER, now = Date.now, lockFile = LOCK, poll = 2000,
+  pkexec = PKEXEC, settle = 15 * 1000, startTries = 360, goneTries = 60 // half seconds that the restart waits
 }) {
   const noteFile = path.join(userData, 'update.json')
   const downloads = path.join(userData, 'updates')
+  const startedFile = path.join(userData, 'update-started')
+  const rolledBackFile = path.join(userData, 'update-rolled-back')
   const bundle = platform === 'darwin' ? path.resolve(execPath, '../../..') : null
   const oldBundle = bundle && path.join(path.dirname(bundle), '.AVAkiOSC-old.app')
   const staging = bundle && path.join(path.dirname(bundle), '.AVAkiOSC-update')
@@ -73,6 +96,7 @@ function createUpdater ({
   let progress = null
   let error = null
   let updatedFrom = null
+  let endedAt = 0 // when the state became done or failed
   let checking = null
   let isInstalling = false
 
@@ -119,6 +143,7 @@ function createUpdater ({
     }
     if (kind === 'deb' || kind === 'unpacked') {
       if (path.dirname(execPath) !== linuxFolder || !fs.existsSync(helper())) return NOT_ALLOWED
+      if (!fs.existsSync(pkexec)) return NO_PKEXEC
       const { code } = await run('pkcheck', ['--action-id', ACTION, '--process', String(pid)])
       if (code !== 0) return NOT_ALLOWED
     }
@@ -153,29 +178,100 @@ function createUpdater ({
     fs.writeFileSync(noteFile, JSON.stringify({ from: version, to, at: now() }))
   }
 
-  /** At the start: what became of an update, and the downloads that are no longer needed. */
-  function start () {
+  function end (what, message = null, at = now()) {
+    state = what
+    error = message
+    endedAt = at
+    if (message) log(`[update] ${message}`)
+  }
+
+  /** What became of the update that the note is about. */
+  function readOutcome () {
     let note = null
     try { note = JSON.parse(fs.readFileSync(noteFile, 'utf8')) } catch { /* there was none */ }
-    if (note && core.parseVersion(note.to) && now() - note.at < DAY && now() >= note.at - DAY) {
-      if (note.to === version) {
-        state = 'done'
-        updatedFrom = note.from
-        log(`[update] updated from ${note.from} to ${version}`)
-      } else if (core.isNewer(note.to, version)) {
-        state = 'failed'
-        error = `${note.error || `Version ${note.to} was not installed`}. Version ${version} still runs`
-        log(`[update] ${error}`)
-      }
-    } else {
-      remove(noteFile)
+    const isRolledBack = fs.existsSync(rolledBackFile)
+    remove(rolledBackFile)
+    if (!note || !core.parseVersion(note.to) || !(now() - note.at < DAY && now() >= note.at - DAY)) return remove(noteFile)
+    if (note.to === version) {
+      updatedFrom = note.from
+      end('done', null, note.at)
+      log(`[update] updated from ${note.from} to ${version}`)
+    } else if (core.isNewer(note.to, version)) {
+      if (isRolledBack) end('failed', `The new version did not start. Version ${version} is back`, note.at)
+      else end('failed', `${note.error || `Version ${note.to} was not installed`}. Version ${version} still runs`, note.at)
     }
+  }
+
+  function removeDownloads () {
     try {
       for (const name of fs.readdirSync(downloads)) remove(path.join(downloads, name))
     } catch { /* nothing was downloaded yet */ }
-    if (bundle && isPackaged) for (const folder of [staging, oldBundle, `${bundle}.failed`]) remove(folder)
+    if (bundle && isPackaged) remove(staging)
     if (env.APPIMAGE) remove(appImagePart())
+  }
+
+  /**
+   * AVAkiOSC runs for a while: tells the script that restarted it, and only then is the version from before removed.
+   * While an update is on its way, that one stays: it is kept again.
+   */
+  function confirm () {
+    // Always, even when somebody has pressed Update meanwhile: the script would take this version back
+    try {
+      fs.mkdirSync(userData, { recursive: true })
+      fs.writeFileSync(startedFile, version)
+    } catch (e) {
+      log(`[update] ${e.message}`)
+    }
+    if (isInstalling) return
+    if (bundle && isPackaged) for (const folder of [oldBundle, `${bundle}.failed`]) remove(folder)
+    if (env.APPIMAGE) remove(appImageOld())
+  }
+
+  /** At the start: what became of an update, and the downloads that are no longer needed. */
+  function start () {
+    setTimeout(confirm, settle).unref()
+    // On Windows somebody can start AVAkiOSC while the helper works: its files and the note stay
+    if (platform === 'win32' && isWindowsHelperRunning()) {
+      isInstalling = true // at once: a check would remove the note
+      installing()
+      return refresh().then(followWindowsHelper)
+    }
+    readOutcome()
+    removeDownloads()
     return refresh().then(followHelper)
+  }
+
+  const installedVersion = () => {
+    try { return fs.readFileSync(path.join(resources, 'update', 'version'), 'utf8').trim() } catch { return null }
+  }
+
+  const untilEnded = async (isRunning) => {
+    while (isRunning()) await new Promise((resolve) => setTimeout(resolve, poll))
+  }
+
+  function isWindowsHelperRunning () {
+    try {
+      const file = path.join(downloads, 'helper.lock')
+      if (Date.now() - fs.statSync(file).mtimeMs > HELPER_SILENT) return false
+      process.kill(Number(fs.readFileSync(file, 'utf8')) || -1, 0)
+      return true
+    } catch (e) {
+      return e.code === 'EPERM'
+    }
+  }
+
+  async function followWindowsHelper () {
+    log('[update] an installation is still running')
+    await untilEnded(isWindowsHelperRunning)
+    // Mostly the setup program has ended this AVAkiOSC by now
+    if (core.isNewer(installedVersion(), version)) {
+      relaunch()
+      return quit()
+    }
+    isInstalling = false
+    state = 'idle'
+    readOutcome()
+    removeDownloads()
   }
 
   function isHelperRunning () {
@@ -197,20 +293,21 @@ function createUpdater ({
     isInstalling = true
     installing()
     error = null
-    while (isHelperRunning()) await new Promise((resolve) => setTimeout(resolve, poll))
-    let installed = null
-    try { installed = fs.readFileSync(path.join(resources, 'update', 'version'), 'utf8').trim() } catch { /* not changed */ }
+    await untilEnded(isHelperRunning)
+    const installed = installedVersion()
     if (core.isNewer(installed, version)) {
       writeNote(installed)
       return restartProgram(execPath)
     }
     isInstalling = false
     state = error ? 'failed' : 'idle'
+    endedAt = now()
   }
 
   // ── Check ──────────────────────────────────────────────────────────────
 
   function status () {
+    if ((state === 'done' || state === 'failed') && now() - endedAt >= DAY) [state, error, updatedFrom] = ['idle', null, null]
     const latest = manifest?.version ?? null
     return {
       version,
@@ -261,7 +358,7 @@ function createUpdater ({
       await checking
       await refresh()
       if (!manifest || wanted !== manifest.version || !core.isNewer(wanted, version)) {
-        throw new Error('This is not the newer version that is known here. Check for updates first')
+        throw new Error('This is not the newest version that is known. Check for updates first')
       }
       if (canInstall() !== true) throw new Error(canInstall())
     } catch (e) {
@@ -274,12 +371,10 @@ function createUpdater ({
     updatedFrom = null
     remove(noteFile)
     work(manifest).catch((e) => {
-      state = 'failed'
       progress = null
-      error = e instanceof core.UpdateError ? e.message : `The update failed: ${e.message}`
       isInstalling = false
       remove(noteFile)
-      log(`[update] ${error}`)
+      end('failed', e instanceof core.UpdateError ? e.message : `The update failed: ${e.message}`)
     })
     return { ok: true }
   }
@@ -319,14 +414,22 @@ function createUpdater ({
     return clean
   }
 
-  /** Ends the apps, starts the helper that goes on when AVAkiOSC has ended, and ends AVAkiOSC. */
-  async function handOver (command, params, options) {
-    await endApps() // the next AVAkiOSC needs their ports, and on Windows they run from the program folder
+  /**
+   * Starts the helper, which waits for AVAkiOSC to end, then ends the apps and AVAkiOSC. The helper comes first: a
+   * crash in between then leaves nothing dark. isSwapped: the files of the new version are in place already.
+   */
+  async function handOver (command, params, options, isSwapped = true) {
+    let failure = null
     try {
       await launch(command, params, options)
     } catch (e) {
-      // The apps are ended, so only a new start brings the kiosk back
-      log(`[update] ${e.message}`)
+      if (!isSwapped) throw new core.UpdateError(`The update cannot be started: ${e.message}`)
+      failure = e
+    }
+    await endApps() // the next AVAkiOSC needs their ports, and on Windows they run from the program folder
+    if (failure) {
+      // Only a new start brings the new version
+      log(`[update] ${failure.message}`)
       relaunch()
     }
     quit()
@@ -336,13 +439,17 @@ function createUpdater ({
 
   const restartProgram = (program) => restart(['-c', RESTART, 'avakiosc-update', String(pid), program, ...args])
 
-  const appImagePart = () => {
+  /** A file beside the AppImage, so that it can change places with it. */
+  const besideAppImage = (name, otherwise) => {
     try {
-      return path.join(path.dirname(fs.realpathSync(env.APPIMAGE)), '.AVAkiOSC-update.part')
+      return path.join(path.dirname(fs.realpathSync(env.APPIMAGE)), name)
     } catch {
-      return path.join(downloads, 'AppImage.part')
+      return path.join(downloads, otherwise)
     }
   }
+  const appImageOld = () => besideAppImage('.AVAkiOSC-old', 'AppImage.old')
+
+  const appImagePart = () => besideAppImage('.AVAkiOSC-update.part', 'AppImage.part')
 
   async function installAppImage (file, to) {
     const target = fs.realpathSync(env.APPIMAGE) // autostart entries point to it, so its name stays
@@ -352,11 +459,16 @@ function createUpdater ({
     try {
       fs.chmodSync(part, 0o755)
       writeNote(to)
+      // The one from before stays until the new one runs. A second name for it costs no space, where that works
+      const old = appImageOld()
+      remove(old)
+      try { fs.linkSync(target, old) } catch { fs.copyFileSync(target, old) }
       fs.renameSync(part, target)
     } finally {
       remove(part)
     }
-    await restartProgram(env.APPIMAGE)
+    await restart(['-c', RESTART_APPIMAGE, 'avakiosc-update', String(pid), startedFile, rolledBackFile, appImageOld(), target,
+      String(startTries), String(goneTries), env.APPIMAGE, ...args])
   }
 
   async function installMac (file, to) {
@@ -389,7 +501,7 @@ function createUpdater ({
       remove(staging)
       remove(zip)
     }
-    await restart(['-c', RESTART_MAC, 'avakiosc-update', String(pid), bundle, oldBundle, ...args])
+    await restart(['-c', RESTART_MAC, 'avakiosc-update', String(pid), startedFile, rolledBackFile, bundle, oldBundle, String(startTries), ...args])
   }
 
   async function installWindows (file, to) {
@@ -411,9 +523,10 @@ function createUpdater ({
     const options = ['/S', '--updated', scope]
     writeNote(to)
     fs.writeFileSync(jobFile, JSON.stringify({
-      pid, exe: execPath, args, cwd: os.homedir(), note: noteFile, setup: [setup, ...options], previous: previous && [previous, ...options]
+      pid, exe: execPath, args, cwd: os.homedir(), note: noteFile, from: version, version: to, runOnce: RUN_ONCE,
+      setup: [setup, ...options], previous: previous && [previous, ...options]
     }))
-    await handOver(node, [script, jobFile], { cwd: downloads, env: cleanEnv() })
+    await handOver(node, [script, jobFile], { cwd: downloads, env: cleanEnv() }, false)
   }
 
   /** The .deb and the unpacked program belong to root. The helper downloads and checks on its own. */

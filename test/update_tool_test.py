@@ -1,6 +1,6 @@
 """The update helper of the Linux kiosk, with a server, keys and folders of its own: python3 test/update_tool_test.py
 (Linux, with openssl). Nothing of the computer is changed: setup and the services are stood in for."""
-import base64, fcntl, hashlib, http.server, importlib.machinery, importlib.util, io, json, os, subprocess, sys, tarfile, tempfile, threading, unittest
+import base64, fcntl, hashlib, http.server, importlib.machinery, importlib.util, io, json, os, socket, subprocess, sys, tarfile, tempfile, threading, unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -92,7 +92,7 @@ class Case(unittest.TestCase):
         values = dict(MANIFEST_URL=f'{self.base}/avakiosc.json', URL_PREFIX=f'{self.base}/download/',
                       PUBLIC_KEYS=(self.public, self.spare_public), STATE_DIR=self.state, WORK_DIR=self.state + '/update',
                       PACKAGE=self.state + '/package.tar.gz', RUN_DIR=self.folder + '/run',
-                      CONFIG_FILE=self.folder + '/config.yaml', APP_VERSION_FILE=self.folder + '/nodeapps.py',
+                      CONFIG_FILE=self.folder + '/config.yaml',
                       STABLE_SECONDS=10, HEALTH_SECONDS=40)
         for name, value in values.items():
             setattr(self.tool, name, value)
@@ -230,7 +230,7 @@ class Updates(Case):
     """run and resume, with the setup script and the services stood in for"""
 
     def setUp(self):
-        super().setUp()
+        Case.setUp(self)
         self.write(self.state + '/version', '0.3.1\n')
         with open(self.tool.PACKAGE, 'wb') as f:
             f.write(package('0.3.1'))
@@ -431,6 +431,143 @@ class Updates(Case):
         self.assertEqual(self.tool.get_status()['state'], 'failed')
 
 
+class WayBack(Case):
+    setUp, run_setup, status, kept, left, goes_back = (Updates.setUp, Updates.run_setup, Updates.status,
+                                                       Updates.kept, Updates.left, Updates.goes_back)
+
+    def test_with_little_space_left(self):
+        """What the new version filled must not keep the kiosk on it"""
+        def run_setup(root):
+            result = self.run_setup(root)
+            self.tool.FREE_EXTRA = 10 ** 18   # the disk is full now, for what a new download would need
+            return result
+        self.tool.run_setup = run_setup
+        self.publish()
+        self.broken['0.3.2'] = 'health'
+        self.tool.do_run()
+        self.assertEqual(self.status()['error'], 'The new version did not start. Version 0.3.1 is back')
+        self.assertEqual(self.setups, ['0.3.2', '0.3.1'])
+
+    def test_when_the_note_cannot_be_written(self):
+        real = self.tool.write_json
+
+        def write_json(path, value, mode=0o600):
+            if value.get('phase') == 'old':
+                raise OSError(28, 'No space left on device')
+            real(path, value, mode)
+        self.tool.write_json = write_json
+        self.goes_back('health', 'The new version did not start. Version 0.3.1 is back')
+
+    def test_when_a_start_cannot_be_counted(self):
+        self.cut_off()
+        real = self.tool.write_json
+
+        def write_json(path, value, mode=0o600):
+            if path == self.tool.note_path():
+                raise OSError(28, 'No space left on device')
+            real(path, value, mode)
+        self.tool.write_json = write_json
+        self.tool.do_run(resuming=True)
+        self.assertEqual((self.setups, self.status()['error']),
+                         (['0.3.1'], 'The new version could not be installed. Version 0.3.1 is back'))
+
+    def cut_off(self):
+        os.makedirs(self.tool.WORK_DIR)
+        data = package('0.3.2')
+        with open(self.tool.next_package(), 'wb') as f:
+            f.write(data)
+        self.tool.write_json(self.tool.note_path(), {'from': '0.3.1', 'to': '0.3.2', 'sha256': hashlib.sha256(data).hexdigest(),
+                                                     'tries': 0, 'phase': 'new', 'before': {}})
+
+    def test_cut_after_the_new_package_was_taken_on_a_full_disk(self):
+        self.cut_off()
+        os.replace(self.tool.next_package(), self.tool.PACKAGE)
+
+        def write_json(path, value, mode=0o600):
+            if path == self.tool.note_path():
+                raise OSError(28, 'No space left on device')
+            real(path, value, mode)
+        real, self.tool.write_json = self.tool.write_json, write_json
+        self.assertEqual(self.tool.do_run(resuming=True), 0)
+        self.assertEqual((self.setups, self.status()['state']), ([], 'done'))
+
+    def test_names_the_version_that_is_really_restored(self):
+        """An update by hand was cut off between the package and the record"""
+        with open(self.tool.PACKAGE, 'wb') as f:
+            f.write(package('0.3.0'))
+        self.publish()
+        self.broken['0.3.2'] = 'health'
+        self.tool.do_run()
+        self.assertEqual(self.status()['error'], 'The new version did not start. Version 0.3.0 is back')
+
+
+class Hangs(Case):
+    def test_a_web_server_that_trickles(self):
+        server = socket.socket()
+        server.bind(('127.0.0.1', 0))
+        server.listen()
+        self.addCleanup(server.close)
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+
+        def trickle():
+            connection = server.accept()[0]
+            with connection:
+                connection.sendall(b'HTTP/1.1 200 OK\r\n')
+                connection.recv(1024)
+                while not stop.wait(0.2):
+                    try:
+                        connection.sendall(b'x')
+                    except OSError:
+                        return
+
+        def never_ends_the_first_line():
+            connection = server.accept()[0]
+            with connection:
+                connection.recv(1024)
+                while not stop.wait(0.2):
+                    try:
+                        connection.sendall(b'H')
+                    except OSError:
+                        return
+        self.tool.ANSWER_SECONDS = 1
+        self.write(self.tool.CONFIG_FILE, f'web_port: {server.getsockname()[1]}\n')
+        for serve, answers in ((trickle, True), (never_ends_the_first_line, False)):
+            threading.Thread(target=serve, daemon=True).start()
+            result = []
+            asking = threading.Thread(target=lambda: result.append(self.tool.web_answers()), daemon=True)
+            asking.start()
+            asking.join(8)
+            self.assertEqual(result, [answers], serve.__name__)
+
+    def test_a_port_that_is_none(self):
+        self.write(self.tool.CONFIG_FILE, 'web_port: 99999\n')
+        self.assertFalse(self.tool.web_answers())
+
+    def test_the_job_has_an_end(self):
+        done = mock.Mock(returncode=0)
+        with mock.patch.object(self.tool.subprocess, 'run', return_value=done) as run:
+            self.tool.launch()
+        limit = [part for part in run.call_args[0][0] if part.startswith('--property=RuntimeMaxSec=')]
+        self.assertEqual(len(limit), 1)
+        longest = self.tool.DOWNLOAD_SECONDS + 2 * (self.tool.SETUP_SECONDS + self.tool.HEALTH_SECONDS + self.tool.STABLE_SECONDS)
+        self.assertGreater(int(limit[0].rsplit('=', 1)[1]), longest)
+
+    def test_no_start_while_an_update_by_hand_runs(self):
+        os.makedirs(self.tool.WORK_DIR)
+        self.tool.is_running = lambda: False
+        launched = []
+        self.tool.launch = lambda: launched.append(1)
+        with open(self.tool.WORK_DIR + '/lock', 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.refused('already running', self.tool.do_start)
+        self.assertEqual(launched, [])
+        self.assertFalse(os.path.exists(self.tool.RUN_DIR + '/status.json'))
+        self.write(self.state + '/version', '0.3.1\n')
+        self.tool.do_start()
+        self.assertEqual(launched, [1])
+
+
 class Commands(Case):
     def main(self, *args):
         with mock.patch.dict(os.environ):
@@ -469,10 +606,14 @@ class Commands(Case):
         self.refused('older', self.tool.newest_into, tempfile.mkdtemp(dir=self.folder))
 
     def test_installed_version(self):
-        self.write(self.tool.APP_VERSION_FILE, "x = 1\nVERSION = '0.2.5'   # y\n")
-        self.assertEqual(self.tool.installed_version(), '0.2.5')
+        self.assertIsNone(self.tool.installed_version())   # nothing of root says: nothing is installed over it
+        with open(self.tool.PACKAGE, 'wb') as f:
+            f.write(package('0.2.9'))
+        self.write(self.state + '/version', '')            # cut off while it was written
+        self.assertEqual(self.tool.installed_version(), '0.2.9')
         self.write(self.state + '/version', '0.3.1\n')
         self.assertEqual(self.tool.installed_version(), '0.3.1')   # the record of root counts
+        self.assertNotIn('/opt/avakiosc', open(TOOL).read())      # the app files belong to the kiosk user
 
 
 class Health(Case):

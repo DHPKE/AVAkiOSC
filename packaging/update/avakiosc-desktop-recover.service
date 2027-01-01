@@ -1,0 +1,14 @@
+# An update of the unpacked AVAkiOSC (install-rpi4.sh) moves the old program aside and the new one to its place. If
+# the power is cut in between, this puts the old one back. It has to be outside of the program folder.
+[Unit]
+Description=Put AVAkiOSC back after an update that was cut off
+ConditionPathExists=!/opt/AVAkiOSC
+ConditionPathIsDirectory=/opt/AVAkiOSC.old
+Before=display-manager.service getty@tty1.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/mv /opt/AVAkiOSC.old /opt/AVAkiOSC
+
+[Install]
+WantedBy=multi-user.target

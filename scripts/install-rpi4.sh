@@ -184,7 +184,7 @@ elif [[ -z "$DIRECT_VIDEO" ]]; then
     DIRECT_VIDEO=installed   # run again without options: an update of what is there
   elif [[ -d "$DIRECT_VIDEO_DIR" ]]; then
     echo "ERROR: the kiosk with direct video output was not installed completely." >&2
-    echo "Use --direct-video with the package again, or --no-direct-video to go back to the desktop app." >&2
+    echo "Run get-avakiosc.sh --pi again, with --direct-video and the package, or with --no-direct-video to go back to the desktop app." >&2
     exit 1
   fi
 fi
@@ -288,6 +288,26 @@ install_program() {  # $1 = unpacked AppImage
   sync
   sudo rm -rf "$old"
 }
+# A power cut between the two renames of a replacement (also by the Update button) leaves no program, and nothing
+# in the program folder could repair that
+RECOVER=avakiosc-desktop-recover.service
+sudo tee "/etc/systemd/system/$RECOVER" >/dev/null <<UNIT
+[Unit]
+Description=Put AVAkiOSC back after an update that was cut off
+ConditionPathExists=!${INSTALL_DIR}
+ConditionPathIsDirectory=${INSTALL_DIR}.old
+Before=display-manager.service getty@tty1.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/mv ${INSTALL_DIR}.old ${INSTALL_DIR}
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+sudo systemctl daemon-reload || true
+sudo systemctl enable "$RECOVER" >/dev/null 2>&1 || echo "WARNING: $RECOVER is not enabled" >&2
+
 echo "Installing to ${INSTALL_DIR}..."
 install_program "$TMPDIR_WORK/squashfs-root"
 
@@ -819,7 +839,7 @@ if [[ -n "$DIRECT_VIDEO" ]]; then
   echo "AVAkiOSC with direct video output installed successfully."
   echo "  Web admin   : http://$(hostname -I | awk '{print $1}'):$(sudo sed -n 's/^web_port: *//p' /etc/avakiosc/config.yaml)"
   echo "  Config      : /etc/avakiosc/config.yaml"
-  echo "  Way back    : bash install-rpi4.sh --no-direct-video"
+  echo "  Way back    : bash get-avakiosc.sh --pi --no-direct-video"
   exit 0
 fi
 

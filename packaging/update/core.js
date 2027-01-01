@@ -24,7 +24,7 @@ const SPARE_SPACE = 100 * 1024 ** 2
 
 const OFFLINE = 'github.com cannot be reached. Is this device connected to the internet?'
 const NOTHING = 'No updates are published at the moment. Try again later'
-const BROKEN = 'The list of updates is damaged. Nothing was installed'
+const BROKEN = 'The information about the update is not valid. Nothing was changed' // the words of the kiosk (app/update-tool.py)
 
 /** A sentence that a person can read. */
 class UpdateError extends Error {}
@@ -66,7 +66,7 @@ function readManifest (bytes) {
     throw new UpdateError(BROKEN)
   }
   const isSigned = KEYS.some((key) => crypto.verify(null, payload, crypto.createPublicKey({ key: Buffer.from(key, 'base64'), format: 'der', type: 'spki' }), signature))
-  if (!isSigned) throw new UpdateError('The list of updates is not signed by AVAkiOSC. Nothing was installed')
+  if (!isSigned) throw new UpdateError('The signature of the update is wrong. Nothing was changed')
   let manifest
   try { manifest = JSON.parse(payload.toString('utf8')) } catch { throw new UpdateError(BROKEN) }
   if (manifest?.app !== 'avakiosc' || !parseVersion(manifest.version) || typeof manifest.files !== 'object' || !manifest.files) throw new UpdateError(BROKEN)
@@ -140,7 +140,7 @@ async function download (file, target, onProgress = () => {}, stall = STALL_TIME
       isWriting = false
       onProgress(Math.floor(length / file.size * 100))
     }
-    if (length !== file.size || hash.digest('hex') !== file.sha256) throw new UpdateError('The downloaded file is damaged or incomplete. Nothing was installed')
+    if (length !== file.size || hash.digest('hex') !== file.sha256) throw new UpdateError('The download is not the file that was published. Nothing was changed')
     isWriting = true
     fs.fsyncSync(handle)
   } catch (e) {
@@ -148,7 +148,7 @@ async function download (file, target, onProgress = () => {}, stall = STALL_TIME
     handle = null
     fs.rmSync(target, { force: true })
     if (e instanceof UpdateError) throw e
-    throw new UpdateError(isWriting ? `The download cannot be saved: ${e.message}` : 'The download was interrupted. Check the connection to the internet and try again')
+    throw new UpdateError(isWriting ? `The download cannot be saved: ${e.message}` : 'The download broke off. Try again')
   } finally {
     clearTimeout(timer)
     if (handle !== null) fs.closeSync(handle)

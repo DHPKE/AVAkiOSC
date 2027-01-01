@@ -170,6 +170,11 @@ describe('web admin: the group Update', () => {
     assert.deepEqual([never.latest, never.checked, never.install, never.notes], ['Not checked yet', '', '', ''])
   })
 
+  test('not "Up to date" while the new version is still being installed', () => {
+    const v = view(u({ version: '0.3.2', latest: '0.3.2', state: 'installing' }))
+    assert.equal(v.latest, 'Version 0.3.2 is being installed')
+  })
+
   test('nothing can be pressed while something is on the way', () => {
     for (const v of [view(u({ state: 'checking' })), view(newer(), 'checking')]) {
       assert.deepEqual([v.latest, v.canCheck, v.canInstall, v.progress], ['Checking…', false, false, null])

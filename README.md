@@ -83,9 +83,9 @@ Since 0.3.1 every kind of device has an **Update** button: web admin, **System**
 | Device | What happens |
 |---|---|
 | Windows | Installs and starts AVAkiOSC again. If it is installed for all users, Windows asks for permission on the screen of that computer |
-| macOS | Replaces AVAkiOSC.app and starts it again. It has to be in a folder that you may change, such as Applications |
-| Linux AppImage | Replaces the file, under the same name, and starts it again |
-| Linux `.deb`, Raspberry Pi app | Installs and starts again. The user needs the right to install programs, and a running desktop session |
+| macOS | Replaces AVAkiOSC.app and starts it again. It has to be in a folder that you may change, such as Applications. The builds have no Apple certificate, so macOS may ask again for access to the local network, camera or microphone: look at the screen after an update |
+| Linux AppImage | Replaces the file, under the same name, and starts it again. If the new version does not start, the former one comes back |
+| Linux `.deb`, Raspberry Pi app | Installs and starts again. Whoever is logged in at the computer can update it, without administrator rights. It needs a running desktop session and `pkexec` |
 | Linux kiosk | Installs the new version. If it does not start, the former version comes back. After a power cut it finishes at the next start |
 
 Where the button cannot work, it is switched off and says why. Then update by hand.
@@ -603,6 +603,7 @@ kiosk: true
 | Install Node.js | Desktop app | Included in AVAkiOSC |
 | Update | Desktop app that was not installed (started from the source) | Only an installed AVAkiOSC can update itself |
 | Update | Linux `.deb` or Raspberry Pi app, for a user who may not install programs or without a desktop session | Update AVAkiOSC on this computer with its package, because this user may not install programs |
+| Update | Linux `.deb` or Raspberry Pi app on a system without `pkexec` | This computer has no pkexec. Install the package pkexec for the Update button, or update AVAkiOSC with its package |
 | Update | macOS, started from the disk image | Move AVAkiOSC to the Applications folder first |
 | Update | Linux kiosk from an old installation without an install record | This kiosk was installed without an install record: update it with get-avakiosc.sh --update |
 
