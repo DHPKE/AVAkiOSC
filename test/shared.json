@@ -22,7 +22,9 @@
     ["SRT://camera:9000", null],
     ["http://", null],
     ["example.com:99999", null],
-    ["http://two words/", null]
+    ["http://two words/", null],
+    ["/just/a/path", null],
+    ["http:///just/a/path", null]
   ],
   "switches": [
     [null, true],
@@ -43,7 +45,9 @@
     ["false", false],
     ["no", false],
     ["", false],
-    ["maybe", false]
+    ["maybe", false],
+    [[1], false],
+    [{}, false]
   ],
   "allowed_ips": [
     [[], "10.0.0.5", true],

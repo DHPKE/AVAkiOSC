@@ -53,10 +53,14 @@ window.addEventListener('click', (event) => {
 
 /** In the world of the page, whose own functions these are. */
 function replaceDialogs (isKiosk, isSuppressed) {
-  // As if cancelled. Electron would throw, and in frames it puts its own function there after this script
-  // An accessor, which ignores that. Configurable, so that a page can still have a "const prompt" of its own
-  const noPrompt = () => null
-  if (isSuppressed) Object.defineProperty(window, 'prompt', { get: () => noPrompt, set: () => {}, enumerable: true, configurable: true })
+  // As if cancelled. Electron would throw, and in frames it puts its own function there after this script, which has
+  // to be ignored. A page's own function counts: its scripts run as document.currentScript, or after the loading.
+  // Configurable, so that a page can still have a "const prompt" of its own
+  if (isSuppressed) {
+    let prompt = () => null
+    const set = (value) => { if (document.currentScript || document.readyState !== 'loading') prompt = value }
+    Object.defineProperty(window, 'prompt', { get: () => prompt, set, enumerable: true, configurable: true })
+  }
   if (!isKiosk) return
   window.print = () => {}
   // This script does not run in an empty frame that a page makes for printing. The page reaches it through here

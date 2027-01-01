@@ -5,6 +5,7 @@ const fs = require('fs')
 const path = require('path')
 const { pipeline } = require('stream/promises')
 const { Transform } = require('stream')
+const { isOn } = require('../config')
 
 const MAX_UPLOAD = 1024 * 1024 * 1024
 const MAX_BODY = 1024 * 1024
@@ -77,7 +78,7 @@ function createAppRoutes (manager, kiosk) {
     restart: (name) => manager.restart(name),
     retry: (name) => manager.reinstall(name),
     reinstall: (name) => manager.reinstall(name),
-    autostart: (name, body) => manager.setAutostart(name, body.enabled),
+    autostart: (name, body) => manager.setAutostart(name, body.enabled !== undefined && body.enabled !== null && isOn(body.enabled)),
     inputs: (name, body) => manager.setInputs(name, body.inputs),
     page: (name, body) => manager.setPage(name, body.page),
     show: (name, body) => kiosk.show(getUrl(name, body.page)),
@@ -90,7 +91,7 @@ function createAppRoutes (manager, kiosk) {
       if (!name) return { enabled: manager.isEnabled(), runtime: manager.runtimeInfo(), home: kiosk.getHomeApp() || null, apps: manager.list() }
       if (action === 'log') return { log: manager.getLog(name) }
       if (action === 'data') return manager.getData(name)
-      return null
+      throw new HttpError(405, 'This address does not take GET')
     }
     // Another website that is open in the browser of the administrator cannot send this header
     if (!req.headers['x-avakiosc']) throw new Error('The header X-AVAkiOSC is missing')

@@ -40,8 +40,8 @@ function readBytes (req, limit, tooLong) {
 async function readBody (req) {
   const bytes = await readBytes(req, MAX_BODY, 'The request is too long')
   let body
-  try { body = JSON.parse(bytes.toString('utf8')) } catch { throw new Error('The request is not valid JSON') }
-  if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new Error('Send a JSON object')
+  try { body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) } catch { throw new Error('The request is not valid JSON') }
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new Error('The request must be a JSON object')
   return body
 }
 
@@ -90,9 +90,16 @@ function createWebApi ({ config, page, status, getSettings, postSettings, comman
     },
     // The operating system turns the screen and has a keyboard of its own
     'GET /api/screen': () => ({ rotation: 'normal', output: null }),
-    'POST /api/screen': unavailable('rotation'),
-    'GET /api/keyboard': () => ({ available: false, enabled: false, running: false }),
-    'POST /api/keyboard': unavailable('keyboard'),
+    'POST /api/screen': async (req) => {
+      await readBody(req)
+      return unavailable('rotation')()
+    },
+    'GET /api/keyboard': () => ({ available: false, reason: features().keyboard, enabled: false, running: false }),
+    'POST /api/keyboard': async (req) => {
+      const { enabled } = await readBody(req)
+      if (typeof enabled !== 'boolean') throw new Error('enabled has to be true or false')
+      return enabled ? unavailable('keyboard')() : { ok: true } // what is off can be switched off
+    },
     'GET /api/network': () => network.state(),
     'POST /api/network': async (req, res) => trial(res, network.try, await readBody(req)),
     'POST /api/network/keep': (req, res) => trial(res, network.keep),
@@ -115,7 +122,8 @@ function createWebApi ({ config, page, status, getSettings, postSettings, comman
   async function trial (res, what, body) {
     if (features().network !== true) throw new Error(features().network)
     const { answer, afterwards } = await what(body)
-    if (afterwards) res.once('close', afterwards)
+    // The browser may be gone already, and then 'close' does not come again
+    if (afterwards) res.destroyed ? afterwards() : res.once('close', afterwards)
     return answer
   }
 
@@ -136,14 +144,14 @@ function createWebApi ({ config, page, status, getSettings, postSettings, comman
       throw new Error('Bad request')
     }
 
-    if (req.method !== 'GET' && isForeign(req)) throw new HttpError(403, 'Not allowed from another website')
+    if (req.method !== 'GET' && isForeign(req)) throw new HttpError(403, 'Request from another site refused')
 
     // Basic auth
     const credentials = Buffer.from((req.headers.authorization || '').replace('Basic ', ''), 'base64').toString()
     const colon = credentials.indexOf(':')
     const isUser = isSame(credentials.slice(0, colon), config().web_user)
     if (!isSame(credentials.slice(colon + 1), config().web_pass) || !isUser) {
-      return sendJson(res, 401, { error: 'The user name or password is wrong' }, { 'WWW-Authenticate': 'Basic realm="AVAkiOSC Admin"' })
+      return sendJson(res, 401, { error: 'Wrong user name or password' }, { 'WWW-Authenticate': 'Basic realm="AVAkiOSC Admin"' })
     }
 
     // /api/apps... → uploaded Node.js apps and Node-RED flows
@@ -155,7 +163,11 @@ function createWebApi ({ config, page, status, getSettings, postSettings, comman
     }
 
     const route = routes[`${req.method} ${url.pathname}`] || backgroundRoute(req.method, url.pathname)
-    if (!route) throw new HttpError(404, `There is nothing at ${req.method} ${url.pathname}`)
+    if (!route) {
+      const isThere = url.pathname === '/' || Object.keys(routes).some((key) => key.split(' ')[1] === url.pathname) ||
+        backgroundRoute('GET', url.pathname)
+      throw isThere ? new HttpError(405, `This address does not take ${req.method}`) : new HttpError(404, 'Not found')
+    }
     const result = await route(req, res)
     if (Buffer.isBuffer(result?.data)) return sendPicture(res, result)
     sendJson(res, 200, result)

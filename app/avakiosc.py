@@ -52,6 +52,10 @@ state = {
     'screensaver_script_id': None,
     'screensaver_since': 0,
     'woken_at': float('-inf'),   # the last end of the screensaver: counts as input
+    'commands': 0,               # that said what is on the screen: what was on its way for an earlier one is dropped
+    'unsent': False,             # the browser has not taken wanted_url yet
+    'silent_since': None,        # the first navigation that nothing has been heard of since
+    'deaths': [],                # (page, time) when the browser or the page was gone by itself
     'screensaver_at': None,       # WPE: when it follows the start page, which loads first
     'cursor_script_id': None,
     'player_address': None,       # WPE: of the player, once a stream was shown
@@ -176,6 +180,8 @@ def wait_for_local_url(url, timeout=60):
                 page = (parsed.path or '/') + (f'?{parsed.query}' if parsed.query else '')
                 connection.request('GET', quote(page, safe="/?&=%:#+,;@!$'()*-._~"), headers={'Accept': 'text/html,*/*;q=0.8'})
                 status = connection.getresponse().status
+            except socket.timeout:
+                return True   # it is there, only slow: the browser can wait longer
             finally:
                 connection.close()
             if status != 404 and status < 500:
@@ -435,7 +441,7 @@ def set_test_mode(value):
         show_page(start_page())
     elif state['on_test_picture']:
         state['stopped'] = state['stopped_below']
-        goto_url('about:blank' if state['stopped'] else state['before_test'] or home_url())
+        show_wanted('about:blank' if state['stopped'] else state['before_test'] or home_url(), next_command())
     schedule_auto_reset()
 
 
@@ -561,11 +567,18 @@ def set_hardware_video(value):
             restart_browser()
 
 
-def launch_chrome(target_url=None):
-    """Launch the browser process (Chromium or WPE, see browser_engine)"""
+def launch_chrome(target_url=None, number=None):
+    """Launch the browser process (Chromium or WPE, see browser_engine). number: of the command that asks for it."""
     with state['browser_lock']:
+        if number is not None and number != state['commands']:   # a later command has said what to show
+            if state['chrome_process']:
+                return
+            target_url = restart_url()
         state['browser_wanted'] = True
-        _launch_browser(target_url)
+        if state['chrome_process'] and target_url:
+            show_wanted(target_url)   # started by somebody else meanwhile
+        else:
+            _launch_browser(target_url)
 
 
 def _launch_browser(target_url=None):
@@ -582,6 +595,7 @@ def _launch_browser(target_url=None):
     state['on_test_picture'] = url == state['test_picture']
     state['wanted_url'] = url
     state['failures'], state['loading_since'], state['shown_url'], state['crashed'] = 0, None, None, False
+    state['unsent'], state['silent_since'] = False, None
     watch_app(url)
     # the browser starts at once, with the waiting page when the app of the address is not there yet
     problem = app_problem(url)
@@ -658,9 +672,11 @@ def cursor_script():
     """Hides the mouse pointer on the page. A stylesheet object, because a page's own security
     policy can refuse a <style> element."""
     css = '*,*::before,*::after{cursor:none!important}' if state['config'].get('hide_cursor') else ''
-    return ("(()=>{let s=window.__avk_cursor;if(!s){s=window.__avk_cursor=new CSSStyleSheet();"
-            "document.adoptedStyleSheets=[...document.adoptedStyleSheets,s]}"
-            f"s.replaceSync('{css}')}})()")
+    # also the frames that are there already. One from another server gets it with its next load
+    return ("(function hide(w){try{let s=w.__avk_cursor;if(!s){s=w.__avk_cursor=new w.CSSStyleSheet();"
+            "w.document.adoptedStyleSheets=[...w.document.adoptedStyleSheets,s]}"
+            f"s.replaceSync('{css}')}}catch(e){{}}"
+            "for(let i=0;i<w.frames.length;i++)hide(w.frames[i])})(window)")
 
 
 def apply_cursor(tab):
@@ -719,7 +735,7 @@ def open_here(tab, url):
 def on_frame_navigated(frame):
     if not frame.get('parentId'):
         state['main_frame'] = frame.get('id')
-        state['loading_since'] = None
+        state['loading_since'] = state['silent_since'] = None
         state['shown_url'] = frame.get('unreachableUrl') or frame.get('url', '') + frame.get('urlFragment', '')
 
 
@@ -779,9 +795,10 @@ def tab_call(method, **params):
                     _connect_devtools()
                 if is_navigation:
                     state['loading_since'], state['shown_url'] = time.monotonic(), None
+                    state['silent_since'] = state['silent_since'] or state['loading_since']
                 answer = state['chrome_tab'].call_method(method, _timeout=NAVIGATE_TIMEOUT if is_navigation else 5, **params) or {}
                 if is_navigation:
-                    state['loading_since'] = None
+                    state['loading_since'] = state['silent_since'] = None
                 return answer
             except Exception as e:
                 error = e
@@ -789,6 +806,8 @@ def tab_call(method, **params):
                 if is_navigation and type(e).__name__ == 'TimeoutException' and devtools_answers():
                     return {}
         _close_tab()   # the browser monitor connects again
+        if is_navigation:
+            state['loading_since'] = None   # nothing is on its way
         logger.error(f"{method}: {error}")
         return None
 
@@ -899,7 +918,9 @@ def check_browser():
                 if state['hardware_video'] and time.monotonic() - state['hardware_video'][1] < VIDEO_START_TIME:
                     video_crashed()
                 _terminate_browser()
-            _launch_browser(restart_url())
+                _launch_browser(url_after_crash())
+            else:
+                _launch_browser(restart_url())
         elif browser_engine() != 'wpe' and not state['chrome_tab']:
             _connect_devtools()
             logger.info("Chrome connected")
@@ -924,6 +945,9 @@ PAGE_STATE = ("location.protocol==='chrome-error:'?'chrome-error:':(s=>s===404||
 NAVIGATE_TIMEOUT = 5     # then the browser is left to go on by itself, and commands do not wait any longer
 LOAD_TIMEOUT = 2 * 60
 MAX_PAUSE = 30
+TRY_ANYWAY = 60          # seconds of "does not answer", then a browser with a proxy of its own tries nevertheless
+CRASH_LIMIT = 3          # so often within CRASH_TIME the same page takes the browser down, then the start page is shown
+CRASH_TIME = 10 * 60
 PROBE_TIMEOUT = 5
 APP_CHECK = 5            # seconds between two looks at whether the app on the screen was started again
 WAITING_PAGE = ('<!DOCTYPE html><meta charset="utf-8"><title>__TITLE__</title>'
@@ -964,6 +988,8 @@ def probe(url, who='The server'):
         return f'{who} answers with error {e.code} for {parts.path or "/"}' if e.code == 404 or e.code >= 500 else ''
     except (InvalidURL, ValueError):
         return ''   # an address that only the browser understands
+    except socket.timeout:
+        return ''   # connected, and only slow. A connection that is not made in time comes as URLError.
     except (OSError, HTTPException) as e:
         if 'CERTIFICATE' in str(e):
             return ''   # the browser may do better
@@ -992,7 +1018,7 @@ def waiting_page(url, reason):
 
 def wait_for(url, reason, pause=1):
     """Notes that url is waited for; returns the page to show meanwhile"""
-    state['wait'] = {'url': url, 'next': time.monotonic() + pause, 'reason': reason}
+    state['wait'] = {'url': url, 'next': time.monotonic() + pause, 'reason': reason, 'since': time.monotonic()}
     return waiting_page(url, reason)
 
 
@@ -1034,13 +1060,14 @@ def follow_app():
         with state['browser_lock']:
             if state['app'] is app and not is_black() and not state['on_test_picture']:
                 logger.info(f"{app['name']} was started again, loading its page")
-                goto_url(url, below_screensaver=state['screensaver_overlay'])
+                show_wanted(url, below_screensaver=state['screensaver_overlay'])
 
 
 def watch_page():
     """One look at the page: waits for what is not there yet, and for errors, which Chromium would keep for good.
     A screensaver over the page stays."""
-    if browser_engine() == 'wpe' or is_black() or state['on_test_picture'] or not state['chrome_tab'] or not state['wanted_url']:
+    if browser_engine() == 'wpe' or is_black() or state['unsent'] or state['on_test_picture'] or not state['chrome_tab'] \
+            or not state['wanted_url']:
         return
     tab, url, wait = state['chrome_tab'], state['wanted_url'], state['wait']
     if not url.startswith(('http', 'file:')):
@@ -1049,6 +1076,10 @@ def watch_page():
         if time.monotonic() < wait['next']:
             return
         problem = app_problem(url) if state['app'] else probe(url)
+        # a proxy that only the browser knows. Without one, it would only show its error page again and again
+        if not state['app'] and problem.endswith('does not answer yet') and '--proxy-' in browser_command() \
+                and time.monotonic() - wait['since'] >= TRY_ANYWAY:
+            problem = ''
         with state['browser_lock']:
             if state['wait'] is not wait or state['wanted_url'] != url or is_black():
                 return
@@ -1058,9 +1089,10 @@ def watch_page():
                     wait['reason'] = problem
                     tab_command('Runtime.evaluate', expression="{const s=document.getElementById('s');if(s&&location.protocol==='data:')"
                                                                f"s.textContent={json.dumps(problem)}}}")
-            else:
+            elif tab_command('Page.navigate', url=page_of(url)):
                 state['wait'], state['page_pending'] = None, False
-                tab_command('Page.navigate', url=page_of(url))
+            else:
+                wait['next'] = time.monotonic() + 1
         return
     with state['browser_lock']:
         if state['chrome_tab'] is not tab or state['wanted_url'] != url:
@@ -1072,7 +1104,7 @@ def watch_page():
         else:
             value = tab.call_method('Runtime.evaluate', _timeout=5, expression=PAGE_STATE, returnByValue=True).get('result', {}).get('value')
             if value == 'chrome-error:':
-                problem = probe(url) or 'The page cannot be loaded'
+                problem = (app_problem(url) if state['app'] else probe(url)) or 'The page cannot be loaded'
             elif str(value).startswith('error:'):
                 problem = f"The {'app' if state['app'] else 'server'} answers with error {value[6:]}"
             elif state['page_pending']:
@@ -1108,9 +1140,23 @@ def restart_url():
     return None if state['on_test_picture'] or state['on_screensaver'] else state['wanted_url']
 
 
-def restart_browser():
-    """With the page that it shows now"""
+def url_after_crash():
+    """restart_url() for a browser that follows a crash: the start page when this page took it down again and again"""
     url = restart_url()
+    if not url or state['stopped']:
+        return url
+    now = time.monotonic()
+    state['deaths'] = [(page, at) for page, at in state['deaths'] if page == url and now - at < CRASH_TIME] + [(url, now)]
+    if len(state['deaths']) < CRASH_LIMIT:
+        return url
+    state['deaths'] = []
+    logger.warning(f"{short(url)} ended the browser {CRASH_LIMIT} times, showing the start page")
+    return None
+
+
+def restart_browser(url_of=restart_url):
+    """With the page that it shows now"""
+    url = url_of()
     _terminate_browser()
     _launch_browser(url)
 
@@ -1121,11 +1167,12 @@ def restart_hung_page():
         if state['crashed'] and state['was_connected']:   # whatever the watchdog switch says
             state['crashed'], state['page_hangs'] = False, 0
             logger.warning("Starting the browser again after the crash of the page")
-            restart_browser()
+            restart_browser(url_after_crash)
             return
         loading = state['loading_since']
-        # while a server takes its time, Chromium answers nothing either: that is watched as a load, not as a hang
-        is_loading = loading is not None and time.monotonic() - loading < LOAD_TIMEOUT
+        # while a server takes its time, Chromium answers nothing either: that is watched as a load, not as a hang.
+        # Not for ever: a browser that hangs does not get better by being sent a page every minute
+        is_loading = loading is not None and time.monotonic() - min(loading, state['silent_since'] or loading) < LOAD_TIMEOUT
         if not state['was_connected'] or not state['config'].get('watchdog', True) or is_loading:
             state['page_hangs'] = 0
             return
@@ -1134,7 +1181,7 @@ def restart_hung_page():
                 if not state['chrome_tab']:   # and check_browser() cannot connect to it again
                     raise RuntimeError('no connection')
                 state['chrome_tab'].call_method('Runtime.evaluate', _timeout=5, expression='1')
-                state['page_hangs'] = 0
+                state['page_hangs'], state['silent_since'] = 0, None
             except Exception:
                 state['page_hangs'] += 1
         if state['page_hangs'] < PAGE_HANGS:
@@ -1474,6 +1521,7 @@ def _terminate_browser():
     _close_tab()
     state['chrome_browser'] = None
     state['was_connected'] = False
+    state['loading_since'] = state['silent_since'] = None
     
     if state['chrome_process']:
         try:
@@ -1486,21 +1534,51 @@ def _terminate_browser():
     logger.info("Browser terminated")
 
 
-def goto_url(url, below_screensaver=False):
-    """Navigate to URL; True on success"""
+def next_command():
+    """For a command that says what is on the screen; returns its number"""
+    with state['browser_lock']:
+        state['commands'] += 1
+        return state['commands']
+
+
+def goto_url(url, below_screensaver=False, number=None):
+    """Navigate to URL; True on success. Nothing happens when a command came after number, by default the
+    last one at the time of the call."""
+    number = state['commands'] if number is None else number
     problem = app_problem(url)   # outside the lock, as it can take seconds
     # WPE shows nothing at all while a server cannot be reached
     if not problem and browser_engine() == 'wpe' and not is_stream(url) and not can_connect(url):
         problem = 'The server does not answer yet'
     # in one go: nothing may see the new page with the address of the one before
     with state['browser_lock']:
+        if number != state['commands']:
+            return False   # such as a "stop" while the server was asked
         return _goto_url(url, problem, below_screensaver)
+
+
+def show_wanted(url, number=None, below_screensaver=False):
+    """goto_url for what has to be on the screen in the end: what the browser cannot take now is sent
+    again by send_unsent()"""
+    number = state['commands'] if number is None else number
+    if goto_url(url, below_screensaver, number):
+        return
+    with state['browser_lock']:
+        if number == state['commands']:
+            state.update(wanted_url=url, unsent=True, wait=None, shown_url=None, page_pending=False,
+                         on_screensaver=below_screensaver, on_test_picture=url == state['test_picture'])
+
+
+def send_unsent():
+    number, url = state['commands'], state['wanted_url']
+    if state['unsent'] and url and browser_ready():
+        goto_url(url, state['on_screensaver'], number)
 
 
 def _goto_url(url, problem, below_screensaver):
     if state['screensaver_overlay'] and not below_screensaver:
         lift_screensaver(is_now=True)
         state['screensaver_overlay'] = False
+    before = state['wait']
     state['wait'], state['failures'] = None, 0
     watch_app(url)
     page = wait_for(url, problem) if problem else page_of(url)
@@ -1511,18 +1589,18 @@ def _goto_url(url, problem, below_screensaver):
     if ok:
         state['on_screensaver'] = below_screensaver or url.startswith(f'file://{SCREENSAVER_PAGE}')
         state['on_test_picture'] = url == state['test_picture']
-        state['wanted_url'] = url
+        state['wanted_url'], state['unsent'] = url, False
         state['page_pending'] = browser_engine() == 'wpe' and (bool(problem) or not can_connect(page_of(url)))
         logger.info(f"Navigated: {short(url)}")
         schedule_auto_reset()
     else:
-        state['wait'] = None
+        state['wait'] = before
     return ok
 
 
 def refresh_page():
     """Reload current page"""
-    if state['wait'] or state['page_pending']:
+    if state['wait'] or state['page_pending'] or state['unsent']:
         goto_url(state['wanted_url'], below_screensaver=state['screensaver_overlay'])
         return
     if browser_engine() == 'wpe':
@@ -1627,7 +1705,7 @@ def shown_address():
     if not state['chrome_process']:
         return None
     if state['on_test_picture']:
-        return state['before_test'] or state['home_seen']
+        return state['before_test'] or state['home_seen'] or home_url()   # not yet asked for after a start in test mode
     if url and url.startswith(f'file://{SCREENSAVER_PAGE}'):
         return state['home_seen']
     # where somebody went from the wanted page; the player, the waiting page and error pages are not addresses
@@ -1668,6 +1746,7 @@ def init_page_thread():
             time.sleep(1)
             try:
                 publish_state()
+                send_unsent()
                 follow_app()
                 watch_page()
                 last = None
@@ -2195,37 +2274,42 @@ def init_scheduler_thread():
 
 def show_app(name):
     """Shows an uploaded app by its name"""
+    before = state['commands']
     try:
         url = nodeapps.url(str(name or ''))
     except (nodeapps.AppError, OSError) as e:
         logger.warning(f"Show app: {e}")
         return
-    show_page(url)
+    if before == state['commands']:   # asking for the address takes a moment
+        show_page(url)
 
 
 def show_page(url):
     """Opens the page, and the browser first if it is closed"""
-    end_screensaver()
-    state['stopped'] = False
+    with state['browser_lock']:
+        number = next_command()
+        end_screensaver()
+        state['stopped'] = False
     if state['chrome_process']:
-        goto_url(url)
+        show_wanted(url, number)
     else:
-        launch_chrome(url)
+        launch_chrome(url, number)
 
 
 def stop_page():
     """Black until the next command that shows a page. The browser keeps running."""
     with state['browser_lock']:
+        number = next_command()
         state['stopped'] = True
         if state['reset_timer']:
             state['reset_timer'].cancel()
             state['reset_timer'] = None
         end_screensaver()
         state['screensaver_active'] = False
-        if state['chrome_process']:
-            goto_url('about:blank')
+        sent = not state['chrome_process'] or goto_url('about:blank', number=number)
         state['wanted_url'], state['wait'], state['app'] = 'about:blank', None, None
         state['on_test_picture'] = state['page_pending'] = False
+        state['unsent'] = not sent   # such as while the browser starts
 
 
 def reload_command():
@@ -2292,11 +2376,16 @@ def dispatch_command(cmd_name, cmd_params):
     elif cmd_name == 'stop':
         stop_page()
     elif cmd_name == 'restart':
-        end_screensaver()
-        state['stopped'] = False
+        with state['browser_lock']:
+            number = next_command()
+            # the test picture comes again: the address stays that of the page that was under it or shown since
+            if state['config'].get('test_mode') and not url and not state['on_test_picture'] and not state['on_screensaver']:
+                state['before_test'] = state['wanted_url']
+            end_screensaver()
+            state['stopped'] = False
         terminate_chrome()
         time.sleep(1)
-        launch_chrome(url or None)
+        launch_chrome(url or None, number)
     elif cmd_name == 'reload':
         reload_command()
     elif cmd_name == 'clear':

@@ -38,8 +38,8 @@ function createCommands ({ screen, homeUrl, appUrl, change, clear, restartApp, q
     restart_app: () => restartApp(),
     quit_app: () => quit(),
     sync_ntp: () => syncClock(),
-    // The Linux kiosk has this switch
-    hardware_video: () => { throw new Error(features.hardware_video) },
+    // The Linux kiosk has this switch. Here it always counts as on, and nothing is to be done
+    hardware_video: () => {},
     status: () => log('[status]', hideLogin(JSON.stringify(status())))
   }
   for (const name of SWITCHES) commands[name] = (params) => change({ [name]: isOn(params.value) })

@@ -13,6 +13,10 @@ const RETRY_DELAY = 30 * 1000
 const KEYS = ['ipv4.method', 'ipv4.addresses', 'ipv4.gateway', 'ipv4.dns']
 const NOT_A_CARD = /^(lo$|docker|virbr|br-|veth|tun|tap|wg|tailscale|sit|bond\d+$|dummy)/
 const NOTHING_TRIED = 'No settings are being tried. The old ones may be back already'
+const NEEDS_RIGHTS = 'This user may not change the network settings. INSTALL.md, "IP settings on the Linux desktop", says how to allow it. Then restart AVAkiOSC'
+// What polkit has to allow without asking, so that nmcli works without sudo
+const POLKIT = ['settings.modify.system', 'network-control'].map((name) => `org.freedesktop.NetworkManager.${name}:yes`)
+const PERMISSIONS = ['-t', '-f', 'PERMISSION,VALUE', 'general', 'permissions']
 
 // nmcli answers in the language of the computer
 const env = { ...process.env, LC_ALL: 'C' }
@@ -22,6 +26,26 @@ function hasNetworkManager () {
   if (process.platform !== 'linux') return false
   try {
     return execFileSync('nmcli', ['-t', '-f', 'RUNNING', 'general'], { env, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'running'
+  } catch {
+    return false
+  }
+}
+
+/** "auth" would open a password dialog over the kiosk, so only "yes" counts. */
+const allowsPlain = (permissions) => {
+  const lines = permissions.split('\n')
+  return POLKIT.every((line) => lines.includes(line))
+}
+
+/** Whether this user can change the settings: by polkit, or with sudo without a password. */
+function mayChangeNetwork (run = (program, args) => execFileSync(program, args, { env, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] })) {
+  try {
+    if (allowsPlain(run('nmcli', PERMISSIONS))) return true
+  } catch { /* sudo may still do it */ }
+  try {
+    // -l: only asks whether the two commands are allowed
+    for (const command of [['connection', 'modify', 'x'], ['-w', '45', 'connection', 'up', 'x']]) run('sudo', ['-n', '-l', 'nmcli', ...command])
+    return true
   } catch {
     return false
   }
@@ -102,6 +126,7 @@ function createNetwork ({
   let deadline = 0 // of the trial, on a clock that no change of the time moves
   let timer = null
   let queue = Promise.resolve()
+  let lastProblem = ''
 
   /** One change after the other. */
   function inTurn (task) {
@@ -111,10 +136,27 @@ function createNetwork ({
   }
 
   const nmcli = (...args) => run('nmcli', args)
-  // -n: without the right to do this, sudo must not wait for a password
-  const sudo = (...args) => run('sudo', ['-n', 'nmcli', ...args])
-  const modify = (uuid, values, ...options) => sudo('connection', 'modify', ...options, uuid, ...asArguments(values))
-  const up = ({ uuid, device }) => sudo('-w', '45', 'connection', 'up', uuid, 'ifname', device)
+  const mayPlain = () => nmcli(...PERMISSIONS).then(allowsPlain, () => false)
+
+  /** Changes something: plain nmcli where polkit allows it, otherwise with sudo. */
+  async function change (isPlain, args) {
+    if (isPlain) {
+      try {
+        return await nmcli(...args)
+      } catch (e) {
+        if (!/not authorized|insufficient privileges|permission denied/i.test(e.message)) throw e
+      }
+    }
+    try {
+      // -n: without the right to do this, sudo must not wait for a password
+      return await run('sudo', ['-n', 'nmcli', ...args])
+    } catch (e) {
+      throw /(password|authentication) is required|not allowed to|not in the sudoers|spawn sudo ENOENT/i.test(e.message) ? new Error(NEEDS_RIGHTS) : e
+    }
+  }
+
+  const modify = ({ uuid, isPlain }, values, ...options) => change(isPlain, ['connection', 'modify', ...options, uuid, ...asArguments(values)])
+  const up = ({ uuid, device, isPlain }) => change(isPlain, ['-w', '45', 'connection', 'up', uuid, 'ifname', device])
 
   /** The settings of a connection as "name:value" lines. */
   async function details (uuid, fields) {
@@ -193,6 +235,7 @@ function createNetwork ({
   function forget () {
     clearTimeout(timer)
     trial = null
+    lastProblem = ''
     fs.rmSync(file, { force: true })
   }
 
@@ -214,10 +257,10 @@ function createNetwork ({
         const isOld = KEYS.every((key) => now[key] === trial.old[key])
         // Nothing to do, such as after a restart of the computer, which drops what is only tried
         if (isOld && (await read(trial.uuid)).used === trial.used) return forget()
-        if (!isOld) await modify(trial.uuid, trial.old, '--temporary') // the disk has them already
+        if (!isOld) await modify(trial, trial.old, '--temporary') // the disk has them already
         await up(trial)
       } catch (e) {
-        log(`[network] the old settings are not back yet: ${e.message}`)
+        if (e.message !== lastProblem) log(`[network] the old settings are not back yet: ${lastProblem = e.message}`) // tried for good
         if (/unknown connection|no such connection/i.test(e.message)) return forget()
         return revertIn(retryDelay)
       }
@@ -227,7 +270,7 @@ function createNetwork ({
   }
 
   async function makePermanent () {
-    await modify(trial.uuid, trial.new)
+    await modify(trial, trial.new)
     log('[network] the new settings stay')
     forget()
   }
@@ -274,11 +317,11 @@ function createNetwork ({
           throw new Error(`Another device already uses ${settings.address}`)
         }
         const { uuid, device, live, used } = chosen
-        trial = { uuid, device, mode: settings.mode, address: settings.address, before: live, used, isApplied: false, old: await stored(uuid), new: valuesFor(settings) }
+        trial = { uuid, device, mode: settings.mode, address: settings.address, before: live, used, isApplied: false, isPlain: await mayPlain(), old: await stored(uuid), new: valuesFor(settings) }
         try {
           revertIn(seconds * 1000) // the way back first
           write()
-          await modify(uuid, trial.new, '--temporary') // only until the computer starts again
+          await modify(trial, trial.new, '--temporary') // only until the computer starts again
         } catch (e) {
           forget()
           throw e
@@ -346,7 +389,8 @@ function createNetwork ({
     quit () {
       clearTimeout(timer)
       if (!trial || trial.isKeeping) return
-      const script = 'uuid=$1 device=$2; shift 2; sudo -n nmcli connection modify --temporary "$uuid" "$@" && sudo -n nmcli -w 45 connection up "$uuid" ifname "$device"'
+      const how = trial.isPlain ? 'nmcli "$@" || sudo -n nmcli "$@"' : 'sudo -n nmcli "$@"'
+      const script = `uuid=$1 device=$2; shift 2; n() { ${how}; }; n connection modify --temporary "$uuid" "$@" && n -w 45 connection up "$uuid" ifname "$device"`
       // The file stays: the next start sees that the old settings are there, or brings them back
       detach(['-c', script, 'sh', trial.uuid, trial.device, ...asArguments(trial.old)])
     },
@@ -356,4 +400,4 @@ function createNetwork ({
   }
 }
 
-module.exports = { createNetwork, hasNetworkManager, checkNetwork, parseTerseFields, TRIAL_SECONDS }
+module.exports = { createNetwork, hasNetworkManager, mayChangeNetwork, checkNetwork, parseTerseFields, NEEDS_RIGHTS, TRIAL_SECONDS }

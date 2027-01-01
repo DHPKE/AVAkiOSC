@@ -143,6 +143,11 @@ function createScreensaver ({ config, homeUrl, screen, query, overlay, systemIdl
     isShown: () => cover === 'shown',
     isBlocking: () => cover !== 'none',
 
+    /** The return timer has shown the home page: the screensaver may come again, as on the Linux kiosk. */
+    rearm () {
+      isActive = false
+    },
+
     /** A command shows a page. It stays until somebody has been there. */
     lift () {
       close()

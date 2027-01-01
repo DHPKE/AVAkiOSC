@@ -11,6 +11,8 @@ os.environ['XDG_RUNTIME_DIR'] = tempfile.mkdtemp()
 import avakiosc as avk
 import yaml
 
+REAL_TAB_COMMAND = avk.tab_command
+
 
 def patch(test, **values):
     for name, new in values.items():
@@ -371,6 +373,167 @@ class Apps(Base):
         avk.state['stopped'] = True
         self.started = 2
         self.assertEqual(self.follow(), [])
+
+
+class Slow(Base):
+    def server(self, seconds):
+        import http.server
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                time.sleep(seconds)
+                try:
+                    self.send_response(200)
+                    self.end_headers()
+                except OSError:
+                    pass
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f'http://127.0.0.1:{server.server_port}/dash'
+
+    def test_a_slow_page_is_there(self):
+        url = self.server(0.6)
+        patch(self, PROBE_TIMEOUT=0.2)
+        self.assertEqual(avk.probe(url), '')
+        self.assertEqual(avk.probe('http://127.0.0.1:1/'), 'The server does not answer yet')
+
+    def test_a_slow_local_page_is_there_for_wpe(self):
+        url = self.server(1)
+        real = avk.HTTPConnection
+        patch(self, HTTPConnection=lambda host, port, timeout: real(host, port, timeout=0.2))
+        self.assertTrue(avk.wait_for_local_url(url, 0.5))
+
+    def test_after_a_while_the_browser_tries_anyway(self):
+        patch(self, probe=lambda url, who='': f'{who or "The server"} does not answer yet', browser_engine=lambda: 'chromium')
+
+        def after_minutes():
+            avk.wait_for('http://shown/', 'The server does not answer yet', 0)
+            avk.state['wait']['since'] -= 10 * avk.TRY_ANYWAY
+            self.opened.clear()
+            avk.watch_page()
+            return self.opened
+        self.assertEqual(after_minutes(), [])   # the error page of the browser is not to be seen during an outage
+        avk.state['config']['chrome_cmd_template'] = "chromium --proxy-server=192.0.2.1:3128 '{url}'"
+        self.assertEqual((after_minutes(), avk.state['wait']), (['http://shown/'], None))
+
+
+class NotTaken(Base):
+    """The browser cannot take a navigation, such as while it starts or when it hangs"""
+    def setUp(self):
+        super().setUp()
+        self.works = False
+        patch(self, tab_command=lambda method, url='', **more: self.works and (self.opened.append(url or method) or True))
+
+    def send(self):
+        self.works = True
+        self.opened.clear()
+        avk.send_unsent()
+        avk.send_unsent()
+        return self.opened
+
+    def test_stop_is_sent_later(self):
+        self.run_commands(('stop',))
+        self.assertEqual((avk.screen_state(), self.send()), ('black', ['about:blank']))
+
+    def test_goto_after_stop_is_not_lost(self):
+        self.works = True
+        self.run_commands(('stop',))
+        self.works = False
+        self.run_commands(('goto', {'url': 'http://remote/'}))
+        self.assertEqual((avk.screen_state(), avk.restart_url()), ('page', 'http://remote/'))
+        self.assertEqual(self.send(), ['http://remote/'])
+
+    def test_the_waiting_goes_on_when_the_navigation_fails(self):
+        patch(self, probe=lambda url, who='': '', browser_engine=lambda: 'chromium')
+        avk.wait_for('http://shown/', 'The server does not answer yet', 0)
+        avk.watch_page()
+        self.assertIsNotNone(avk.state['wait'])
+        self.works, avk.state['wait']['next'] = True, 0
+        avk.watch_page()
+        self.assertEqual((self.opened, avk.state['wait']), (['http://shown/'], None))
+
+
+class Races(Base):
+    def test_stop_while_a_goto_asks_the_server(self):
+        asking, go_on = threading.Event(), threading.Event()
+        def slow(url):
+            if url == 'http://remote/':
+                asking.set()
+                go_on.wait(5)
+            return ''
+        patch(self, app_problem=slow)
+        goto = threading.Thread(target=avk.show_page, args=('http://remote/',))
+        goto.start()
+        self.assertTrue(asking.wait(5))
+        avk.stop_page()
+        go_on.set()
+        goto.join(5)
+        self.assertEqual((self.opened, avk.screen_state()), (['about:blank'], 'black'))
+
+    def test_a_goto_while_the_browser_starts(self):
+        """chrome_process is not there yet when the command looks, and is when it gets the lock"""
+        avk.launch_chrome('http://remote/', avk.next_command())
+        self.assertEqual(self.opened, ['http://remote/'])
+
+
+    def test_a_goto_while_the_browser_restarts(self):
+        avk.state['chrome_process'] = None
+        restart = avk.next_command()
+        avk.next_command()   # the goto, which the browser could not take
+        avk.state.update(wanted_url='http://remote/', unsent=True)
+        with mock.patch.object(avk, '_launch_browser') as launch:
+            avk.launch_chrome(None, restart)
+        launch.assert_called_once_with('http://remote/')
+
+
+class Hangs(Base):
+    def setUp(self):
+        super().setUp()
+        self.now = 1000.0
+        clock = mock.patch.object(avk.time, 'monotonic', lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.tab = mock.MagicMock()
+        avk.state.update(chrome_tab=self.tab, was_connected=True, crashed=False, page_hangs=0, silent_since=None)
+        self.restart = mock.MagicMock()
+        patch(self, restart_browser=self.restart, tab_command=REAL_TAB_COMMAND, devtools_answers=lambda: True)
+
+    def navigate(self, error):
+        self.tab.call_method.side_effect = error
+        with mock.patch.object(avk, '_connect_devtools'):
+            avk.tab_command('Page.navigate', url='http://shown/')
+        avk.state['chrome_tab'] = self.tab
+
+    def test_a_failed_navigation_is_not_a_load(self):
+        with self.assertLogs(avk.logger, 'ERROR'):
+            self.navigate(OSError('gone'))
+        self.assertIsNone(avk.state['loading_since'])
+
+    def test_a_goto_every_minute_does_not_hide_a_hang(self):
+        TimeoutException = type('TimeoutException', (Exception,), {})
+        for _ in range(10):
+            self.navigate(TimeoutException())
+            self.tab.call_method.side_effect = TimeoutException()
+            for _ in range(6):
+                self.now += 10
+                avk.restart_hung_page()
+        self.restart.assert_called()
+
+
+class CrashLoop(Base):
+    def test_the_start_page_after_three_times(self):
+        avk.state['deaths'] = []
+        self.assertEqual([avk.url_after_crash() for _ in range(2)], ['http://shown/'] * 2)
+        with self.assertLogs(avk.logger, 'WARNING'):
+            self.assertIsNone(avk.url_after_crash())   # the start page
+        self.assertEqual(avk.url_after_crash(), 'http://shown/')
+
+    def test_black_stays_black(self):
+        self.run_commands(('stop',))
+        self.assertEqual([avk.url_after_crash() for _ in range(4)], ['about:blank'] * 4)
 
 
 class Windows(Base):

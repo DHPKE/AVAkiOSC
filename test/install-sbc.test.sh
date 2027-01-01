@@ -39,4 +39,14 @@ out="$(
 )"
 is "Pi: needed packages are kept" "$(grep -c '^kept' <<<"$out")" 2
 is "Pi: the others are removed" "$(tail -n 1 <<<"$out")" "2 packages: htop man-db "
+# A download that broke off leaves no script that later runs would take
+wget() { : > "$3"; return 4; }   # as wget -q -O FILE URL does without network
+HERE="$T"
+( fetch_setup ) >/dev/null 2>&1 || true
+# shellcheck disable=SC2010
+is "no network: no file stays" "$(ls "$T" | grep -c setup-avakiosc || true)" 0
+: > "$T/setup-avakiosc.sh"
+wget() { echo 'echo installer' > "$3"; }
+fetch_setup >/dev/null
+is "an empty one is downloaded again" "$(cat "$T/setup-avakiosc.sh")" "echo installer"
 exit $fail

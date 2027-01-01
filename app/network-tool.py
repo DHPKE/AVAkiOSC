@@ -431,7 +431,7 @@ def try_settings(device, *arguments):
         raise Refused('Other settings are being tried. Keep or undo them first')
     backend = find_backend(device) if DEVICE.fullmatch(device) and device in get_devices() else None
     if not backend:
-        raise Refused(f'The settings of {device} cannot be changed here')
+        raise Refused(f'The settings of {device or "no device"} cannot be changed here')
     settings = check(device, *arguments)
     trial = {'device': device, 'backend': type(backend).__name__, 'settings': settings, 'before': live(device)['address'],
              'deadline': time.monotonic() + TRIAL_SECONDS, 'data': backend.prepare(settings)}

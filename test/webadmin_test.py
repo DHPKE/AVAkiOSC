@@ -194,13 +194,14 @@ class Status(Case):
 
 
 class Login(Case):
-    def test_missing_values_are_those_of_the_desktop_app(self):
-        if os.path.exists(CONFIG + '.last'):   # a file that never had a login, not one that lost it
-            os.remove(CONFIG + '.last')
-        with open(CONFIG, 'w') as f:
-            f.write('start_url: http://a/\n')
-        self.call('GET', '/api/status', auth=('admin', 'changeme'))
-        self.call('GET', '/api/status', status=401)
+    def test_a_file_without_a_login_lets_nobody_in(self):
+        for text in ('start_url: http://a/\n', 'web_user: admin\n', 'web_user: admin\nweb_pass:\n', 'web_pass: changeme\n'):
+            if os.path.exists(CONFIG + '.last'):   # a file that never had a login, not one that lost it
+                os.remove(CONFIG + '.last')
+            with open(CONFIG, 'w') as f:
+                f.write(text)
+            self.call('GET', '/api/status', status=401, auth=('admin', 'changeme'))
+            self.call('GET', '/api/status', status=401, auth=('admin', 'None'))
 
     def test_an_empty_file_lets_nobody_in(self):
         open(CONFIG, 'w').close()
@@ -257,7 +258,7 @@ class Commands(Case):
                            ({'cmd': 'home', 'params': []}, 'params must be an object'), ({'cmd': 'goto', 'params': {'url': 'ftp://x'}}, None),
                            ({'cmd': 'goto', 'params': {'url': 5}}, None), ({'cmd': 'start', 'params': {'url': 'rtsp://x'}}, None),
                            ({'cmd': 'app', 'params': {'name': 'gone'}}, None), ({'cmd': 'app', 'params': {'name': 'none'}}, None),
-                           ({'cmd': 'app'}, 'app needs the name of an app'), ({'cmd': 'set_reset_time'}, 'set_reset_time needs a number of seconds'),
+                           ({'cmd': 'app'}, 'app needs the name of an app'), ({'cmd': 'set_reset_time'}, 'set_reset_time needs a whole number of seconds'),
                            ({'cmd': 'set_reset_time', 'params': {'seconds': 5.5}}, None),
                            ({'cmd': 'quit_app'}, 'This device always runs AVAkiOSC'),
                            ({'cmd': 'launch_at_login', 'params': {'value': 0}}, 'This device always starts AVAkiOSC')):
@@ -347,7 +348,7 @@ class Config(Case):
         self.state_file({'url': None, 'screen': None})
         self.sent.clear()
         self.post('/api/config', {'start_url': 'http://d/'})
-        self.assertEqual(self.sent, [('reload_config',), ('home',)])
+        self.assertEqual(self.sent, [('reload_config',)])   # saving does not open a closed browser
 
     def test_app_at_the_start(self):
         self.app('house', page='')
@@ -490,6 +491,20 @@ class Apps(Case):
                                 ('install_runtime',), ('install_runtime',), ('apply_enabled', True), ('apply_enabled', True)])
         self.assertEqual(self.post('/api/apps/x/dance', status=404), {'error': 'Not found'})
         self.post('/api/apps/x/start', '{', 400)
+
+    def test_the_kiosk_hears_of_the_apps_switch(self):
+        self.patch(nodeapps, 'apply_enabled', lambda enabled: None)
+        self.post('/api/apps/-/enabled', {'enabled': False})
+        self.assertEqual((self.saved()['node_apps_enabled'], self.sent), (False, [('reload_config',)]))
+
+    def test_load_at_start_needs_a_page(self):
+        self.app('house', autostart=False)
+
+        def no_page(name, page=None):
+            raise nodeapps.AppError('This app has no page. Enter one under Data')
+        self.patch(nodeapps, 'url', no_page)
+        self.refused('/api/apps/house/home', None, 'This app has no page. Enter one under Data')
+        self.assertEqual((self.saved().get('start_app'), self.sent), (None, []))
 
     def test_load_at_start_without_a_restart(self):
         self.app('house', autostart=False)

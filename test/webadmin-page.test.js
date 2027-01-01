@@ -12,7 +12,7 @@ const { embed, find } = require('../scripts/sync-webadmin.js')
 const file = (name) => path.join(__dirname, '..', name)
 const HTML = fs.readFileSync(file('electron/webadmin/index.html'), 'utf8').replaceAll('\r', '')
 const pure = HTML.slice(HTML.indexOf('// ── Without the page'), HTML.indexOf('// ── End of the part without the page'))
-const NAMES = ['esc', 'call', 'wholeNumber', 'appPill', 'appRules', 'onScreen', 'whyNot', 'blockedReason', 'once', 'COMMANDS', 'commandLines', 'inputField']
+const NAMES = ['esc', 'call', 'wholeNumber', 'appPill', 'appRules', 'onScreen', 'whyNot', 'blockedReason', 'once', 'COMMANDS', 'commandLines', 'inputField', 'startChanges', 'focusAfter']
 const page = new Function(`${pure}; return { ${NAMES.join(', ')} }`)()
 const unescape = (html) => html.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
 const HOSTILE = `a'b"c<img src=x onerror=alert(1)>\\`
@@ -90,9 +90,50 @@ describe('web admin: words and values', () => {
     assert.equal(page.whyNot(features, 'rotation'), '')
     assert.equal(page.whyNot(undefined, 'quit'), '')
     const desktop = { platform: 'linux', features }
-    assert.equal(page.blockedReason(desktop, { installed: true }, 'install_node'), 'Included in AVAkiOSC')
+    const kiosk = { platform: 'kiosk', features: { install_node: 'Node.js is not available for the processor of this device' } }
+    for (const device of [desktop, kiosk]) {
+      assert.equal(page.blockedReason(device, { installed: true }, 'install_node'), '') // nothing to install
+      assert.equal(page.blockedReason(device, undefined, 'install_node'), '') // not known yet
+    }
     assert.equal(page.blockedReason(desktop, { installed: false }, 'install_node'), '') // the button is what helps
-    assert.equal(page.blockedReason({ platform: 'kiosk', features }, { installed: false }, 'install_node'), 'Included in AVAkiOSC')
+    assert.equal(page.blockedReason(kiosk, { installed: false }, 'install_node'), kiosk.features.install_node)
+    assert.equal(page.blockedReason(desktop, { installed: true }, 'quit'), features.quit)
+  })
+
+  test('Save only says what was changed about the start', () => {
+    const old = { mode: 'website', url: 'http://a/', app: '' }
+    const form = { mode: 'website', url: 'http://a/', app: 'lobby' }
+    assert.deepEqual(page.startChanges(form, old), {})
+    assert.deepEqual(page.startChanges({ ...form, url: 'http://b/' }, old), { start_mode: 'website', start_url: 'http://b/' })
+    assert.deepEqual(page.startChanges({ ...form, mode: 'app' }, old), { start_mode: 'app', start_app: 'lobby' })
+    const app = { mode: 'app', url: 'http://a/', app: 'lobby' }
+    assert.deepEqual(page.startChanges(app, app), {})
+    assert.deepEqual(page.startChanges({ ...app, app: 'hall' }, app), { start_mode: 'app', start_app: 'hall' })
+    assert.deepEqual(page.startChanges({ ...app, page: '/x' }, app), { start_mode: 'app', start_app: 'lobby', start_page: '/x' })
+    assert.deepEqual(page.startChanges({ ...app, mode: 'website' }, app), { start_mode: 'website', start_url: 'http://a/' })
+    // the list of apps is not there: the rest can be saved, but the app cannot be chosen
+    assert.deepEqual(page.startChanges({ ...app, app: '' }, app), {})
+    assert.throws(() => page.startChanges({ ...form, mode: 'app', app: '' }, old), /Choose an app/)
+  })
+
+  test('a field keeps what a line or a number cannot hold', () => {
+    const field = (more) => page.inputField({ name: 'N', label: 'N', type: 'text', ...more })
+    assert.match(field({ value: 'one\ntwo' }), /<textarea [^>]*>\none\ntwo<\/textarea>/)
+    assert.match(field({ value: '\nsecond' }), />\n\nsecond</)
+    assert.match(field({ type: 'number', value: '5,5' }), /<input type="text"[^>]*value="5,5"/)
+    for (const value of ['', '5', '-2.5', '1e3']) assert.match(field({ type: 'number', value }), /<input type="number"/, value)
+  })
+
+  test('the keyboard stays in a row that is drawn again', () => {
+    const button = (code, more) => ({ code, isButton: true, ...more })
+    const now = [{ code: 'switch' }, button('show'), button('start'), button('restart', { isOff: true }), button('delete', { isDanger: true })]
+    assert.equal(page.focusAfter('show', 0, now), 1)
+    assert.equal(page.focusAfter('switch', -1, now), 0)
+    assert.equal(page.focusAfter('stop', 1, now), 2) // Stop became Start
+    assert.equal(page.focusAfter('restart', 2, now), 2) // switched off
+    assert.equal(page.focusAfter('gone', 3, now), 2) // not Delete
+    assert.equal(page.focusAfter('delete', 3, now), 4) // but it keeps it
+    assert.equal(page.focusAfter('gone', 0, []), -1)
   })
 
   test('the commands are sent as the servers read them', () => {

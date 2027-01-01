@@ -228,7 +228,8 @@ class AppManager extends EventEmitter {
   }
 
   async pickPort (name, wanted, current, packaged) {
-    const used = this.names().filter((n) => n !== name).flatMap((n) => { const m = this.readMeta(n); return [m.port, m.newPort] })
+    // Also the ports on which apps that ignore PORT really listen, also while they do not run
+    const used = this.names().filter((n) => n !== name).flatMap((n) => { const m = this.readMeta(n); return [m.port, m.newPort, m.pagePort] })
     const isTaken = (port) => used.includes(port) || this.getReservedPorts().includes(port)
     if (wanted) {
       if (!Number.isInteger(wanted) || wanted < 1024 || wanted > 65535) throw new Error('The port must be between 1024 and 65535')
@@ -255,7 +256,13 @@ class AppManager extends EventEmitter {
 
   installFailed (name, work, error) {
     if (!fs.existsSync(this.file(name, '.json'))) return remove(work) // deleted meanwhile
-    const { current } = this.readMeta(name)
+    const { current, candidate } = readJson(this.file(name, '.json'), {}, true) // not {} while it is locked
+    // Deleted and uploaded again while it was copied: the error is not about the new upload, which may be in use already
+    const id = path.basename(work)
+    if (candidate !== id) {
+      if (current !== id) remove(work)
+      return
+    }
     if (!current) return this.changeMeta(name, { installing: false, error: error.message })
     remove(work) // first, because the disk may be full
     this.changeMeta(name, { installing: false, candidate: null, newPort: undefined, copied: undefined, error: `Update failed: ${error.message}. The previous version stays` })
@@ -318,8 +325,18 @@ class AppManager extends EventEmitter {
   async copyVersion (from, to) {
     const source = path.join(this.versions, from)
     const { warning, ...spec } = this.readSpec(from) // the installation finds it again if it still applies
-    const modules = spec.prebuilt ? null : path.join(source, 'app', 'node_modules')
-    await fs.promises.cp(path.join(source, 'app'), path.join(this.versions, to, 'app'), { recursive: true, verbatimSymlinks: true, filter: (file) => file !== modules })
+    const app = path.join(source, 'app')
+    const target = path.join(this.versions, to, 'app')
+    const modules = spec.prebuilt ? null : path.join(app, 'node_modules')
+    const links = []
+    const filter = async (file) => {
+      if (file === modules) return false
+      if (process.platform !== 'win32' || !(await fs.promises.lstat(file)).isSymbolicLink()) return true
+      links.push(file)
+      return false
+    }
+    await fs.promises.cp(app, target, { recursive: true, verbatimSymlinks: true, filter })
+    for (const link of links) await copyLink(link, app, target)
     writeFile(path.join(this.versions, to, 'spec.json'), JSON.stringify(spec, null, 2))
   }
 
@@ -612,10 +629,11 @@ class AppManager extends EventEmitter {
         name,
         title: (roomwire && roomwire.title) || name,
         kind: spec.kind,
-        roomwire,
-        package: readJson(path.join(this.versions, `${version}`, 'app', 'package.json'), {}).name,
-        version: spec.version,
-        description: spec.description,
+        // all keys always, as on the Linux kiosk
+        roomwire: roomwire || null,
+        package: readJson(path.join(this.versions, `${version}`, 'app', 'package.json'), {}).name ?? null,
+        version: spec.version ?? null,
+        description: spec.description ?? null,
         port: meta.port,
         page: meta.page || spec.page || '',
         autostart: meta.autostart !== false,
@@ -657,7 +675,10 @@ class AppManager extends EventEmitter {
 
   getLog (name) {
     this.check(name)
-    const parts = [['install', readTail(this.file(name, '.install.log'), LOG_TAIL / 4)], ['app', readTail(this.file(name, '.log'))]]
+    const log = this.file(name, '.log')
+    // Right after the log was moved aside, what explains a crash is in the old one
+    const older = readTail(`${log}.1`, Math.max(LOG_TAIL - sizeOf(log), 0))
+    const parts = [['install', readTail(this.file(name, '.install.log'), LOG_TAIL / 4)], ['app', older + readTail(log)]]
     return parts.filter(([, text]) => text).map(([title, text]) => `──── ${title} ────\n${text}`).join('\n') || '(no output yet)'
   }
 
@@ -695,6 +716,25 @@ async function isFree (port) {
     if (!isHostFree) return false
   }
   return true
+}
+
+/**
+ * A link of a Windows app, such as of a workspace. Only junctions can be made without extra rights. One into the app
+ * has to lead into the copy, because the old version is removed.
+ */
+async function copyLink (link, app, target) {
+  const copy = path.join(target, path.relative(app, link))
+  const isFolder = await fs.promises.stat(link).then((stats) => stats.isDirectory(), () => null)
+  if (isFolder === null) return // leads nowhere
+  if (!isFolder) return fs.promises.copyFile(link, copy)
+  const end = path.resolve(path.dirname(link), await fs.promises.readlink(link))
+  const inside = path.relative(app, end)
+  const isOutside = inside.split(path.sep)[0] === '..' || path.isAbsolute(inside)
+  await fs.promises.symlink(isOutside ? end : path.join(target, inside), copy, 'junction')
+}
+
+function sizeOf (file) {
+  try { return fs.statSync(file).size } catch { return 0 }
 }
 
 function readTail (file, length = LOG_TAIL) {

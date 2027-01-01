@@ -1,6 +1,6 @@
 'use strict'
 
-const { app, BrowserWindow, Menu, ipcMain, powerMonitor, powerSaveBlocker, session } = require('electron')
+const { app, BrowserWindow, Menu, ipcMain, powerMonitor, powerSaveBlocker, screen: displays, session } = require('electron')
 const path  = require('path')
 const fs    = require('fs')
 const os    = require('os')
@@ -22,10 +22,11 @@ const { createClock } = require('./ntp')
 const { applyPermissions } = require('./permissions')
 const { platformName, getFeatures } = require('./features')
 const { testPictureUrl } = require('./test-picture')
-const { createNetwork, hasNetworkManager } = require('./network')
+const { createNetwork, hasNetworkManager, mayChangeNetwork } = require('./network')
 const { createScreensaver } = require('./screensaver')
 const { createOverlay } = require('./overlay')
 const { createPictures } = require('./pictures')
+const { placeFor } = require('./window-place')
 
 const PORT_RETRY = 10 * 1000
 const HANG_TIMEOUT = 90 * 1000 // 'unresponsive' comes after half a minute, so two minutes in all
@@ -245,7 +246,8 @@ const screen = createScreen({
     pages.load(testPictureUrl(getName(), getLocalIPs()))
   },
   reload:      () => mainWindow.reload(),
-  cover:       { isShown: () => !!saver?.isShown(), lift: () => saver?.lift() }
+  isWaiting:   () => mainWindow.webContents.isWaitingForResponse(),
+  cover:       { isShown: () => !!saver?.isShown(), lift: () => saver?.lift(), rearm: () => saver?.rearm() }
 })
 
 /** Also while the browser is closed. */
@@ -277,7 +279,7 @@ function limitMemory () {
 
 /** The page of an app, for the command "app name". */
 function getAppUrl (name) {
-  if (!apps.names().includes(name)) throw new Error(`There is no app called ${JSON.stringify(name.slice(0, 80))}`)
+  if (!apps.names().includes(name)) throw new Error('There is no such app')
   const url = apps.getUrl(name)
   if (!url) throw new Error('This app has no page. Enter one under Data')
   return url
@@ -558,7 +560,7 @@ function postSettings (body) {
     throw e
   }
   applySettings(changes, previous)
-  if (getHomeUrl() !== prevHome) screen.homeChanged()
+  if (getHomeUrl() !== prevHome) screen.homeChanged(prevHome)
 }
 
 const commands = createCommands({
@@ -734,9 +736,10 @@ const appKiosk = {
   show: (url) => screen.goto(url),
   getHomeApp,
   setHome (name, page) {
+    const before = getHomeUrl()
     setHome({ start_mode: 'app', start_app: name, start_page: page }, true) // starts it, also if it is the home page already
     saveConfig()
-    screen.goto(getHomeUrl())
+    screen.homeChanged(before)
   },
   /** From the next start on. What is on the screen now stays there. */
   clearHome (name) {
@@ -779,14 +782,15 @@ function startWebAdmin () {
 
 const isKiosk = () => cfg.kiosk && !process.argv.includes('--no-kiosk')
 
-/** Opens the browser window. The caller says what it shows. */
-function createWindow () {
+/** Opens the browser window, at the place of the one that it replaces. The caller says what it shows. */
+function createWindow (place) {
   const useKiosk = isKiosk()
   blurRefocusHandler = null // it belonged to the last window
 
   const window = new BrowserWindow({
     width:            1920,
     height:           1080,
+    ...place,
     kiosk:            useKiosk,
     fullscreen:       useKiosk,
     frame:            !useKiosk,
@@ -842,8 +846,13 @@ function renewWindow () {
   const old = mainWindow
   saver.lift()
   pages.cancel()
-  createWindow()
-  if (old && !old.isDestroyed()) old.destroy()
+  const isOld = !!old && !old.isDestroyed()
+  // It may have been moved to another screen
+  const place = isOld ? placeFor(old, isKiosk(), displays) : undefined
+  const isMaximized = isOld && !isKiosk() && old.isMaximized()
+  createWindow(place)
+  if (isMaximized) mainWindow.maximize()
+  if (isOld) old.destroy()
 }
 
 let gpuCrashes = 0
@@ -875,7 +884,7 @@ function keepAlive (contents) {
   contents.on('render-process-gone', (_e, { reason }) => {
     if (reason === 'clean-exit') return
     console.error(`[window] the page ended: ${reason}`)
-    setTimeout(() => { if (!isQuitting && mainWindow && mainWindow.webContents === contents) screen.showCurrent() }, 1000)
+    setTimeout(() => { if (!isQuitting && mainWindow && mainWindow.webContents === contents) screen.pageEnded() }, 1000)
   })
   endWhenHung(contents, { isOn: () => cfg.watchdog })
   contents.on('will-prevent-unload', (e) => e.preventDefault()) // leaves the page anyway
@@ -889,7 +898,10 @@ function keepAlive (contents) {
 
 function start () {
   // One that fails must not keep the kiosk from starting
-  const readFeatures = () => Object.assign(features, getFeatures({ hasNetworkManager: hasNetworkManager() }))
+  const readFeatures = () => {
+    const isManaged = hasNetworkManager()
+    Object.assign(features, getFeatures({ hasNetworkManager: isManaged, mayChangeNetwork: isManaged && mayChangeNetwork() }))
+  }
   ipcMain.on('avakiosc:page-settings', (event) => { event.returnValue = pageSettings() })
   for (const step of [readConfig, startWatchdog, applyLoginItem, readFeatures, startOsc, startUdp, startMdns, startNtpSync, startScheduler, startApps, startScreensaver, startNetwork, startWebAdmin]) {
     try { step() } catch (e) { console.error(`[app] ${step.name}:`, e) }

@@ -6,7 +6,7 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const { after, describe, test } = require('node:test')
-const { createNetwork, checkNetwork } = require('../electron/network.js')
+const { createNetwork, checkNetwork, mayChangeNetwork, NEEDS_RIGHTS } = require('../electron/network.js')
 
 const OLD = { 'ipv4.method': 'manual', 'ipv4.addresses': '192.0.2.10/24', 'ipv4.gateway': '192.0.2.1', 'ipv4.dns': '192.0.2.2,192.0.2.3' }
 const NEW = { mode: 'manual', address: '192.0.2.20', prefix: '24', gateway: '192.0.2.1', dns: '192.0.2.4, 192.0.2.5 192.0.2.6' }
@@ -116,9 +116,61 @@ describe('network trial', () => {
   test('without the right to change, nothing is tried', async () => {
     const pc = computer((words) => words.includes('modify') && 'nmcli: sudo: a password is required')
     const { network, file } = start(pc)
-    await assert.rejects(network.try({ connection: 'Wired: 1', ...NEW }), /password is required/)
+    await assert.rejects(network.try({ connection: 'Wired: 1', ...NEW }), { message: NEEDS_RIGHTS })
+    for (const why of ['sudo: interactive authentication is required', 'spawn sudo ENOENT']) {
+      const other = start(computer((words) => words.includes('modify') && `nmcli: ${why}`))
+      await assert.rejects(other.network.try({ device: 'eth0', ...NEW }), { message: NEEDS_RIGHTS }, why)
+    }
     assert.equal(fs.existsSync(file), false)
     assert.equal((await network.state()).trial, null)
+  })
+
+  const permissions = (system, control) => `org.freedesktop.NetworkManager.network-control:${control}\norg.freedesktop.NetworkManager.settings.modify.system:${system}\n`
+
+  /** A computer on which polkit says this. */
+  function polkit (answer, fail) {
+    const pc = computer(fail)
+    const { run } = pc
+    pc.run = async (program, args) => args.includes('permissions') ? answer : run(program, args)
+    return pc
+  }
+
+  test('plain nmcli where polkit allows it without asking, and sudo otherwise', async () => {
+    for (const [answer, program] of [[permissions('yes', 'yes'), 'nmcli'], [permissions('auth', 'yes'), 'sudo'], [permissions('yes', 'no'), 'sudo']]) {
+      const pc = polkit(answer)
+      const { network, detached } = start(pc)
+      await tryNew(network)
+      network.quit()
+      assert.equal(detached[0][1].includes('n() { nmcli'), program === 'nmcli', answer)
+      await network.keep()
+      const changes = pc.calls.filter((call) => call.includes('modify') || call.includes('up'))
+      assert.equal(changes.length, 3, answer)
+      for (const call of changes) assert.equal(call[0], program, answer)
+    }
+  })
+
+  test('sudo also when nmcli is refused after all, but not after another error', async () => {
+    const refused = polkit(permissions('yes', 'yes'), (words, program) => program === 'nmcli' && words.includes('modify') && 'nmcli: Error: Insufficient privileges.')
+    const first = start(refused)
+    await tryNew(first.network)
+    assert.equal(refused.now['ipv4.addresses'], '192.0.2.20/24')
+    first.network.quit()
+    const broken = polkit(permissions('yes', 'yes'), (words) => words.includes('up') && 'nmcli: no carrier')
+    const second = start(broken, { retryDelay: 100000 })
+    await tryNew(second.network)
+    assert.deepEqual(broken.calls.filter((call) => call[0] === 'sudo'), [])
+    second.network.quit()
+  })
+
+  test('whether this user can change anything', () => {
+    const computerWith = (answer, isSudo) => (program) => {
+      if (program === 'nmcli') return answer
+      if (!isSudo) throw new Error('sudo: a password is required')
+      return ''
+    }
+    assert.equal(mayChangeNetwork(computerWith(permissions('yes', 'yes'), false)), true)
+    assert.equal(mayChangeNetwork(computerWith(permissions('auth', 'yes'), true)), true)
+    assert.equal(mayChangeNetwork(computerWith(permissions('auth', 'auth'), false)), false)
   })
 
   test('a connection that does not come up goes back at once', async () => {

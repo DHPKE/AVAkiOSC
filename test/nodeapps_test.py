@@ -293,6 +293,17 @@ class Apps(unittest.TestCase):
         self.assertEqual(self.did(), ['stop house', 'start house'])
         self.assertEqual(self.version()[2], '// old')
 
+    def test_the_port_an_app_really_listens_on_stays_its_own(self):
+        self.install(PROJECT, 'house')
+        with mock.patch.object(nodeapps, '_uptime', return_value=3600):
+            url, note = nodeapps._url_and_note('house', nodeapps._read_meta('house'), 'active', [3960])
+        self.assertEqual((url, note), ('http://localhost:3960/', 'The app ignores PORT=3900 and listens on 3960.'))
+        with self.assertRaisesRegex(nodeapps.AppError, 'Port 3960 is used'):
+            nodeapps._pick_port('other', 3960, {})   # also while it does not run
+        with mock.patch.object(nodeapps, '_uptime', return_value=3600):
+            nodeapps._url_and_note('house', nodeapps._read_meta('house'), 'active', [3900])
+        self.assertEqual(nodeapps._pick_port('other', 3960, {}), 3960)
+
     def test_app_installed_by_an_earlier_version(self):
         self.is_enabled = True
         app = os.path.join(nodeapps.APPS_DIR, 'old')
@@ -325,6 +336,28 @@ class Apps(unittest.TestCase):
         self.install(files, 'old', is_roomwire=False)
         self.assertEqual(read(os.path.join(app, 'index.js')), '// new')
         self.assertIn('AVK_LAUNCH=', read(nodeapps._state_file('old', '.env')))
+
+    def test_what_a_deleted_app_left_behind_is_removed(self):
+        os.makedirs(nodeapps.STATE_DIR, exist_ok=True)
+        left = (nodeapps._new_dir('gone'), nodeapps._new_work_dir('gone'))
+        for folder in left:
+            os.makedirs(folder)
+        with mock.patch.object(nodeapps.threading, 'Thread'):
+            nodeapps.init()
+        self.assertEqual([os.path.exists(folder) for folder in left], [False, False])
+
+    def test_a_copy_that_goes_on_after_delete_cleans_up(self):
+        os.makedirs(nodeapps.STATE_DIR, exist_ok=True)
+
+        def copy(name, details):
+            os.makedirs(nodeapps._new_dir(name))
+            nodeapps._cancelled.add(name)   # delete() gave up waiting
+            raise OSError('the app is gone')
+        self.addCleanup(nodeapps._cancelled.discard, 'gone')
+        with mock.patch.object(nodeapps, '_copy_version', copy), \
+                mock.patch.object(nodeapps, '_read_meta', lambda name: {'update': {'is_reinstall': True}}):
+            nodeapps._install_worker('gone')
+        self.assertFalse(os.path.exists(nodeapps._new_dir('gone')))
 
     def test_delete_during_an_installation(self):
         self.is_enabled = True
@@ -679,6 +712,43 @@ class Settings(unittest.TestCase):
         self.write(text.replace('allowed_ips: []\n', ''))   # taken out by hand
         self.assertNotIn('allowed_ips', nodeapps.load_config(self.path))
         self.assertEqual(self.read('.last'), self.read())
+
+    def test_a_line_taken_out_by_hand_keeps_the_other_changes(self):
+        nodeapps.write_config(self.path, self.FULL)
+        nodeapps.load_config(self.path)
+        edited = dict(self.FULL, start_url='http://new/', web_pass='new-password', allowed_ips=['192.0.2.9'])
+        del edited['chrome_cmd_template']
+        self.write(yaml.safe_dump(edited))
+        cfg, log = self.load()
+        expected = dict(edited, chrome_cmd_template=self.FULL['chrome_cmd_template'])
+        self.assertEqual((cfg, yaml.safe_load(self.read()), yaml.safe_load(self.read('.last'))), (expected,) * 3)
+        self.assertFalse(os.path.exists(self.path + '.bad'))
+        self.assertNotIn('new-password', log)
+
+    def test_a_login_taken_out_stays_in_the_last_one_when_nothing_can_be_written(self):
+        nodeapps.write_config(self.path, self.FULL)
+        nodeapps.load_config(self.path)
+        kept = self.read('.last')
+        self.write(yaml.safe_dump({key: value for key, value in dict(self.FULL, reset_time=7).items() if key != 'web_pass'}))
+
+        def full(*args, **kwargs):
+            raise OSError(28, 'No space left on device')
+        with mock.patch.object(nodeapps.tempfile, 'mkstemp', full):
+            for _ in range(2):
+                cfg = self.load()[0]
+                self.assertEqual((cfg['web_pass'], cfg['reset_time']), ('own-password', 7))
+        self.assertEqual(self.read('.last'), kept)
+
+    def test_a_file_that_is_being_saved_is_left_alone(self):
+        nodeapps.write_config(self.path, self.FULL)
+        nodeapps.load_config(self.path)
+        saved = yaml.safe_dump(dict(self.FULL, reset_time=7))
+        self.write('')
+        with mock.patch.object(nodeapps.time, 'sleep', lambda seconds: self.write(saved)):
+            self.assertEqual(nodeapps.load_config(self.path)['reset_time'], 7)
+        self.assertEqual((self.read(), os.path.exists(self.path + '.bad')), (saved, False))
+
+    FULL = dict(nodeapps.DEFAULT_CONFIG, web_user='me', web_pass='own-password', browser_engine='chromium', display_server='x11')
 
     def test_a_lost_password_is_not_the_one_everybody_knows(self):
         self.write('x: [\nweb_pass: chang')   # cut off in the middle

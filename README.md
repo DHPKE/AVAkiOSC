@@ -94,7 +94,7 @@ Log in with the credentials from your config (default: `admin` / `changeme`). On
 | **Linux desktop** | End the program | From another text console (`Ctrl+Alt+F3`) or over SSH: `pkill avakiosc`. On a Raspberry Pi set up with `install-rpi4.sh`, first end the loop that starts it again: `pkill -f 'pgrep -x avakiosc'` |
 | **Linux kiosk** | Stop the service | The kiosk has no other text console: log in over SSH, see below |
 
-The watchdog of the desktop app starts a program again that was ended this way (see [Watchdog](#watchdog-crashes-and-memory)). **Quit** in the web admin ends it for good.
+`pkill avakiosc` ends the watchdog together with the program. A program that crashes, or whose process alone is ended, is started again (see [Watchdog](#watchdog-crashes-and-memory)). **Quit** in the web admin ends it for good.
 
 ### Via SSH (headless / kiosk machine)
 
@@ -125,7 +125,7 @@ The built-in HTTP admin panel runs on port **8080** by default (configurable).
 **Access:** `http://<hostname>.local:8080`
 
 Protected by HTTP Basic Auth — default credentials: `admin` / `changeme`.  
-**Change these before deploying** via the config file (`web_user`, `web_pass`).
+**Change these before deploying** via the config file (`web_user`, `web_pass`). On the Linux kiosk, a settings file without one of the two lets nobody in.
 
 ### What you can do from the admin panel
 
@@ -155,7 +155,7 @@ Saved settings work at once, without a restart of AVAkiOSC or the browser. The p
 - **Errors:** a page that answers with error 404 or 5xx, or that is still loading after two minutes, is tried again, with growing pauses.
 - **New windows:** `window.open` and links with `target=_blank` load their `http` or `https` address in the kiosk window. Nothing else opens.
 - **Message boxes** are answered at once: `alert` is closed, `confirm` and `prompt` are cancelled, and leaving a page is allowed. `suppress_dialogs: false` in the configuration brings the boxes back.
-- **Permissions:** camera, microphone, location and notifications are refused. In kiosk mode, downloads, printing and file dialogs do not open. The desktop app can allow some of it for pages that need it: `allowed_permissions: [media]` is camera and microphone. On the Linux kiosk this is a [policy file of the browser](INSTALL.md#only-the-page-on-the-screen).
+- **Permissions:** pages are refused camera, microphone, location and notifications. In kiosk mode, downloads, printing and file dialogs do not open. The desktop app also refuses opening other programs, screen capture, access to files and reading the clipboard. It can allow what a page needs: `allowed_permissions: [media]` is camera and microphone, and the log names each refused permission once. MIDI, keeping the screen on and the logins of pages inside pages work without it. On the Linux kiosk this is a [policy file of the browser](INSTALL.md#only-the-page-on-the-screen).
 - **Return:** after `reset_time` seconds without a command, the start page (or start app) is loaded again. A stream that is the start page is not interrupted.
 
 ### Stop, restart, reload, clear
@@ -183,7 +183,7 @@ Under **Network**: DHCP, or an address, gateway and DNS servers of your own (IPv
 
 ### Watchdog, crashes and memory
 
-A program, browser or page that **crashes** is always started or loaded again. One that **hangs** for two minutes is too, while the watchdog is on (**System** page, or `watchdog: false`). In the desktop app a small second process does this; if AVAkiOSC keeps crashing, the pause before the next start grows up to a minute. A program that is ended in the task manager comes back, so end it with **Quit** on the **System** page. It does not run with `--no-kiosk`. On the Linux kiosk, systemd does the same.
+A program, browser or page that **crashes** is always started or loaded again. A page that crashes, or takes the browser down, 3 times in 10 minutes is replaced by the start page. One that **hangs** for two minutes is too, while the watchdog is on (**System** page, or `watchdog: false`). In the desktop app a small second process does this; if AVAkiOSC keeps crashing, the pause before the next start grows up to a minute. A program of which only one process is ended, for example in the task manager, comes back, so end it with **Quit** on the **System** page. It does not run with `--no-kiosk`. On the Linux kiosk, systemd does the same.
 
 After a crash of the graphics process, such as during the update of a driver, the desktop app loads the page again, and starts again after several of them. The Linux kiosk with Chromium starts the browser again, at most once an hour, and otherwise only loads the page again.
 
@@ -468,7 +468,7 @@ The desktop app looks for a config file in this order:
 
 If none is found, built-in defaults are used. A file that is damaged is kept as `config.yaml.bad`, and the next one is used.
 
-The Linux kiosk has one file, `/etc/avakiosc/config.yaml`, and keeps a copy of the last good one as `config.yaml.last`. A damaged file is kept as `config.yaml.bad` and replaced by that copy. Without a copy, what can still be read is kept; if the password of the web admin is lost with the file, a random one is written into the new file.
+The Linux kiosk has one file, `/etc/avakiosc/config.yaml`, and keeps a copy of the last good one as `config.yaml.last`. A damaged file is kept as `config.yaml.bad` and replaced by that copy. Without a copy, what can still be read is kept; if the password of the web admin is lost with the file, a random one is written into the new file. More in [INSTALL.md](INSTALL.md#the-settings-file).
 
 ### Full config reference
 
@@ -590,7 +590,7 @@ Version 0.3.0 makes the desktop app and the Linux kiosk behave the same. What yo
 **On the screen**
 - A waiting page with the reason instead of an empty or black screen. Pages that answer 404 are tried again.
 - New windows and `target=_blank` links open in the kiosk window.
-- Message boxes are answered at once, and pages are refused camera, microphone and location unless you [allow it](#pages).
+- Message boxes are answered at once, and pages are refused camera, microphone, location, notifications and more. The desktop app can [allow it](#pages).
 - A crashed page always comes back, also with the watchdog off. A hang is ended after two minutes.
 - The test picture shows the version, and "No network" when there is none.
 
@@ -602,7 +602,7 @@ Version 0.3.0 makes the desktop app and the Linux kiosk behave the same. What yo
 - The old version keeps running while an update installs. A crashing app is started again after 2 seconds, then after longer pauses.
 - The Linux kiosk needs free space for two versions of an app while it updates.
 
-**Linux kiosk:** the settings of a damaged `config.yaml` are taken from a copy. How to update: [INSTALL.md](INSTALL.md#updating-the-linux-kiosk).
+**Linux kiosk:** the settings of a damaged `config.yaml` are taken from a copy, and deleted login or browser lines are filled in from it. How to update: [INSTALL.md](INSTALL.md#updating-the-linux-kiosk).
 
 ---
 

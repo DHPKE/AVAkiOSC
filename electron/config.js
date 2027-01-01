@@ -51,6 +51,7 @@ const isMapping = (value) => value !== null && typeof value === 'object' && !Arr
 /** The value of a switch, the same as is_on in app/nodeapps.py. A command without a value switches on. */
 function isOn (value) {
   if (value === undefined || value === null) return true
+  if (typeof value === 'object') return false // a list or a mapping
   if (typeof value === 'boolean') return value
   if (typeof value === 'number') return value !== 0
   const text = String(value).trim().toLowerCase()
@@ -89,11 +90,17 @@ function checkUrl (value) {
     throw new Error(`A browser cannot play ${scheme.toUpperCase()}. Use the HLS (….m3u8) or WebRTC (…/whep) address of the stream`)
   }
   const url = scheme ? text : `http://${text}`
-  if (!/^(https?|file|(hls|whep)s?):/i.test(url) || !URL.canParse(url.replace(/^(hls|whep)(s?):/i, 'http$2:'))) {
+  // OSC carries it from the web admin to the Linux kiosk, in one packet
+  if (Buffer.byteLength(url) > MAX_ADDRESS) throw new Error('The address is too long')
+  // The parser of the browser would take the first part of a path for the computer
+  const isWithoutHost = /^[\\/]/.test(text) || /^(https?|(hls|whep)s?):\/\/\//i.test(url)
+  if (isWithoutHost || !/^(https?|file|(hls|whep)s?):/i.test(url) || !URL.canParse(url.replace(/^(hls|whep)(s?):/i, 'http$2:'))) {
     throw new Error(`Not an address that the kiosk can load: ${JSON.stringify(value)}. It has to be http, https or file, or a stream`)
   }
   return url
 }
+
+const MAX_ADDRESS = 60000
 
 /** Returns undefined for a value that cannot be used. */
 function cleanValue (key, value) {
@@ -163,7 +170,7 @@ function checkSetting (key, value) {
     return value
   }
   if (key === 'reload_schedules') return checkSchedules(value)
-  if (typeof value !== 'string') throw new Error(`${key} must be a text`)
+  if (typeof value !== 'string') throw new Error(`${key} must be text`)
   const text = value.trim()
   if (key === 'start_mode' && !['website', 'app'].includes(value)) throw new Error('start_mode must be website or app')
   if (key === 'mdns_name' && (Buffer.byteLength(text) > 40 || /[\p{C}\p{Zl}\p{Zp}]/u.test(text))) {
@@ -181,7 +188,7 @@ const KEYS = [...SWITCHES, ...Object.keys(MINIMUMS), 'start_mode', 'start_url', 
  * @param {object} features  true, or why something is not available here
  */
 function checkSettings (body, current, features = {}) {
-  if (!isMapping(body)) throw new Error('Send the settings as a JSON object')
+  if (!isMapping(body)) throw new Error('The request must be a JSON object')
   const changes = {}
   const isSameAsNow = (key, value) => Object.hasOwn(current, key) && isDeepStrictEqual(value, current[key])
   // The page belongs to the app: the same text for another app is a change
@@ -194,7 +201,7 @@ function checkSettings (body, current, features = {}) {
     }
     // The form sends the address also while an app is chosen, and it may be empty then
     if (key === 'start_url' && value === '' && (body.start_mode ?? current.start_mode) === 'app') continue
-    changes[key] = key === 'start_url' ? checkUrl(value) : checkSetting(key, value)
+    changes[key] = key === 'start_url' && typeof value === 'string' ? checkUrl(value) : checkSetting(key, value)
     const feature = features[FEATURE_OF[key] ?? key]
     if (changes[key] === true && typeof feature === 'string') throw new Error(feature)
   }

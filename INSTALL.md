@@ -5,7 +5,7 @@ AVAkiOSC ships two different ways to run it. Pick the one that matches your mach
 | Path | Use case | Browser engine |
 |---|---|---|
 | **Electron app** (`.deb` / `.dmg` / `.exe` / `.AppImage`) | Desktop machines (macOS, Windows, Ubuntu Desktop), Raspberry Pi | Chromium embedded in Electron |
-| **Debian/Ubuntu kiosk installer** ([`Debian-installer/`](Debian-installer/)) | Dedicated headless/kiosk box that boots straight into a locked-down browser | Chromium (apt) or Google Chrome on X11 or Cage, or WPE WebKit |
+| **Debian/Ubuntu kiosk installer** ([`Debian-installer/`](Debian-installer/)) | Dedicated headless/kiosk box that boots straight into a locked-down browser | Chromium (apt) on X11 or Cage, Google Chrome on X11, or WPE WebKit |
 
 ---
 
@@ -54,7 +54,7 @@ Switch on **Start with the computer** on the **System** page of the web admin (o
 
 ### IP settings on the Linux desktop
 
-The web admin can change them on a Linux computer with NetworkManager. It reads them as your user and changes them with `sudo -n nmcli`, so your user needs the right to run `nmcli` with sudo **without a password**. Without it, **Try** answers with an error and nothing changes. The `.deb` does not give this right by itself. To give it (replace `show` with your user name):
+The web admin can change them on a Linux computer with NetworkManager. It reads them as your user and changes them with plain `nmcli` when NetworkManager (polkit) allows that without asking. Otherwise it uses `sudo -n nmcli`, so your user needs the right to run `nmcli` with sudo **without a password**. Without either, the web admin shows the setting as unavailable. The `.deb` does not give this right by itself. To give it (replace `show` with your user name):
 
 ```bash
 echo 'show ALL=(root) NOPASSWD: /usr/bin/nmcli connection modify *, /usr/bin/nmcli -w 45 connection up *' | sudo tee /etc/sudoers.d/avakiosc-network
@@ -62,7 +62,7 @@ sudo chmod 440 /etc/sudoers.d/avakiosc-network
 sudo visudo -c
 ```
 
-These are the two commands that AVAkiOSC runs. They let every program of that user change the network settings, so do it only on a computer that is a kiosk.
+Then restart AVAkiOSC. These are the two commands that AVAkiOSC runs. They let every program of that user change the network settings, so do it only on a computer that is a kiosk.
 
 ### Building from source
 
@@ -84,7 +84,7 @@ Requires Node.js 22+.
 Use [`Debian-installer/install-rpi4.sh`](Debian-installer/install-rpi4.sh). Run as the desktop user (not root):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/Debian-installer/install-rpi4.sh -o install-rpi4.sh
+curl -fsSL https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/Debian-installer/install-rpi4.sh -o install-rpi4.sh &&
 bash install-rpi4.sh --url https://example.com
 ```
 
@@ -118,6 +118,7 @@ Pictures per second that reached a 1920×1200 screen at 59.95 Hz, same 1080p60 W
 - Run it over SSH: the desktop ends during the installation.
 - Settings, uploaded apps and screensaver pictures of the desktop app are taken over. The desktop app stays installed but does not start any more. `--no-direct-video` goes back to it; apps uploaded and settings changed since then are lost.
 - Running `install-rpi4.sh` again without options updates AVAkiOSC (a freshly downloaded copy of the script, with `setup-avakiosc.sh` of the same version next to it or none). The browser is only replaced with `--direct-video` and a newer package: **it gets no security updates from apt**, so show pages that you trust.
+- If the power is cut while the browser is replaced, run the script again: it puts the old browser back and goes on.
 - There is no on-screen keyboard.
 - The package has to be built; the patches ([hbofz/tenfoot](https://github.com/hbofz/tenfoot)) and build options are in its folder `source`.
 
@@ -136,7 +137,7 @@ sudo bash Debian-installer/setup-avakiosc.sh
 Or fetch it directly from the repo:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/Debian-installer/setup-avakiosc.sh -o setup-avakiosc.sh
+curl -fsSL https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/Debian-installer/setup-avakiosc.sh -o setup-avakiosc.sh &&
 sudo bash setup-avakiosc.sh
 ```
 
@@ -150,13 +151,13 @@ sudo -E bash setup-avakiosc.sh
 
 | Variable | Default | Description |
 |---|---|---|
-| `KIOSK_USER` | `kiosk` | Linux user created for the kiosk session |
+| `KIOSK_USER` | `kiosk` | Linux user of the kiosk session, created if it does not exist. The services run as this user. `--update` and `--uninstall` find it by themselves |
 | `KIOSK_URL` | `https://example.com` | Start URL |
-| `OSC_BIND` / `OSC_PORT` | `0.0.0.0` / `9000` | OSC UDP listener |
+| `OSC_BIND` / `OSC_PORT` | `0.0.0.0` / `9000` | OSC UDP listener. `OSC_BIND` is the address of the UDP text listener too |
 | `UDP_TEXT_PORT` | `9100` | Plaintext UDP listener |
 | `WEBADMIN_BIND` / `WEBADMIN_PORT` | `0.0.0.0` / `8080` | Web admin panel (reachable from other machines by default; set to `127.0.0.1` to restrict to localhost) |
 | `WEBADMIN_USER` / `WEBADMIN_PASS` | `admin` / `changeme` | Web admin credentials — **change this** |
-| `BROWSER_ENGINE` | `auto` | `auto` picks the browser from the [hardware check](#hardware-check-and-browser-choice); `chromium`, `chrome` or `wpe` forces one |
+| `BROWSER_ENGINE` | `auto` | `auto` picks the browser from the [hardware check](#hardware-check-and-browser-choice); `chromium`, `chrome`, `cage` or `wpe` forces one |
 | `FORCE_INSTALL` | `no` | `yes` installs even when the machine has no display output |
 | `INSTALL_NODEJS` | `yes` | Install the Node.js LTS runtime (node + npm, yarn/pnpm through corepack) to `/opt/avakiosc/node` for [Node.js apps](#nodejs-apps), plus `make`, `gcc`, `g++` and `git` so npm can compile native addons and fetch git dependencies; `no` skips all of it (the runtime can be installed later from the WebAdmin, the compiler and git cannot) |
 | `NODE_MAJOR` | `24` (`22` on 32-bit ARM) | Node.js major version to install |
@@ -188,14 +189,18 @@ After install, review `/etc/avakiosc/config.yaml` and change the web admin passw
 
 Who may send commands: `allowed_ips` limits OSC and UDP text to those addresses (this device is always allowed). `hmac_secret` requires a signature on every UDP text command, also on those without arguments such as `stop`; OSC has no signature, so limit it with `allowed_ips`.
 
+### The settings file
+
+AVAkiOSC keeps a copy of the last good `/etc/avakiosc/config.yaml` as `config.yaml.last`. A file that is damaged or empty, for example after a power cut, is kept as `config.yaml.bad` and replaced by that copy. `web_user`, `web_pass`, `browser_engine`, `display_server` and `chrome_cmd_template` also come back from the copy when only their lines were deleted: to reset one of these, change its value instead. Your other changes in the file stay. Only a damaged or cut-off file is replaced as a whole. Without a copy, what can still be read is kept, and if the password of the web admin is lost with the file, a random one is written into the new `config.yaml`. A file without `web_user` or `web_pass`, and without a copy that has them, lets nobody in: `admin` / `changeme` is only what the installer writes.
+
 ### Updating the Linux kiosk
 
 ```bash
-wget -O setup-avakiosc.sh https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/scripts/setup-avakiosc.sh
+wget -O setup-avakiosc.sh https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/scripts/setup-avakiosc.sh &&
 sudo bash setup-avakiosc.sh --update
 ```
 
-Settings and apps are kept. At the end it says which version is running; the **System** page of the web admin shows it too. A kiosk that was installed with another `KIOSK_USER` needs it again here.
+Settings and apps are kept. At the end it says which version is running; the **System** page of the web admin shows it too. The update needs the network: if a download fails, it says so and nothing is changed. If the power is cut during the update, run it again. A kiosk that was installed with another `KIOSK_USER` by version 0.2.5 or older has to be updated with the freshly downloaded script: the copy that it kept only knows the user `kiosk`.
 
 The copy of the script that the installation kept works as well (`sudo bash /var/lib/avakiosc-install/setup-avakiosc.sh --update`). An old copy knows only the files of its own time: **run it a second time**, because the first run replaces the copy itself. This applies to every version up to 0.2.5, which also does not say the version. A copy of an old script that you keep somewhere else stays old: delete it and download the script again.
 
@@ -206,7 +211,7 @@ An update changes no setting, and the X session (`~kiosk/.xinitrc`) stays as the
 [`scripts/install-sbc.sh`](scripts/install-sbc.sh) runs the installer above and then removes everything from the system that a kiosk does not need. Start from a small image without a desktop: Armbian minimal on the Tinker Board, Raspberry Pi OS Lite (64-bit) on a Pi.
 
 ```bash
-wget -O install-sbc.sh https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/scripts/install-sbc.sh
+wget -O install-sbc.sh https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/scripts/install-sbc.sh &&
 sudo bash install-sbc.sh --url https://my-show-page.com --password a-strong-password
 sudo reboot
 ```
@@ -274,7 +279,7 @@ If the install or the check fails (a missing package, a browser that crashes on 
 
 **Cage instead of X:** `BROWSER_ENGINE=cage` runs Chromium on the Wayland compositor Cage, without X server, on-screen keyboard and **Always on top**. A new screen rotation is applied at once. It is not the default: on a Tinker Board (three alternating runs each, 1920×1200) X with Openbox reached 58 to 60 fps with 28 to 32 % CPU, Cage 49 to 60 fps with 42 to 45 %, with the same memory in use. Other boards may differ. So far only Cage itself was measured, not an installation with it.
 
-To switch engines later, set `browser_engine: chromium` or `wpe` in `config.yaml` and reboot. The other engine's package must be installed.
+To switch engines later, uninstall and install again with `BROWSER_ENGINE=...`. Changing `config.yaml` is not enough: each engine has its own packages and setup. Uninstalling removes the settings and apps too, so note the settings and keep your app files first.
 
 ### Managing the services
 
@@ -349,7 +354,7 @@ How it works:
 sudo apt remove avakiosc
 ```
 
-**Debian kiosk installer:**
+**Debian kiosk installer** (on a Raspberry Pi with direct video output use `bash install-rpi4.sh --no-direct-video` instead, which also brings the desktop back):
 
 ```bash
 sudo bash /var/lib/avakiosc-install/setup-avakiosc.sh --uninstall
@@ -375,10 +380,18 @@ sudo rm -rf /opt/avakiosc /etc/avakiosc
 sudo rm /etc/systemd/system/avakiosc.service /etc/systemd/system/avakiosc-webadmin.service
 sudo rm /etc/systemd/system/getty@tty1.service.d/override.conf
 sudo rm -f /etc/profile.d/avakiosc-node.sh
+# rights and tools that installations and updates have added for the kiosk user
+sudo rm -f /etc/sudoers.d/kiosk-limited /usr/local/sbin/avakiosc-network /usr/local/sbin/avakiosc-ntp
+sudo rm -f /etc/udev/rules.d/90-avakiosc-input.rules /etc/avahi/services/avakiosc-*.service
+sudo rm -f /etc/systemd/timesyncd.conf.d/avakiosc.conf /etc/systemd/timesyncd.conf.d/zz-avakiosc-webadmin.conf
+sudo rm -f /etc/chromium/policies/managed/avakiosc_*.json /etc/opt/chrome/policies/managed/avakiosc_*.json
+sudo systemctl unmask getty@tty{2,3,4,5,6}.service
 sudo loginctl disable-linger kiosk
 sudo userdel -r kiosk   # optional — removes the kiosk user and its home directory
 sudo systemctl daemon-reload
 ```
+
+With another `KIOSK_USER`, use that name instead of `kiosk`. IP settings made in the web admin stay.
 
 **Raspberry Pi AppImage install:**
 

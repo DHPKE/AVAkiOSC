@@ -10,6 +10,7 @@ const TIMEOUT = 10000
 const MAX_REDIRECTS = 5
 const MAX_DELAY = 30000
 const LOAD_TIMEOUT = 2 * 60000
+const ERROR_PAGE_TIME = 100
 
 /** Some servers only have the page for browsers. */
 const HEADERS = { Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' }
@@ -34,13 +35,16 @@ function probe (url, redirects = 0) {
 
 const isError = (status) => status === 404 || status >= 500
 
+const pathOf = (url) => { try { return new URL(url).pathname } catch { return '/' } }
+const hostOf = (url) => { try { return new URL(url).host || 'AVAkiOSC' } catch { return 'AVAkiOSC' } }
+
 const escape = (text) => String(text).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]))
 
-const waitingPage = (name) => 'data:text/html;charset=utf-8,' + encodeURIComponent(`<!DOCTYPE html><meta charset="utf-8"><title>${escape(name)}</title>
+const waitingPage = (name, text = 'Starting…') => 'data:text/html;charset=utf-8,' + encodeURIComponent(`<!DOCTYPE html><meta charset="utf-8"><title>${escape(name)}</title>
 <style>body{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2vh;background:#0d1117;color:#e5e7eb;font-family:system-ui,sans-serif}
 h1{margin:0;font-size:4vw;font-weight:600}p{margin:0;font-size:1.6vw;color:#7d9ab5}
 i{width:4vw;height:4vw;border:.4vw solid #253040;border-top-color:#128FCF;border-radius:50%;animation:t 1s linear infinite}@keyframes t{to{transform:rotate(1turn)}}</style>
-<i></i><h1>${escape(name)}</h1><p id="s">Starting…</p>`)
+<i></i><h1>${escape(name)}</h1><p id="s">${escape(text)}</p>`)
 
 class PageLoader {
   /** @param {() => import('electron').BrowserWindow | null} getWindow  @param {() => import('./manager.js').AppManager} getApps */
@@ -52,7 +56,7 @@ class PageLoader {
   attach (window) {
     window.webContents.on('did-navigate', (_e, url, status) => {
       clearTimeout(this.loadTimer)
-      if (isError(status)) this.recover(url)
+      if (isError(status)) this.recover(url, `The server answers with error ${status} for ${pathOf(url)}`)
       else if (this.url && /^(http|file)/.test(url)) {
         this.failures = 0
         if (this.wait && this.wait.isWebsite) this.stopWaiting() // it was loaded again in another way
@@ -61,7 +65,11 @@ class PageLoader {
     window.webContents.on('did-fail-load', (_e, code, _text, url, isMainFrame) => {
       if (!isMainFrame || code === -3) return // -3: another page was loaded instead
       clearTimeout(this.loadTimer)
-      this.recover(url)
+      this.recover(url, url.startsWith('file:') ? 'The page cannot be loaded' : undefined)
+    })
+    // The address changed without a load, such as only after the #: no 'did-navigate' says that it is there
+    window.webContents.on('did-navigate-in-page', (_e, _url, isMainFrame) => {
+      if (isMainFrame) clearTimeout(this.loadTimer)
     })
   }
 
@@ -71,18 +79,25 @@ class PageLoader {
   }
 
   /** Loads the page again after an error. The error may be on another page, that somebody went to from there. */
-  recover (url) {
+  recover (url, reason = 'The server does not answer yet') {
     if (!this.url || this.wait) return
     // The app may answer the browser in another way than probe(), so this must not go round in circles
     const delay = Math.min(INTERVAL * 2 ** ++this.failures, MAX_DELAY)
     const name = this.findApp(this.url)
     if (name) return this.waitFor(name, this.url, delay)
     if (this.failures === 1) console.warn(`[nav] ${hideLogin(url)} failed, trying ${hideLogin(this.url)} until it works`)
-    const timer = setTimeout(() => {
+    const wait = { isWebsite: true }
+    wait.timer = setTimeout(() => {
       this.wait = null
       this.load(this.url)
     }, delay)
-    this.wait = { timer, isWebsite: true }
+    this.wait = wait
+    // Not while the browser still puts up its own error page, which would replace this one
+    setTimeout(() => {
+      const window = this.getWindow()
+      if (this.wait !== wait || !window || window.isDestroyed()) return
+      window.loadURL(waitingPage(hostOf(url), reason)).catch(() => {})
+    }, ERROR_PAGE_TIME)
   }
 
   /** Loads an app's page again after the app has started again. */
@@ -136,16 +151,17 @@ class PageLoader {
           this.wait = null
           return this.load(url)
         }
-        if (!isShown) this.load(waitingPage(name))
+        const text = this.describe(name, problem)
+        if (!isShown) this.load(waitingPage(name, text))
         isShown = true
-        this.tell(this.describe(name, problem))
+        this.tell(text)
       } catch (e) {
         if (e.message !== wait.error) console.warn(`[nav] ${wait.error = e.message}`)
       }
       if (this.wait === wait) wait.timer = setTimeout(attempt, INTERVAL)
     }
     if (!delay) return attempt()
-    this.load(waitingPage(name))
+    this.load(waitingPage(name, this.describe(name, 'Starting…'))) // such as switched off, which is known at once
     isShown = true
     wait.timer = setTimeout(attempt, delay)
   }

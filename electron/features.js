@@ -1,15 +1,16 @@
 'use strict'
 
 // What this computer can do: true, or a sentence that says why not. The same names as on the Linux kiosk.
+const { NEEDS_RIGHTS } = require('./network')
 
 const PLATFORMS = { win32: 'windows', darwin: 'mac' }
 
 const platformName = (platform = process.platform) => PLATFORMS[platform] || 'linux'
 
-function getFeatures ({ platform = process.platform, hasNetworkManager = false } = {}) {
+function getFeatures ({ platform = process.platform, hasNetworkManager = false, mayChangeNetwork = true } = {}) {
   const network = platform !== 'linux'
     ? 'Change the IP address in the settings of this computer'
-    : hasNetworkManager || 'Needs NetworkManager'
+    : !hasNetworkManager ? 'Needs NetworkManager' : mayChangeNetwork || NEEDS_RIGHTS
   return {
     launch_at_login: true,
     quit: true,

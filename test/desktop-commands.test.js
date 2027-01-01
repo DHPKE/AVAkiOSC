@@ -8,11 +8,12 @@ const { createCommands } = require('../electron/commands.js')
 const { PLAYER } = require('../electron/streams.js')
 
 const HOME = 'http://home.test'
-let cfg, isOpen, events, warnings, screen, commands, cleared
+let cfg, isOpen, isWaiting, events, warnings, screen, commands, cleared
 
 beforeEach(() => {
   cfg = { reset_time: 60, test_mode: false }
   isOpen = false
+  isWaiting = false
   events = []
   warnings = []
   cleared = 0
@@ -25,6 +26,7 @@ beforeEach(() => {
     show: (url) => events.push(url),
     showTest: () => events.push('test picture'),
     reload: () => events.push('reload'),
+    isWaiting: () => isWaiting,
     log: () => {}
   })
   commands = createCommands({
@@ -76,7 +78,7 @@ describe('commands', () => {
     assert.throws(() => run('dance'), /^Error: Unknown command: dance$/)
     assert.throws(() => run('constructor'), /Unknown command/)
     assert.throws(() => run('goto', 'x'), /params must be an object/)
-    assert.throws(() => run('hardware_video'), /browser decides/)
+    run('hardware_video', { value: 0 }) // counts as always on here: nothing to do
   })
 
   test('stop shows a black page and stays', () => {
@@ -174,6 +176,18 @@ describe('commands', () => {
     assert.deepEqual([last(), screen.what()], ['http://example.com', 'page'])
   })
 
+  test('a reload does not drop a page that is on its way', () => {
+    run('goto', { url: 'http://slow.test' })
+    isWaiting = true
+    run('reload')
+    assert.equal(last(), 'http://slow.test')
+    screen.refresh() // at a set time
+    assert.equal(last(), 'http://slow.test')
+    isWaiting = false
+    screen.refresh()
+    assert.equal(last(), 'reload')
+  })
+
   test('reload opens a closed browser', () => {
     run('reload')
     assert.deepEqual(events, ['open', HOME])
@@ -205,8 +219,26 @@ describe('commands', () => {
     run('home')
     run('stop')
     events = []
-    screen.homeChanged()
+    screen.homeChanged('http://old.test/')
     assert.deepEqual(events, [])
+    screen.homeChanged('about:blank')
+    assert.notDeepEqual(events, [], 'an empty home page looks like the black page, and gives way')
+  })
+})
+
+describe('a page that keeps crashing', () => {
+  test('gives way to the start page after three times', () => {
+    screen.goto('http://bad.test/')
+    events = []
+    for (const at of [0, 1000, 2000]) screen.pageEnded(at)
+    assert.deepEqual(events, ['http://bad.test/', 'http://bad.test/', HOME])
+    assert.equal(screen.url(), HOME)
+  })
+
+  test('but not when that was long ago', () => {
+    screen.goto('http://bad.test/')
+    for (const at of [0, 1000, 11 * 60 * 1000]) screen.pageEnded(at)
+    assert.equal(screen.url(), 'http://bad.test/')
   })
 })
 

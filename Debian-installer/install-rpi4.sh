@@ -115,13 +115,36 @@ if [[ -n "$DIRECT_VIDEO" && "$LEAVE_DIRECT_VIDEO" == "true" ]]; then
   exit 1
 fi
 
-find_setup() {  # sets SETUP: setup-avakiosc.sh next to this script, or the latest one
-  SETUP="$(dirname "$(readlink -f "$0")")/setup-avakiosc.sh"
-  if [[ ! -f "$SETUP" ]]; then
+find_setup() {  # sets SETUP: setup-avakiosc.sh next to this script, or the latest one. $1 = saved: the copy that
+  SETUP="$(dirname "$(readlink -f "$0")")/setup-avakiosc.sh"   # the installation kept comes before a download
+  if [[ ! -s "$SETUP" ]]; then
     SETUP="$TMPDIR_WORK/setup-avakiosc.sh"
-    curl -fsSL "$REPO_RAW/Debian-installer/setup-avakiosc.sh" -o "$SETUP"
+    if [[ "${1:-}" == saved ]] && sudo test -s "$KIOSK_RECORD/setup-avakiosc.sh"; then
+      # shellcheck disable=SC2024  # the file is the one of this user
+      sudo cat "$KIOSK_RECORD/setup-avakiosc.sh" > "$SETUP"
+    else
+      curl -fsSL "$REPO_RAW/Debian-installer/setup-avakiosc.sh" -o "$SETUP"
+    fi
   fi
 }
+
+# After a power cut while a program was replaced: before anything looks for the programs or needs the network
+recover_program() {
+  if [[ ! -d "$INSTALL_DIR" && -d "$INSTALL_DIR.old" ]]; then sudo mv "$INSTALL_DIR.old" "$INSTALL_DIR"; fi
+}
+
+# DIR.old is there only while a replacement of the browser is not confirmed, and it is always complete
+restore_browser() {
+  local old="$DIRECT_VIDEO_DIR.old"
+  [[ -d "$old" ]] || return 0
+  echo "A replacement of the browser was interrupted: putting the old one back."
+  sudo rm -rf "$DIRECT_VIDEO_DIR"
+  sudo mv "$old" "$DIRECT_VIDEO_DIR"
+  sync
+  sudo systemctl restart getty@tty1.service avakiosc.service || true
+}
+recover_program
+restore_browser
 
 # The record belongs to root and nobody else can look into it
 has_kiosk() { sudo test -f "$KIOSK_RECORD/complete"; }
@@ -137,9 +160,10 @@ DESKTOP_APP=true   # install or update it
 if [[ "$LEAVE_DIRECT_VIDEO" == "true" ]]; then
   if sudo test -d "$KIOSK_RECORD"; then   # also one that was interrupted
     echo "Removing the kiosk with direct video output..."
-    find_setup
+    find_setup saved
     sudo bash "$SETUP" --uninstall
   fi
+  sudo rm -rf "$DIRECT_VIDEO_DIR.new" "$DIRECT_VIDEO_DIR.old" "$DIRECT_VIDEO_DIR.gone"
   sudo systemctl enable lightdm.service >/dev/null 2>&1
   echo "  --> The desktop app starts again after a restart"
   if [[ -x "$INSTALL_DIR/$BINARY" && -z "$APPIMAGE_URL_OVERRIDE$APPIMAGE_FILE_OVERRIDE" ]]; then DESKTOP_APP=false; fi
@@ -231,15 +255,24 @@ cd - >/dev/null
 APP_VERSION="$(cat "$TMPDIR_WORK"/squashfs-root/*.desktop 2>/dev/null | sed -n 's/^X-AppImage-Version=//p' | head -n 1 || true)"
 
 # ── Install to /opt/AVAkiOSC ──────────────────────────────────────────────
+# The new program is written beside the old one and takes its place only when it is complete on the card: a power
+# cut must not leave half of it. This also replaces the program of a running AVAkiOSC.
+install_program() {  # $1 = unpacked AppImage
+  local new="$INSTALL_DIR.new" old="$INSTALL_DIR.old"
+  recover_program
+  sudo rm -rf "$new" "$old"
+  sudo mkdir -p "$new"
+  sudo cp -r "$1/." "$new/"
+  sudo chmod +x "$new/$BINARY"
+  sudo chmod -R a+rX "$new"   # copied as root, but everybody must be able to read it
+  sync
+  if [[ -d "$INSTALL_DIR" ]]; then sudo mv "$INSTALL_DIR" "$old"; fi
+  sudo mv "$new" "$INSTALL_DIR"
+  sync
+  sudo rm -rf "$old"
+}
 echo "Installing to ${INSTALL_DIR}..."
-sudo mkdir -p "$INSTALL_DIR"
-# --remove-destination: replaces the program of a running AVAkiOSC too ("Text file busy" otherwise)
-sudo cp -r --remove-destination "$TMPDIR_WORK/squashfs-root/." "$INSTALL_DIR/"
-sudo chmod +x "${INSTALL_DIR}/${BINARY}"
-
-# Fix permissions — resources/ is copied as root but must be world-readable
-sudo chmod -R a+rX "${INSTALL_DIR}/resources/"
-sudo chmod -R a+rX "${INSTALL_DIR}/locales/" 2>/dev/null || true
+install_program "$TMPDIR_WORK/squashfs-root"
 
 # ── Write .desktop file ───────────────────────────────────────────────────────
 DESKTOP_CONTENT="[Desktop Entry]
@@ -382,9 +415,11 @@ CONFIG_DIR="$HOME/.config/avakiosc"
 CONFIG_FILE="$CONFIG_DIR/config.yaml"
 if [[ ! -f "$CONFIG_FILE" ]]; then
   mkdir -p "$CONFIG_DIR"
+  URL_YAML="${KIOSK_URL//\\/\\\\}"
+  URL_YAML="${URL_YAML//\"/\\\"}"
   cat > "$CONFIG_FILE" <<YAML
 start_mode: "website"
-start_url: "${KIOSK_URL}"
+start_url: "${URL_YAML}"
 start_app: ""
 mdns_name: ""
 osc_bind: "0.0.0.0"
@@ -676,10 +711,15 @@ PY
   sudo rm -rf /opt/avakiosc/move
 }
 
+drop_old_browser() {  # renamed first: a power cut while it is deleted must not leave half of a DIR.old
+  sudo mv "$DIRECT_VIDEO_DIR.old" "$DIRECT_VIDEO_DIR.gone"
+  sudo rm -rf "$DIRECT_VIDEO_DIR.gone"
+}
+
 replace_browser() {
   local new="$DIRECT_VIDEO_DIR.new" old="$DIRECT_VIDEO_DIR.old" i
   echo "Replacing the browser..."
-  sudo rm -rf "$new" "$old"
+  sudo rm -rf "$new" "$DIRECT_VIDEO_DIR.gone"
   sudo mkdir "$new"
   sudo tar --zstd --no-same-owner -xf "$DIRECT_VIDEO" -C "$new"
   sudo chmod -R a+rX,go-w "$new"
@@ -689,12 +729,17 @@ replace_browser() {
     echo "ERROR: this browser does not fit the system. Nothing was changed." >&2
     exit 1
   fi
+  sync
   sudo systemctl stop avakiosc.service
-  sudo mv "$DIRECT_VIDEO_DIR" "$old"
+  if [[ -d "$DIRECT_VIDEO_DIR" ]]; then sudo mv "$DIRECT_VIDEO_DIR" "$old"; fi
   sudo mv "$new" "$DIRECT_VIDEO_DIR"
+  sync
   sudo systemctl restart getty@tty1.service avakiosc.service
   for ((i = 0; i < 90; i++)); do
-    if curl -fs -m 2 http://127.0.0.1:9222/json/version >/dev/null; then sudo rm -rf "$old"; return 0; fi
+    if curl -fs -m 2 http://127.0.0.1:9222/json/version >/dev/null; then
+      if [[ -d "$old" ]]; then drop_old_browser; fi
+      return 0
+    fi
     sleep 1
   done
   sudo systemctl stop avakiosc.service

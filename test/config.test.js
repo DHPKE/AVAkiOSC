@@ -165,7 +165,7 @@ describe('settings from the web admin', () => {
       [{ reset_time: -1 }, /at least 0/], [{ reset_time: '60' }, /whole number/], [{ reset_time: 1.5 }, /whole number/],
       [{ screensaver_timeout: 9 }, /at least 10/], [{ screensaver_interval: 4 }, /at least 5/],
       [{ hide_cursor: 'true' }, /true or false/], [{ watchdog: 1 }, /true or false/],
-      [{ start_mode: 'x' }, /website or app/], [{ start_url: '' }, /http, https or file/], [{ start_url: 5 }, /http, https or file/],
+      [{ start_mode: 'x' }, /website or app/], [{ start_url: '' }, /http, https or file/], [{ start_url: 5 }, /must be text/],
       [{ mdns_name: 'ä'.repeat(21) }, /too long/], [{ mdns_name: 'a\nb' }, /cannot be shown/],
       [{ ntp_server: '-x' }, /name or an IP/], [{ ntp_server: 'a b' }, /name or an IP/],
       [{ reload_schedules: [{ time: '' }] }, /such as 08:00/], [{ reload_schedules: [{ time: '08:00', days: [7] }] }, /0 \(Sunday\) to 6/],

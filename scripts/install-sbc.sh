@@ -257,6 +257,17 @@ quiet_boot() {
   fi
 }
 
+fetch_setup() {  # setup-avakiosc.sh next to this script. An empty one is what a broken download left
+  local setup="$HERE/setup-avakiosc.sh"
+  [ ! -s "$setup" ] || return 0
+  step "Downloading setup-avakiosc.sh"
+  if ! wget -q -O "$setup.new" "$REPO_RAW/scripts/setup-avakiosc.sh" || [ ! -s "$setup.new" ]; then
+    rm -f "$setup.new"
+    die "download failed"
+  fi
+  mv -f "$setup.new" "$setup"
+}
+
 # -- Report ---------------------------------------------------------------------
 report() {
   local a b
@@ -309,10 +320,7 @@ if [ "$ASSUME_YES" != yes ]; then
 fi
 
 if [ "$DO_INSTALL" = yes ]; then
-  if [ ! -f "$HERE/setup-avakiosc.sh" ]; then
-    step "Downloading setup-avakiosc.sh"
-    wget -q -O "$HERE/setup-avakiosc.sh" "$REPO_RAW/scripts/setup-avakiosc.sh" || die "download failed"
-  fi
+  fetch_setup
   case "$BOARD" in rpi*)
     # Raspberry Pi's own choice of the graphics chip for X: a Pi 4/5 has one for the picture and one
     # for 3D, and X can pick the wrong one. The Lite image does not have this package.

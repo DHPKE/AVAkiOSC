@@ -82,12 +82,32 @@ def too_large_text(path):
     return 'The request is too long'
 
 
+DRAIN_LIMIT = 64 * 1024 * 1024
+
+
 class RequestHandler(WSGIRequestHandler):
     """Refuses a body that is too large before it is sent or read. Werkzeug would read all of it first."""
 
     def is_too_large(self):
         length = self.headers.get('Content-Length', '')
         return length.isdigit() and int(length) > body_limit(urlparse(self.path).path)
+
+    def drain(self):
+        """Reads a body that is only somewhat too large, such as a big photo: a browser reads the answer after
+        it has sent everything. Not when it waits to be asked for it, and not a huge one."""
+        length = self.headers.get('Content-Length', '')
+        if self.headers.get('Expect') or not length.isdigit() or int(length) > DRAIN_LIMIT:
+            return
+        try:
+            self.connection.settimeout(10)
+            left = int(length)
+            while left > 0:
+                read = len(self.rfile.read1(min(left, 65536)))
+                if not read:
+                    break
+                left -= read
+        except OSError:
+            pass
 
     def handle_expect_100(self):
         if self.is_too_large():
@@ -103,6 +123,7 @@ class RequestHandler(WSGIRequestHandler):
     def refuse(self):
         body = json.dumps({'error': too_large_text(urlparse(self.path).path)}).encode()
         self.close_connection = True
+        self.drain()
         self.send_response(413)
         for name, value in (('Content-Type', 'application/json'), ('Content-Length', str(len(body))), ('Connection', 'close')):
             self.send_header(name, value)
@@ -153,6 +174,14 @@ def short_hostname():
     return socket.gethostname().split('.')[0]
 
 
+def loaded_address(value):
+    """An address of the file as the kiosk service loads it"""
+    try:
+        return nodeapps.check_url(value)
+    except nodeapps.AppError:
+        return 'https://example.com'   # DEFAULT_CONFIG of avakiosc.py
+
+
 def settings(cfg):
     """Every setting with the value that counts, without the secrets"""
     result = {**DEFAULTS, **{key: value for key, value in cfg.items() if value is not None and key not in SECRETS}}
@@ -162,6 +191,9 @@ def settings(cfg):
     result['launch_at_login'] = True   # the service is started with the device
     result['mdns_name'] = cfg.get('mdns_name') or short_hostname()
     result['allowed_ips'] = nodeapps.ip_list(result['allowed_ips'])
+    result['start_url'] = loaded_address(result['start_url'])
+    if not nodeapps.has_video_decoder():
+        result['hardware_video'] = True   # the browser decides: nothing here is switched off
     return result
 
 
@@ -444,7 +476,7 @@ def shown(cfg):
 def home_address(cfg):
     """For an app it takes several systemctl calls"""
     key = ('home', cfg.get('start_mode'), cfg.get('start_app'), cfg.get('start_url'))
-    return cached(key, 10, lambda: nodeapps.home_url(cfg))
+    return cached(key, 10, lambda: loaded_address(nodeapps.home_url(cfg)))
 
 
 def browser_program(cfg):
@@ -563,10 +595,18 @@ def same_secret(given, expected):
     return hmac.compare_digest(str(given).encode(), str(expected).encode())
 
 
+_login_missing = set()   # reported once
+
+
 def login(cfg):
-    """A settings file without them has the login of the desktop app. An empty file lets nobody in."""
-    return tuple(cfg.get(key) if cfg.get(key) is not None or not cfg else default
-                 for key, default in (('web_user', 'admin'), ('web_pass', 'changeme')))
+    """A file without user name or password lets nobody in: the web admin sets up the network and installs
+    programs, and admin / changeme is known to everybody."""
+    user, password = cfg.get('web_user'), cfg.get('web_pass')
+    missing = tuple(key for key, value in (('web_user', user), ('web_pass', password)) if value is None)
+    if missing and missing not in _login_missing:
+        _login_missing.add(missing)
+        print(f'Nobody can log in: add {" and ".join(missing)} to {CONFIG_FILE}, such as "web_pass: your password"', flush=True)
+    return user, password
 
 
 @app.before_request
@@ -617,8 +657,10 @@ def json_body(is_optional=False):
     data = read_body(MAX_JSON_BYTES)
     if is_optional and not data.strip():
         return {}
+    def refuse(constant):   # NaN and Infinity are not JSON
+        raise ValueError(constant)
     try:
-        body = json.loads(data)
+        body = json.loads(data, parse_constant=refuse)
     except (ValueError, RecursionError):
         raise nodeapps.AppError('The request is not valid JSON')
     if not isinstance(body, dict):
@@ -694,7 +736,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     .group { border-radius: var(--radius); background: var(--bg-elevated); }
     .group > * + *, .part > * + * { border-top: 1px solid var(--separator); }
     .row { display: flex; align-items: center; gap: 6px 16px; min-height: 42px; padding: 6px 16px; }
-    .row > :first-child { flex: 1 1 180px; min-width: 0; font-weight: 500; }
+    .row > :first-child { flex: 1 1 180px; min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
     .row small, .note { display: block; color: var(--label-secondary); font-size: 11px; font-weight: 400; }
     .row > .value { flex: 0 1 auto; min-width: 0; text-align: right; overflow-wrap: anywhere; color: var(--label-secondary); }
     .row > .control { flex: 0 1 380px; min-width: 0; display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
@@ -748,6 +790,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     .project { margin-top: 20px; }
     .project .row { padding-inline: 0; }
     .app-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 8px; }
+    .app-head > * { min-width: 0; overflow-wrap: anywhere; } /* long words of an app, such as an address */
     .app-head strong { font-size: 13px; font-weight: 600; }
     .pill { padding: 0 8px; border-radius: 10px; background: var(--fill-secondary); color: var(--label-secondary); font-size: 11px; }
     .pill.ok { background: var(--green); color: black; }
@@ -759,6 +802,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     .view .app-panel h3 { margin: 14px 0 6px; }
     .view .app-panel h3:first-child { margin-top: 0; }
     .data-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+    .field { min-width: 0; overflow-wrap: anywhere; }
     .field label { display: block; margin-bottom: 3px; }
     .field label, .field small { color: var(--label-secondary); font-size: 12px; }
     .log-box { max-height: 320px; margin: 8px 0; padding: 8px 12px; overflow: auto; border-radius: var(--radius); background: var(--bg-elevated); font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -777,7 +821,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     .copy .symbol { width: 14px; height: 14px; color: var(--blue-text); }
 
     #toast {
-      position: fixed; bottom: 20px; left: 50%; z-index: 9; width: max-content; max-width: min(560px, calc(100vw - 32px)); padding: 10px 16px; transform: translateX(-50%);
+      position: fixed; bottom: 20px; left: 50%; z-index: 9; width: max-content; max-width: min(560px, calc(100vw - 32px)); padding: 10px 16px; overflow-wrap: anywhere; transform: translateX(-50%);
       border: 1px solid rgba(255, 255, 255, .1); border-radius: var(--radius); background: var(--bg-control); box-shadow: 0 8px 30px rgba(0, 0, 0, .45); opacity: 0; visibility: hidden; transition: opacity .2s, visibility .2s;
     }
     #toast.show { opacity: 1; visibility: visible; }
@@ -1122,10 +1166,44 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     return typeof value === 'string' ? value : ''
   }
 
-  /** The same, for what the page switches off. Where Node.js is missing on a desktop, its button is what helps. */
+  /**
+   * The same, for what the page switches off. Where Node.js is there, nothing has to be said about installing it,
+   * and where it is missing on a desktop, its button is what helps.
+   */
   function blockedReason (status, runtime, name) {
-    if (name === 'install_node' && status.platform !== 'kiosk' && runtime && !runtime.installed) return ''
+    if (name === 'install_node' && (!runtime || runtime.installed || status.platform !== 'kiosk')) return ''
     return whyNot(status.features, name)
+  }
+
+  /**
+   * What Save says about the start: nothing while it is as the form was filled, so that what another browser chose
+   * meanwhile stays. Otherwise the choice as the form shows it. page is undefined while it was not edited.
+   */
+  function startChanges ({ mode, url, app, page }, old) {
+    const isApp = mode === 'app'
+    if (mode === old.mode && url === old.url && !(isApp && app && (app !== old.app || page !== undefined))) return {}
+    if (isApp && !app) throw new Error('Choose an app')
+    const start = { start_mode: mode }
+    // The hidden address of the form may be an old one
+    if (!isApp || url !== old.url) start.start_url = url
+    if (isApp) start.start_app = app
+    if (isApp && page !== undefined) start.start_page = page
+    return start
+  }
+
+  /**
+   * Which control gets the keyboard after a row was drawn again, or -1: the same one, or the button that is now
+   * where it was (Stop becomes Start). Never Delete by chance.
+   * controls: [{ code, isButton, isOff, isDanger }], code: what it does, at: its place among the buttons before
+   */
+  function focusAfter (code, at, controls) {
+    const same = controls.findIndex(c => c.code === code)
+    if (same >= 0 && !controls[same].isOff) return same
+    const buttons = controls.map((c, i) => ({ ...c, i })).filter(c => c.isButton)
+    const from = same >= 0 ? buttons.findIndex(b => b.i === same) : Math.min(at, buttons.length - 1)
+    const near = [...buttons.slice(0, from + 1).reverse(), ...buttons.slice(from + 1)]
+    const next = near.find(b => !b.isOff && !b.isDanger)
+    return next ? next.i : -1
   }
 
   /** Runs load() never twice at a time. A call while it runs makes it run once more afterwards. */
@@ -1199,8 +1277,13 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
       field = `<select ${isKnown ? common : common.replace(/data-old="[^"]*"/, 'data-old=""')}>${isKnown ? '' : '<option value="" selected></option>'}${Object.entries(i.options || {}).map(([k, v]) => `<option value="${esc(k)}" ${k === i.value ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>`
     } else if (i.type === 'secret') {
       field = `<input type="password" autocomplete="new-password" ${common} ${attributes.replace(/\brequired\b(?!=)/, '')} placeholder="${i.is_set ? '•••••• (set, leave empty to keep)' : 'not set'}">`
+    } else if (/[\r\n]/.test(i.value || '')) {
+      // A field of one line would drop the line breaks. The first one after the tag is not part of the text
+      field = `<textarea spellcheck="false" ${common} ${attributes}>\n${esc(i.value)}</textarea>`
     } else {
-      field = `<input type="${i.type === 'number' ? 'number' : 'text'}" ${i.type === 'number' && !/step=/.test(attributes) ? 'step="any"' : ''} ${common} value="${esc(i.value || '')}" ${attributes}>`
+      // A field for numbers shows nothing for other text, such as 5,5
+      const isNumber = i.type === 'number' && (!i.value || /^-?(\d+|\d*\.\d+)([eE][+-]?\d+)?$/.test(i.value))
+      field = `<input type="${isNumber ? 'number' : 'text'}" ${isNumber && !/step=/.test(attributes) ? 'step="any"' : ''} ${common} value="${esc(i.value || '')}" ${attributes}>`
     }
     const reset = i.is_entered ? ` <a href="#" onclick="${call('removeInput', i.name)};return false">${i.is_extra ? 'remove' : 'reset'}</a>` : ''
     return `<div class="field"><label>${esc(i.label)}${reset}</label>${field}${i.hint ? `<small>${esc(i.hint)}</small>` : ''}</div>`
@@ -1440,27 +1523,54 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
 
   const getConfig = () => api('GET', '/api/config', undefined, 15000)
 
+  /** Fills a field, and remembers what is in it: Save only sends what somebody has changed since. */
+  function fill (id, value) {
+    const field = $(id)
+    if (field.type === 'checkbox') field.checked = !!value
+    else field.value = value
+    field.dataset.old = field.type === 'checkbox' ? field.checked : field.value
+  }
+
+  const isEdited = (id) => String($(id).type === 'checkbox' ? $(id).checked : $(id).value) !== $(id).dataset.old
+
   async function loadSettings () {
     let c
     try { c = await getConfig() } catch { return } // tried again with the next status
-    loadStart(c)
-    $('cfg-start-url').value = c.start_url || ''
-    $('cfg-reset-time').value = c.reset_time
+    loadStartForm(c)
     $('cfg-rotation').value = c.screen_rotation || 'normal'
-    $('cfg-ntp').value = c.ntp_server || ''
     $('cfg-mdns-name').value = c.mdns_name || ''
-    renderSchedules(c.reload_schedules || [])
-    $('cfg-screensaver-enabled').checked = !!c.screensaver_enabled
-    $('cfg-screensaver-timeout').value = c.screensaver_timeout
-    $('cfg-screensaver-interval').value = c.screensaver_interval
+    loadClock(c)
+    loadSaverForm(c)
     isLoaded = true
+  }
+
+  function loadStartForm (c) {
+    loadStart(c)
+    fill('cfg-start-url', c.start_url || '')
+    fill('cfg-reset-time', c.reset_time)
+  }
+
+  let oldSchedules = '[]'
+
+  function loadClock (c) {
+    fill('cfg-ntp', c.ntp_server || '')
+    renderSchedules(c.reload_schedules || [])
+    oldSchedules = JSON.stringify(schedules)
+  }
+
+  function loadSaverForm (c) {
+    fill('cfg-screensaver-enabled', c.screensaver_enabled)
+    fill('cfg-screensaver-timeout', c.screensaver_timeout)
+    fill('cfg-screensaver-interval', c.screensaver_interval)
   }
 
   /** Saves what the function returns. Before the settings are there, the form would save empty ones. */
   async function save (settings, done = 'Settings saved') {
     try {
       if (!isLoaded) throw new Error('The settings are not loaded yet')
-      await api('POST', '/api/config', settings())
+      const changes = settings()
+      if (Object.keys(changes).length) await api('POST', '/api/config', changes)
+      else done = 'Nothing was changed'
     } catch (e) {
       fail('Save failed: ' + e.message)
       return false
@@ -1471,15 +1581,14 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   async function saveSettings () {
-    const isSaved = await save(() => ({ ...readStart(), reset_time: wholeNumber($('cfg-reset-time').value, 0, 'The return time must be a whole number of seconds, 0 = never') }))
+    const isSaved = await save(() => ({
+      ...readStart(),
+      ...isEdited('cfg-reset-time') && { reset_time: wholeNumber($('cfg-reset-time').value, 0, 'The return time must be a whole number of seconds, 0 = never') }
+    }))
     if (!isSaved) return
     // As the device took it, such as with http:// before the address
     const c = await getConfig().catch(() => null)
-    if (c) {
-      loadStart(c)
-      $('cfg-start-url').value = c.start_url || ''
-      $('cfg-reset-time').value = c.reset_time
-    }
+    if (c) loadStartForm(c)
     loadApps()
   }
 
@@ -1489,13 +1598,19 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     if (c) $('cfg-mdns-name').value = c.mdns_name // an empty one is the name of the computer
   }
 
-  const saveScreensaver = () => save(() => ({
-    screensaver_enabled: $('cfg-screensaver-enabled').checked,
-    screensaver_timeout: wholeNumber($('cfg-screensaver-timeout').value, 10, 'The screensaver starts after at least 10 seconds'),
-    screensaver_interval: wholeNumber($('cfg-screensaver-interval').value, 5, 'The next background comes after at least 5 seconds')
-  }))
+  async function saveScreensaver () {
+    const isSaved = await save(() => ({
+      ...isEdited('cfg-screensaver-enabled') && { screensaver_enabled: $('cfg-screensaver-enabled').checked },
+      ...isEdited('cfg-screensaver-timeout') && { screensaver_timeout: wholeNumber($('cfg-screensaver-timeout').value, 10, 'The screensaver starts after at least 10 seconds') },
+      ...isEdited('cfg-screensaver-interval') && { screensaver_interval: wholeNumber($('cfg-screensaver-interval').value, 5, 'The next background comes after at least 5 seconds') }
+    }))
+    if (!isSaved) return
+    const c = await getConfig().catch(() => null)
+    if (c) loadSaverForm(c)
+  }
 
   // ── What loads at the start ────────────────────────────────────────────
+  let startMode = 'website' // as saved, like the app
   let startApp = ''      // the saved choice, which may be an app that was deleted
   let startPageOf = null // the app that the page field belongs to
 
@@ -1503,9 +1618,10 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
 
   /** Mode, app and page. The address of the website is left to the caller. */
   function loadStart (c) {
+    startMode = c.start_mode === 'app' ? 'app' : 'website'
     startApp = c.start_app || ''
     startPageOf = null
-    document.querySelector(`[name=start-mode][value=${c.start_mode === 'app' ? 'app' : 'website'}]`).checked = true
+    document.querySelector(`[name=start-mode][value=${startMode}]`).checked = true
     $('cfg-start-app').innerHTML = ''
     showStartMode()
   }
@@ -1554,15 +1670,15 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
   /** The page as somebody would enter it: without the address if it is a page of the app itself. */
   const pageOf = (app) => (app.url || '').replace(/^http:\/\/localhost:\d+/, '')
 
-  /** What the form says about the start */
+  /** What the form says about the start that is not as it was saved */
   function readStart () {
-    const start = { start_mode: getStartMode(), start_url: $('cfg-start-url').value.trim() }
-    if (start.start_mode === 'website') return start
-    start.start_app = $('cfg-start-app').value
-    if (!start.start_app) throw new Error('Choose an app')
-    const field = $('cfg-start-page')
-    if (field.value.trim() !== field.dataset.old) start.start_page = field.value.trim()
-    return start
+    const page = $('cfg-start-page')
+    return startChanges({
+      mode: getStartMode(),
+      url: $('cfg-start-url').value.trim(),
+      app: $('cfg-start-app').value,
+      page: page.value.trim() === (page.dataset.old || '') ? undefined : page.value.trim()
+    }, { mode: startMode, url: $('cfg-start-url').dataset.old, app: startApp })
   }
 
   // ── Commands of this page ──────────────────────────────────────────────
@@ -1758,7 +1874,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
   // ── Apps ───────────────────────────────────────────────────────────────
   let appsShown = false
   let openPanel = null   // { name, kind: 'log' | 'data' }
-  let uploading = false
+  const uploading = new Set() // the buttons of the uploads that run
 
   const appPath = (name, action) => `/api/apps/${encodeURIComponent(name)}${action ? '/' + action : ''}`
 
@@ -1780,7 +1896,10 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
   const installRuntime = () => appsCall('POST', '/api/apps/-/runtime', undefined, 'Downloading Node.js…')
 
   const loadApps = once(async () => {
-    try { appsState = await api('GET', '/api/apps', undefined, 20000) } catch { return }
+    let answer
+    try { answer = await api('GET', '/api/apps', undefined, 20000) } catch { return }
+    if (!Array.isArray(answer.apps)) return // the list from before stays
+    appsState = { ...answer, runtime: answer.runtime || {} }
     showApps()
     if (openPanel && !appsState.apps.some(a => a.name === openPanel.name)) openPanel = null
     if (openPanel && openPanel.kind === 'log') await loadLog()
@@ -1791,8 +1910,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     const { enabled, runtime, apps } = appsState
     $('apps-runtime').textContent = runtime.installing ? 'Installing Node.js…'
       : runtime.installed ? `Node.js ${runtime.node_version} · npm ${runtime.npm_version || '?'}` : 'Node.js is not installed'
-    const isOffered = !runtime.installing && (!runtime.installed || runtime.install_failed || !!(device && whyNot(device.features, 'install_node')))
-    $('apps-runtime-btn').hidden = !isOffered
+    $('apps-runtime-btn').hidden = !!(runtime.installing || runtime.installed)
     $('apps-runtime-btn').textContent = runtime.install_failed ? 'Try again' : 'Install Node.js'
     $('apps-runtime-log').hidden = !runtime.log
     $('apps-runtime-log').textContent = runtime.log || ''
@@ -1814,7 +1932,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     $('apps-empty').hidden = !!others.length
     $('apps-list').hidden = !others.length
     $('rooms-empty').hidden = !!projects.length
-    if (!uploading) $('app-upload').disabled = $('room-import').disabled = !runtime.installed
+    for (const button of [$('app-upload'), $('room-import')]) if (!uploading.has(button)) button.disabled = !runtime.installed
 
     $('app-names').innerHTML = apps.map(a => `<option value="${esc(a.name)}">`).join('')
     if (!$('sample-app').value && document.activeElement !== $('sample-app') && apps.length) $('sample-app').value = apps[0].name
@@ -1839,8 +1957,22 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
       }
       const html = head(a)
       const top = el.firstElementChild
-      if (top.dataset.html !== html) top.innerHTML = top.dataset.html = html // keeps the focus while nothing changes
+      if (top.dataset.html !== html) redraw(top, html)
     }
+  }
+
+  /** The keyboard stays in the row. */
+  function redraw (box, html) {
+    const read = () => [...box.querySelectorAll('button, input, a')].map(el => ({
+      el, code: el.getAttribute('onclick') || el.getAttribute('onchange') || el.getAttribute('href'),
+      isButton: el.tagName === 'BUTTON', isOff: el.disabled, isDanger: el.classList.contains('btn-danger')
+    }))
+    const before = read()
+    const focused = before.find(c => c.el === document.activeElement)
+    box.innerHTML = box.dataset.html = html
+    if (!focused) return
+    const now = read()
+    now[focusAfter(focused.code, before.filter(c => c.isButton).indexOf(focused), now)]?.el.focus({ preventScroll: true })
   }
 
   /** The app that loads at the start */
@@ -1879,8 +2011,9 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     const act = (action, label, on, look) => button(call('appAction', a.name, action), label, on, look)
     return `<div class="app-head">
         <strong>${esc(a.name)}</strong><span class="pill ${look}">${text}</span>
-        <span class="muted">${esc([a.kind === 'node-red' ? 'Node-RED' : 'Node.js', a.version && 'v' + a.version, 'port ' + a.port, a.description].filter(Boolean).join(' · '))}</span>
+        <span class="muted">${esc([a.kind === 'node-red' ? 'Node-RED' : 'Node.js', a.version && 'v' + a.version, a.port && 'port ' + a.port, a.description].filter(Boolean).join(' · '))}</span>
         ${/^https?:\/\//i.test(link) && a.state === 'active' ? `<a href="${esc(link)}" target="_blank" rel="noopener">Open here</a>` : ''}
+        ${autostartSwitch(a)}
       </div>
       ${messages(a)}${a.status === 'ready' && !a.url ? '<div class="app-note">No page found. To show the app on the kiosk, enter its page under Data.</div>' : ''}
       <div class="actions">
@@ -1891,15 +2024,15 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
         ${button(call('togglePanel', a.name, 'data'), 'Data')}
         ${button(call('togglePanel', a.name, 'log'), 'Log')}
         ${act('reinstall', 'Reinstall', a.status !== 'installing')}
-        ${autostartSwitch(a)}
-        ${button(call('deleteApp', a.name), 'Delete…', true, 'btn-danger')}
+        ${button(call('deleteApp', a.name), 'Delete…', true, 'btn-danger end')}
       </div>`
   }
 
   // ── Roomwire ───────────────────────────────────────────────────────────
   function projectHead (a) {
     const [text, look] = appPill(a)
-    const { title, rooms = [], core } = a.roomwire
+    const { title, core } = a.roomwire
+    const rooms = a.roomwire.rooms || []
     const { isInstalled, isOn, canShow, canRestart } = appRules(a)
     const act = (action, label, on) => button(call('appAction', a.name, action), label, on)
     const row = (page, name, note) => `<div class="row"><span>${esc(name)}${note ? `<small>${esc(note)}</small>` : ''}</span><span class="control">
@@ -1909,7 +2042,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     if (rooms.length > 1) pages.push(['/', 'List of rooms', 'To choose a room on the screen'])
     // Another page may have been entered under Startup. It needs a button too, to switch it off
     if (isHome(a) && !pages.some(([page]) => page === pageOf(a))) pages.push([pageOf(a), 'Page ' + pageOf(a)])
-    return `<div class="app-head"><strong>${esc(title || a.name)}</strong><span class="pill ${look}">${text}</span></div>
+    return `<div class="app-head"><strong>${esc(title || a.name)}</strong><span class="pill ${look}">${text}</span>${autostartSwitch(a)}</div>
       ${messages(a)}
       <div class="row"><span>Q-SYS Core</span><span class="value">${esc(core || (isOn ? 'connecting…' : '—'))}</span></div>
       ${pages.map(page => row(...page)).join('')}
@@ -1917,8 +2050,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
         ${button(call('togglePanel', a.name, 'data'), 'Connection')}
         ${button(call('togglePanel', a.name, 'log'), 'Log')}
         ${a.status === 'failed' ? act('retry', 'Try again') : isOn ? act('stop', 'Stop') + act('restart', 'Restart', canRestart) : act('start', 'Start', isInstalled)}
-        ${autostartSwitch(a)}
-        ${button(call('deleteApp', a.name), 'Delete…', true, 'btn-danger')}
+        ${button(call('deleteApp', a.name), 'Delete…', true, 'btn-danger end')}
       </div>`
   }
 
@@ -1969,12 +2101,12 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     if (file.size > 1024 * 1024 * 1024) return fail(TOO_LARGE)
     const xhr = new XMLHttpRequest()
     const finish = (message, isError) => {
-      uploading = false
+      uploading.delete(button)
       button.disabled = false
       button.textContent = label
       toast(message, isError)
     }
-    uploading = true
+    uploading.add(button)
     button.disabled = true
     xhr.open('POST', '/api/apps?' + new URLSearchParams(query))
     xhr.setRequestHeader('X-AVAkiOSC', '1')
@@ -2023,16 +2155,22 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     } catch { /* deleted meanwhile */ }
   }
 
-  async function loadData () {
+  const DATA_FIELDS = '[data-input], #app-page, #new-name, #new-value'
+  const fieldKey = (field) => field.dataset.input || field.id
+
+  /** removed: the input that was just removed. What is typed into the other fields stays then. */
+  async function loadData (removed) {
     const { name } = openPanel
     let d
     try { d = await api('GET', appPath(name, 'data')) } catch (e) { return fail(e.message) }
     if (openPanel?.name !== name || openPanel.kind !== 'data') return // closed meanwhile
     const panel = $('approw-' + name).lastElementChild
     const { roomwire } = appsState.apps.find(a => a.name === name) || {}
+    const typed = new Map(removed === undefined ? [] : [...panel.querySelectorAll(DATA_FIELDS)]
+      .filter(f => f.value !== f.dataset.old && f.dataset.input !== removed).map(f => [fieldKey(f), f.value]))
     panel.innerHTML = roomwire ? projectForm(d) : `<form onsubmit="saveData();return false">
       <h3>Inputs</h3>
-      <div class="data-grid">${d.inputs.map(inputField).join('') || '<span class="muted">This app does not ask for any.</span>'}</div>
+      <div class="data-grid">${(d.inputs || []).map(inputField).join('') || '<span class="muted">This app does not ask for any.</span>'}</div>
       <h3>Add a variable (process.env)</h3>
       <div class="data-grid"><input type="text" id="new-name" aria-label="Name of the variable" placeholder="NAME" autocomplete="off"><input type="text" id="new-value" aria-label="Value of the variable" placeholder="Value" autocomplete="off"></div>
       <h3>Page on the kiosk</h3>
@@ -2040,16 +2178,20 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
       <div class="actions save"><button class="btn btn-primary">Save</button></div>
     </form><h3>Outputs</h3><table class="outputs"><tbody id="app-outputs"></tbody></table>`
     renderOutputs(d.outputs)
+    for (const field of panel.querySelectorAll(DATA_FIELDS)) {
+      field.dataset.old = field.value // as the browser holds it, so that only what is typed counts as changed
+      if (typed.has(fieldKey(field))) field.value = typed.get(fieldKey(field))
+    }
   }
 
   const projectForm = (d) => `<form onsubmit="saveData();return false">
-      <div class="data-grid">${d.inputs.map(inputField).join('')}</div>
+      <div class="data-grid">${(d.inputs || []).map(inputField).join('')}</div>
       <div class="actions save"><button class="btn btn-primary">Save</button></div>
     </form><h3>State</h3><table class="outputs"><tbody id="app-outputs"></tbody></table>`
 
   function renderOutputs (outputs) {
     const text = (v) => v === undefined ? '—' : typeof v === 'string' ? v : JSON.stringify(v)
-    $('app-outputs').innerHTML = outputs.map(o => `<tr><td>${esc(o.label)}</td><td>${esc(text(o.value))}</td></tr>`).join('') || '<tr><td class="muted">None yet.</td></tr>'
+    $('app-outputs').innerHTML = (outputs || []).map(o => `<tr><td>${esc(o.label)}</td><td>${esc(text(o.value))}</td></tr>`).join('') || '<tr><td class="muted">None yet.</td></tr>'
   }
 
   async function loadOutputs () {
@@ -2060,8 +2202,8 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   /** Not when another panel was opened meanwhile: what is typed there stays. */
-  function reloadData (name) {
-    if (openPanel?.name === name && openPanel.kind === 'data') loadData()
+  function reloadData (name, removed) {
+    if (openPanel?.name === name && openPanel.kind === 'data') loadData(removed)
   }
 
   async function saveData () {
@@ -2081,7 +2223,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
   async function removeInput (input) {
     if (!openPanel) return
     const { name } = openPanel
-    if (await appsCall('POST', appPath(name, 'inputs'), { inputs: [{ name: input, remove: true }] })) reloadData(name)
+    if (await appsCall('POST', appPath(name, 'inputs'), { inputs: [{ name: input, remove: true }] })) reloadData(name, input)
   }
 
   // ── IP settings ────────────────────────────────────────────────────────
@@ -2274,7 +2416,15 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     box.children[day].focus()
   }
 
-  const saveSchedulerNtp = () => save(() => ({ ntp_server: $('cfg-ntp').value.trim(), reload_schedules: schedules }), 'Saved')
+  async function saveSchedulerNtp () {
+    const isSaved = await save(() => ({
+      ...isEdited('cfg-ntp') && { ntp_server: $('cfg-ntp').value.trim() },
+      ...JSON.stringify(schedules) !== oldSchedules && { reload_schedules: schedules }
+    }), 'Saved')
+    if (!isSaved) return
+    const c = await getConfig().catch(() => null)
+    if (c) loadClock(c)
+  }
 
   async function syncNtpNow () {
     toast('Setting the clock…')
@@ -2393,9 +2543,12 @@ def command():
         nodeapps.url(name)  # refuses an app that is not there, or has no page
         args = [name]
     elif cmd == 'set_reset_time':
-        if not re.fullmatch(r'\d{1,9}', str(params.get('seconds'))):
-            raise nodeapps.AppError('set_reset_time needs a number of seconds')
-        args = [int(params['seconds'])]
+        seconds = params.get('seconds')
+        if isinstance(seconds, float) and seconds.is_integer():   # such as 300.0
+            seconds = int(seconds)
+        if not re.fullmatch(r'\d{1,9}', str(seconds), re.ASCII):
+            raise nodeapps.AppError('set_reset_time needs a whole number of seconds')
+        args = [int(seconds)]
     elif cmd in SWITCHES:
         value = nodeapps.is_on(params.get('value'))
         check_available(read_config(), cmd, value)
@@ -2476,7 +2629,10 @@ def set_home(cfg, body, force=False):
 
 def show_new_home(old_home):
     """The black page after "stop" stays. A home page that is about:blank looks the same, and gives way."""
-    if old_home == 'about:blank' or (read_service_state() or {}).get('screen') != 'black':
+    found = read_service_state()
+    if found and found['screen'] is None:
+        return   # the browser is closed, and saving settings does not open it
+    if old_home == 'about:blank' or (found or {}).get('screen') != 'black':
         send_osc('home')
 
 
@@ -2519,18 +2675,25 @@ CONFIG_NUMBERS = {'reset_time': 0, 'screensaver_timeout': 10, 'screensaver_inter
 CONFIG_KEYS = (*HOME_KEYS, *CONFIG_SWITCHES, *CONFIG_NUMBERS, 'mdns_name', 'ntp_server', 'reload_schedules')
 
 
+FILE_ONLY = ('web_pass', 'hmac_secret', 'allowed_permissions')   # not in what GET answers
+
+
 def check_config(cfg, body):
     """The settings to save from a request, apart from what loads at the start. Refuses all for one wrong one."""
     changes = {}
     known = config_view(cfg)
     for key, value in body.items():
-        if key in CONFIG_KEYS or (key in known and known[key] == value):   # what GET answered may come back
+        # what GET answered may come back; 1 is not true
+        if key in CONFIG_KEYS or (key in known and isinstance(known[key], bool) == isinstance(value, bool) and known[key] == value):
             continue
         if key == 'kiosk':   # a setting of the desktop app
+            if not isinstance(value, bool):
+                raise nodeapps.AppError('kiosk must be true or false')
             if value is not True:
                 raise nodeapps.AppError(ALWAYS_RUNS)
             continue
-        raise nodeapps.AppError(f'{key} cannot be changed here' if key in known else f'Unknown setting: {key}')
+        is_of_file = key in known or key in FILE_ONLY
+        raise nodeapps.AppError(f'{key} can only be changed in the config file' if is_of_file else f'Unknown setting: {key}')
     for key in CONFIG_SWITCHES:
         if key in body:
             if not isinstance(body[key], bool):
@@ -2543,6 +2706,9 @@ def check_config(cfg, body):
             if type(body[key]) is not int or not minimum <= body[key] <= MAX_SECONDS:
                 raise nodeapps.AppError(f'{key} must be a whole number of at least {minimum}')
             changes[key] = body[key]
+    for key in ('mdns_name', 'ntp_server'):
+        if key in body and not isinstance(body[key], str):
+            raise nodeapps.AppError(f'{key} must be text')
     if 'mdns_name' in body:
         name = body['mdns_name']
         if not isinstance(name, str) or len(name.strip().encode('utf-8', 'replace')) > 40 or not name.strip().isprintable():
@@ -2806,7 +2972,7 @@ def app_error(e):
 @app.errorhandler(HTTPException)
 def http_error(e):
     """The API answers in JSON, also where Flask refuses by itself"""
-    if not request.path.startswith('/api/') or e.code < 400:
+    if e.code < 400:
         return e
     text = {404: 'Not found', 405: f'This address does not take {request.method}',
             413: too_large_text(request.path)}.get(e.code, e.description)
@@ -2848,6 +3014,7 @@ def apps_set_enabled():
     if not isinstance(enabled, bool):
         raise nodeapps.AppError('enabled has to be true or false')
     change_config({'node_apps_enabled': enabled})
+    send_osc('reload_config')   # its waiting page says why an app does not come
     nodeapps.apply_enabled(enabled)
     return jsonify({'ok': True})
 
@@ -2937,8 +3104,8 @@ def apps_action(name, action):
             send_osc('reload_config')
     elif action == 'home':
         home = {'start_mode': 'app', 'start_app': name}
+        nodeapps.url(name, body.get('page'))   # refuses an app without a page, and what is not a page of it
         if body.get('page') is not None:
-            nodeapps.url(name, body['page'])   # refuses what is not a page of the app
             home['start_page'] = body['page']
         cfg = read_config()
         old_home = nodeapps.home_url(cfg)

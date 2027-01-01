@@ -194,6 +194,13 @@ def init():
                 os.rename(_prev_modules(name), _modules(name))   # Reinstall of an earlier version had only just begun
             _drop_previous(name)
             _drop_new(name)
+    # what an app that was deleted while it was being copied has left behind
+    for folder in (APPS_DIR, STATE_DIR):
+        for entry in os.listdir(folder) if os.path.isdir(folder) else ():
+            name = entry[len(NEW_PREFIX):].removesuffix('.d')
+            if entry.startswith(NEW_PREFIX) and NAME_RE.match(name) and 'update' not in _read_meta(name):
+                shutil.rmtree(os.path.join(folder, entry), ignore_errors=True)
+    if os.path.isdir(APPS_DIR):
         if _app_names():
             try:
                 _ensure_unit()
@@ -219,6 +226,9 @@ def picture_type(data):
 VERSION = '0.3.0'   # the same as in package.json
 
 
+MAX_ADDRESS = 60000
+
+
 def check_url(value):
     """The address as the kiosk loads it. Without a scheme it is http, as in localhost:3000."""
     text = value.strip() if isinstance(value, str) else ''
@@ -228,6 +238,9 @@ def check_url(value):
     if scheme and re.fullmatch(r'rtsps?|rtmps?|srt|udp|rtp|mms', scheme[1], re.I):
         raise AppError(f'A browser cannot play {scheme[1].upper()}. Use the HLS (….m3u8) or WebRTC (…/whep) address of the stream')
     url = text if scheme else f'http://{text}'
+    # OSC carries it from the web admin to the kiosk service, in one packet
+    if len(url.encode('utf-8', 'replace')) > MAX_ADDRESS:
+        raise AppError('The address is too long')
     try:
         parts = urlsplit(url)
         is_valid = parts.scheme == 'file' or (re.fullmatch(r'https?|(hls|whep)s?', parts.scheme) and parts.hostname
@@ -770,6 +783,20 @@ def _uptime(name):
     return time.monotonic() - int(out) / 1e6 if out.isdigit() else float('inf')
 
 
+def _remember_port(name, port):
+    """The port that an app really listens on stays its own, also while it does not run. A file of its own,
+    because both services get here, and the other settings of the app must not be written from two places."""
+    path = _state_file(name, '.port')
+    if _read_number(path) == port:
+        return
+    try:
+        with open(f'{path}.{os.getpid()}', 'w') as f:
+            f.write(str(port))
+        os.replace(f'{path}.{os.getpid()}', path)
+    except OSError as e:
+        print(f'Remember the port of {name}: {e}', flush=True)
+
+
 def _url_and_note(name, meta, state, ports):
     """The URL the kiosk should open (None without a page), and a hint when the app does not use its PORT."""
     port = meta.get('port')
@@ -779,9 +806,12 @@ def _url_and_note(name, meta, state, ports):
     if page and not page.startswith('/'):
         return page, None
     used, note = port, None
+    if state == 'active' and ports is not None and port in ports:
+        _remove_file(_state_file(name, '.port'))
     # Some open another port first
-    if state == 'active' and ports is not None and port not in ports and _uptime(name) >= PORT_GRACE:
+    elif state == 'active' and ports is not None and _uptime(name) >= PORT_GRACE:
         if ports:
+            _remember_port(name, ports[0])
             used, note = ports[0], f'The app ignores PORT={port} and listens on {ports[0]}.'
         else:
             note = f'Nothing listens on port {port} (the app should use process.env.PORT).'
@@ -920,6 +950,7 @@ def _port_in_use(port):
 def _pick_port(name, requested, meta, packaged=None):
     others = [_read_meta(n) for n in _app_names() if n != name]
     used = {m.get('port') for m in others} | {(m.get('update') or {}).get('port') for m in others}
+    used |= {_read_number(_state_file(n, '.port')) for n in _app_names() if n != name}
     reserved = set(_reserved_ports())
     if requested:
         if not 1024 <= requested <= 65535:
@@ -1120,6 +1151,9 @@ def _install_worker(name):
                 _install_failed(name, e, is_update)
             except OSError as again:   # such as a full disk; init() tries again
                 print(f'{name}: {again}', flush=True)
+    finally:
+        if name in _cancelled:
+            _drop_new(name)   # delete() may have given up waiting while the copy went on
 
 
 def _install_failed(name, e, is_update):
@@ -1419,7 +1453,7 @@ def delete(name):
             _drop_previous(name)
             _drop_new(name)
             shutil.rmtree(_work_dir(name), ignore_errors=True)
-            for ext in ('.json', '.env', '.log', '.log.1', '.install.log', '.launch.json', '.inputs.json', '.run.json'):
+            for ext in ('.json', '.env', '.log', '.log.1', '.install.log', '.launch.json', '.inputs.json', '.run.json', '.port'):
                 _remove_file(_state_file(name, ext))
             for ending in ('crashes', 'since', 'beat', 'run.json'):
                 _remove_file(_memory_file(name, ending))
@@ -1433,6 +1467,8 @@ def url(name, page=None):
     its own, such as a room of Roomwire."""
     _check_name(name)
     meta = _read_meta(name)
+    if meta.get('status', 'ready') != 'ready':   # the first installation runs, or has failed
+        raise AppError('This app has no page. Enter one under Data')
     if page is not None:
         if not isinstance(page, str) or not re.match(r'/(?![/\\])', page):
             raise AppError('The page has to start with /')
@@ -1448,14 +1484,12 @@ def find(address):
     """The app that has this page, if one does"""
     try:
         parsed = urlsplit(address or '')
-        if parsed.hostname not in ('localhost', '127.0.0.1', '::1'):
+        if parsed.scheme != 'http' or parsed.hostname not in ('localhost', '127.0.0.1', '::1') or not parsed.port:
             return None
+        # by the ports of the apps, as the desktop app: a page that was entered may be on a server of somebody else
         for name in _app_names():
-            try:
-                if urlsplit(url(name)).port == parsed.port:
-                    return name
-            except AppError:
-                pass  # has no page
+            if parsed.port in (_read_meta(name).get('port'), _read_number(_state_file(name, '.port'))):
+                return name
     except ValueError:
         pass  # not a valid address
     return None
@@ -1587,21 +1621,33 @@ def _parse_settings(data):
 _MUST_STAY = ('web_user', 'web_pass', 'browser_engine', 'display_server', 'chrome_cmd_template')
 
 
-def _cut_off(path, data, cfg):
-    """A file that lost its end can still read as a list of settings. Only the last good one tells."""
+def _compare_with_last(path, data, cfg):
+    """A file that lost a part can still read as a list of settings. Only the last good one tells.
+    Returns whether its end is cut off, and the settings of _MUST_STAY that it does not have."""
     try:
         with open(path + '.last', 'rb') as f:
             content = f.read()
         last = _parse_settings(content)
     except (OSError, ValueError, yaml.YAMLError):
-        return ''
-    lost = [key for key in _MUST_STAY if last.get(key) is not None and cfg.get(key) is None]
-    if lost:
-        return f'{", ".join(lost)} missing'
-    # cut inside the last value, so no line end; an editor that only drops that one changes nothing
-    if not data.endswith(b'\n') and content.startswith(data) and content != data + b'\n':
-        return 'cut off'
-    return ''
+        return False, {}
+    lost = {key: last[key] for key in _MUST_STAY if last.get(key) is not None and cfg.get(key) is None}
+    # what is left is the start of the last good one; an editor that only drops the last line end changes nothing
+    is_start = content.startswith(data) and content not in (data, data + b'\n')
+    return is_start and (bool(lost) or not data.endswith(b'\n')), lost
+
+
+def _put_back(path, cfg, lost):
+    """Lines that somebody took out come back. Everything else stays as it is in the file now."""
+    log = logging.getLogger('avakiosc')
+    cfg = {**cfg, **lost}
+    content = yaml.safe_dump(cfg, default_flow_style=False).encode()
+    log.error(f'{path}: {", ".join(lost)} missing, taken from {path}.last')
+    try:
+        _replace_file(path, content, like=path)
+        _keep_last(path, content)
+    except OSError as e:
+        log.error(f'{path} cannot be written: {e}')
+    return cfg
 
 
 def _keep_last(path, data):
@@ -1710,17 +1756,25 @@ def _repair_settings(path, data, why):
 
 
 def _read_settings(path):
-    with open(path, 'rb') as f:
-        data = f.read()   # a file that cannot be read says nothing about what is in it: OSError goes on
-    try:
-        cfg = _parse_settings(data)
-        why = _cut_off(path, data, cfg)
-    except (ValueError, yaml.YAMLError) as e:
-        why = str(e).split('\n')[0]   # the first line only: the next ones quote the file, maybe the password
-    if why:
-        return _repair_settings(path, data, why)
-    _keep_last(path, data)
-    return cfg
+    before = None
+    for _ in range(10):
+        with open(path, 'rb') as f:
+            data = f.read()   # a file that cannot be read says nothing about what is in it: OSError goes on
+        why, lost = '', {}
+        try:
+            cfg = _parse_settings(data)
+            is_cut_off, lost = _compare_with_last(path, data, cfg)
+            why = 'cut off' if is_cut_off else ''
+        except (ValueError, yaml.YAMLError) as e:
+            why = str(e).split('\n')[0]   # the first line only: the next ones quote the file, maybe the password
+        if not why and not lost:
+            _keep_last(path, data)
+            return cfg
+        if data == before:
+            break
+        before = data
+        time.sleep(0.3)   # an editor that saves empties the file first: nothing is decided while it writes
+    return _repair_settings(path, data, why) if why else _put_back(path, cfg, lost)
 
 
 def load_config(path):

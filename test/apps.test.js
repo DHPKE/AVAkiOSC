@@ -789,12 +789,68 @@ describe('apps', { concurrency: 6 }, () => {
     const work = path.join(manager.versions, manager.readMeta(name).current, 'spec.json')
     fs.writeFileSync(work, JSON.stringify({ ...JSON.parse(fs.readFileSync(work, 'utf8')), page: '' }))
     assert.deepEqual(await post(`/${name}/show`, '{}'), [400, 'This app has no page. Enter one under Data'])
+    assert.deepEqual(await post(`/${name}/home`, '{"enabled":true}'), [400, 'This app has no page. Enter one under Data'])
     assert.deepEqual(await post(`/${name}/show`, '{"page":"/a"}'), [200, undefined])
     assert.deepEqual(shown, [`http://localhost:${port}/a`])
     assert.deepEqual(await post(`/${name}/reinstall`, '{}'), [200, undefined])
     await until(() => !manager.readMeta(name).installing, 'installation')
     server.closeAllConnections()
     server.close()
+  })
+
+  test('leaves a port alone on which a stopped app really listens', async () => {
+    const manager = createManager()
+    manager.writeMeta('deaf', { current: 'x', port: FIRST_PORT + 90, pagePort: FIRST_PORT + 91 })
+    await assert.rejects(manager.pickPort('next', FIRST_PORT + 91), /is used by another app/)
+    assert.notEqual(await manager.pickPort('next', undefined, FIRST_PORT + 91), FIRST_PORT + 91)
+    assert.notEqual(await manager.pickPort('next', undefined, undefined, FIRST_PORT + 91), FIRST_PORT + 91)
+    assert.equal(await manager.pickPort('deaf', FIRST_PORT + 91), FIRST_PORT + 91) // its own
+  })
+
+  test('shows the end of the log from before it was moved aside', () => {
+    const manager = createManager()
+    manager.writeMeta('chatty', { current: 'x', port: FIRST_PORT + 92 })
+    manager.log('chatty', `${'x'.repeat(2 * 1024 * 1024)}\nthe reason\n`)
+    assert.match(manager.getLog('chatty'), /the reason/) // there is no new log yet
+    manager.log('chatty', 'next line\n')
+    assert.match(manager.getLog('chatty'), /the reason\nnext line/)
+    assert.ok(manager.getLog('chatty').length < 70 * 1024)
+  })
+
+  test('copies the links of an app, which then lead into the copy', async () => {
+    const manager = createManager(path.join(createDir(), 'Büro Räume'))
+    const app = path.join(manager.versions, 'old', 'app')
+    const outside = createDir()
+    fs.writeFileSync(path.join(outside, 'o.txt'), 'outside')
+    fs.mkdirSync(path.join(app, 'lib'), { recursive: true })
+    fs.mkdirSync(path.join(app, 'packages', 'a', 'node_modules'), { recursive: true })
+    fs.writeFileSync(path.join(app, 'lib', 'l.txt'), 'inside')
+    const link = (target, name) => {
+      const at = path.join(app, 'packages', 'a', 'node_modules', name)
+      // Windows without extra rights only has junctions, which hold the whole path. npm makes relative links elsewhere
+      fs.symlinkSync(process.platform === 'win32' ? target : path.relative(path.dirname(at), target), at, 'junction')
+    }
+    link(path.join(app, 'lib'), 'lib')
+    link(outside, 'out')
+    await manager.copyVersion('old', 'new')
+    fs.rmSync(path.join(manager.versions, 'old'), { recursive: true, force: true })
+    const copy = path.join(manager.versions, 'new', 'app', 'packages', 'a', 'node_modules')
+    assert.equal(fs.readFileSync(path.join(copy, 'lib', 'l.txt'), 'utf8'), 'inside')
+    assert.equal(fs.readFileSync(path.join(copy, 'out', 'o.txt'), 'utf8'), 'outside')
+  })
+
+  test('a copy that fails late does not mark a new upload as failed', () => {
+    const manager = createManager()
+    manager.writeMeta('again', { candidate: 'new', installing: true, port: FIRST_PORT + 93 })
+    const work = path.join(manager.versions, 'old')
+    fs.mkdirSync(work)
+    manager.installFailed('again', work, new Error('ENOENT'))
+    assert.deepEqual([manager.readMeta('again').installing, manager.readMeta('again').error, fs.existsSync(work)], [true, undefined, false])
+    // the new upload is installed already
+    manager.writeMeta('again', { current: 'new', candidate: null, installing: false, port: FIRST_PORT + 93 })
+    for (const id of ['old', 'new']) fs.mkdirSync(path.join(manager.versions, id))
+    manager.installFailed('again', work, new Error('ENOENT'))
+    assert.deepEqual([manager.readMeta('again').error, fs.existsSync(work), fs.existsSync(path.join(manager.versions, 'new'))], [undefined, false, true])
   })
 
   test('uploads at the same time get different ports', async () => {

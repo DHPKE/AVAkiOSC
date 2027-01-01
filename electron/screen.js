@@ -6,22 +6,26 @@ const { checkUrl } = require('./config')
 const { PLAYER, isStream, hideLogin } = require('./streams')
 
 const MAX_TIMEOUT = 2 ** 31 - 1 // setTimeout fires at once if it is longer
+const CRASH_LIMIT = 3 // so often within CRASH_TIME the same page ends, then the home page is shown, as on the Linux kiosk
+const CRASH_TIME = 10 * 60 * 1000
 
 /** Nothing covers the page. The desktop app passes the screensaver */
-const NO_COVER = { isShown: () => false, lift: () => {} }
+const NO_COVER = { isShown: () => false, lift: () => {}, rearm: () => {} }
 
 /**
  * @param {object} kiosk
  *   config(): the settings. homeUrl(). hasWindow(), openWindow(), renewWindow(): the browser window, opened without a page.
- *   show(url): loads a page. showTest(): loads the test picture. reload(). cover: { isShown(), lift() }
+ *   show(url): loads a page. showTest(): loads the test picture. reload(). isWaiting(): whether the server of the next
+ *   page has not answered yet. cover: { isShown(), lift(), rearm() }
  */
-function createScreen ({ config, homeUrl, hasWindow, openWindow, renewWindow, show, showTest, reload, cover = NO_COVER, log = console.log }) {
+function createScreen ({ config, homeUrl, hasWindow, openWindow, renewWindow, show, showTest, reload, isWaiting = () => false, cover = NO_COVER, log = console.log }) {
   let current = null // the address, also the one under the test picture
   let seen = null // where the page went from there by itself
   let shown = 'page' // 'page' | 'black' | 'test'
   let isStopped = false
   let isStoppedBelow = false // the test picture covers a stopped screen
   let timer = null
+  let crashes = [] // { url, at } when the page was gone by itself
 
   function scheduleReset () {
     clearTimeout(timer)
@@ -33,6 +37,7 @@ function createScreen ({ config, homeUrl, hasWindow, openWindow, renewWindow, sh
       // It connects again by itself, and would only be interrupted
       if (isStream(current) && current === homeUrl()) return scheduleReset()
       log('[reset] auto-reset to home')
+      cover.rearm() // a command may have kept the screensaver away, and nobody is there
       goto(homeUrl())
     }, Math.min(seconds * 1000, MAX_TIMEOUT))
   }
@@ -49,6 +54,9 @@ function createScreen ({ config, homeUrl, hasWindow, openWindow, renewWindow, sh
     if (shown === 'test') showTest()
     else show(current || homeUrl())
   }
+
+  /** The browser would reload the old page and drop the one that is on its way. */
+  const loadAgain = () => isWaiting() ? showCurrent() : reload()
 
   /** Shows a page, and opens the browser first if it is closed. */
   function goto (address) {
@@ -67,6 +75,20 @@ function createScreen ({ config, homeUrl, hasWindow, openWindow, renewWindow, sh
     showCurrent,
     scheduleReset,
 
+    /** The page crashed or hung: loads it again, or the home page when that happened to it again and again. */
+    pageEnded (now = Date.now()) {
+      if (shown !== 'page' || isStopped) return showCurrent()
+      const url = current || homeUrl()
+      crashes = [...crashes.filter((crash) => crash.url === url && now - crash.at < CRASH_TIME), { url, at: now }]
+      if (crashes.length >= CRASH_LIMIT) {
+        crashes = []
+        log(`[nav] ${hideLogin(url)} ended ${CRASH_LIMIT} times, showing the start page`)
+        set(checkUrl(homeUrl()), 'page')
+        scheduleReset()
+      }
+      showCurrent()
+    },
+
     /** Loads a page beneath the screensaver, which stays. */
     below (address) {
       const url = checkUrl(address)
@@ -80,7 +102,7 @@ function createScreen ({ config, homeUrl, hasWindow, openWindow, renewWindow, sh
     /** A reload at a set time: a screensaver over the page stays. */
     refresh () {
       if (!hasWindow()) return
-      reload()
+      loadAgain()
       scheduleReset()
       log('[nav] reload')
     },
@@ -121,7 +143,7 @@ function createScreen ({ config, homeUrl, hasWindow, openWindow, renewWindow, sh
         openWindow()
         if (!isStopped) set(current || homeUrl(), config().test_mode ? 'test' : 'page')
         showCurrent()
-      } else reload()
+      } else loadAgain()
       scheduleReset()
       log('[nav] reload')
     },
@@ -143,9 +165,12 @@ function createScreen ({ config, homeUrl, hasWindow, openWindow, renewWindow, sh
       scheduleReset()
     },
 
-    /** The home page is another one now. Neither the test picture nor the black page give way to it. */
-    homeChanged () {
-      if (shown === 'test' || isStopped) return
+    /**
+     * The home page is another one now. Neither the test picture nor the black page give way to it, but a home page that
+     * was about:blank looks like the black page, and does.
+     */
+    homeChanged (previous) {
+      if (shown === 'test' || (isStopped && previous !== 'about:blank')) return
       if (hasWindow()) goto(homeUrl())
       else set(homeUrl(), 'page')
     },

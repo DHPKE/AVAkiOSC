@@ -37,7 +37,7 @@ describe('when it comes and goes', () => {
       show: (url) => shown.push(url),
       showTest: () => shown.push('test'),
       reload: () => shown.push('reload'),
-      cover: { isShown: () => saver.isShown(), lift: () => saver.lift() },
+      cover: { isShown: () => saver.isShown(), lift: () => saver.lift(), rearm: () => saver.rearm() },
       log: () => {}
     })
     saver = createScreensaver({
@@ -118,6 +118,17 @@ describe('when it comes and goes', () => {
     saver.input({ type: 'keyDown', keyCode: 'a' })
     await wait(10)
     assert.equal(screen.what(), 'screensaver')
+  })
+
+  test('comes again after the return timer has shown the home page, also after a command', async () => {
+    cfg.reset_time = 3600
+    await wait(10)
+    screen.goto('http://other.test/') // such as over OSC, with nobody there
+    await wait(3599)
+    assert.equal(screen.what(), 'page')
+    await wait(2)
+    assert.equal(screen.what(), 'screensaver')
+    assert.equal(screen.url(), HOME)
   })
 
   test('not in test mode or on the black page, and the idle time starts anew after black', async () => {

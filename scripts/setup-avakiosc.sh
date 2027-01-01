@@ -13,6 +13,7 @@
 set -euo pipefail
 
 # Configurable defaults (can be overridden via env or edited after install)
+KIOSK_USER_GIVEN="${KIOSK_USER:-}"   # --update and --uninstall look it up when it is not given
 KIOSK_USER="${KIOSK_USER:-kiosk}"
 KIOSK_URL="${KIOSK_URL:-https://example.com}"
 SYSTEM_TIMEZONE="${SYSTEM_TIMEZONE:-Europe/Vienna}"
@@ -339,7 +340,8 @@ STATE_DIR="${AVK_STATE_DIR:-/var/lib/avakiosc-install}"
 REPO_RAW="${AVK_REPO_RAW:-https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main}"
 UNIT_SRC="packaging/systemd"
 INSTALLER_SRC="scripts/setup-avakiosc.sh"
-APP_FILES="app/avakiosc.py app/webadmin.py app/screensaver.html player/player.html player/hls.min.js player/hls.LICENSE video/video-decoder.so app/nodeapps.py app/install-node.sh electron/webadmin/pke-logo.svg nodeapps/app-tool.js nodeapps/app-source.js nodeapps/app-flows.js nodeapps/app-data.js nodeapps/app-install.js nodeapps/app-launcher.js nodeapps/app-roomwire.js nodeapps/unzip.js nodeapps/unpack-folder.js"
+# nodeapps.py first: an older avakiosc.py starts with a newer one, not the other way round (power cut in an update)
+APP_FILES="app/nodeapps.py app/avakiosc.py app/webadmin.py app/screensaver.html player/player.html player/hls.min.js player/hls.LICENSE video/video-decoder.so app/install-node.sh electron/webadmin/pke-logo.svg nodeapps/app-tool.js nodeapps/app-source.js nodeapps/app-flows.js nodeapps/app-data.js nodeapps/app-install.js nodeapps/app-launcher.js nodeapps/app-roomwire.js nodeapps/unzip.js nodeapps/unpack-folder.js"
 BASE_PACKAGES="ca-certificates wget curl sudo dbus fonts-dejavu-core python3 python3-venv python3-yaml python3-flask python3-requests python3-websocket python3-click"
 # Chromium/Chrome need an X session; WPE does not
 X_PACKAGES="xserver-xorg xserver-xorg-legacy xinit openbox x11-xserver-utils unclutter xdotool x11-utils xinput xprintidle dbus-x11"
@@ -367,6 +369,7 @@ fs_snapshot() {  # $1 = file prefix: list of paths on the root filesystem, check
 record_begin() {
   mkdir -p "$STATE_DIR/backup"
   chmod 700 "$STATE_DIR"
+  echo "$KIOSK_USER" > "$STATE_DIR/kiosk-user"
   : > "$STATE_DIR/created"; : > "$STATE_DIR/created-dirs"; : > "$STATE_DIR/modified"
   installed_pkgs > "$STATE_DIR/pkgs-before"
   apt-mark showauto 2>/dev/null | LC_ALL=C sort -u > "$STATE_DIR/auto-before"
@@ -403,11 +406,42 @@ track_parent() {  # missing parent dirs are recorded outermost first and only re
 }
 
 put() {  # put PATH MODE [OWNER] < content
+  local tmp
   track "$1"
   mkdir -p "$(dirname "$1")"
-  cat > "$1"
-  chmod "$2" "$1"
-  if [ -n "${3:-}" ]; then chown "$3" "$1"; fi
+  # in one step: no half file after a power cut, and nothing is written through a link
+  tmp="$(mktemp "$(dirname "$1")/.avk-XXXXXX")"
+  if ! { cat > "$tmp" && chmod "$2" "$tmp" && { [ -z "${3:-}" ] || chown "$3" "$tmp"; } && sync "$tmp" && mv -fT "$tmp" "$1"; }; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+# A file in the home of the kiosk user is written by that user: the pages and apps of that user can put
+# links there, and root would follow them.
+put_home() {  # put_home PATH MODE < content
+  track "$1"
+  runuser -u "$KIOSK_USER" -- sh -c 'mkdir -p "${1%/*}" && t=$(mktemp "$1.XXXXXX") && cat > "$t" && chmod "$2" "$t" && sync "$t" && mv -fT "$t" "$1"' sh "$1" "$2" \
+    || echo "WARNING: $1 could not be written" >&2
+}
+
+installed_user() {  # the user of the installation that is there
+  local user="$KIOSK_USER_GIVEN"
+  [ -n "$user" ] || user="$(cat "$STATE_DIR/kiosk-user" 2>/dev/null || true)"
+  if [ -z "$user" ]; then   # older installers did not write it down: the settings belong to that user
+    user="$(stat -c %U "$CONFIG_FILE" 2>/dev/null || true)"
+    case "$user" in root|UNKNOWN) user="" ;; esac
+  fi
+  echo "${user:-kiosk}"
+}
+
+use_installed_user() {
+  KIOSK_USER="$(installed_user)"
+  SERVICE_USER="$KIOSK_USER"
+}
+
+unit_for_user() {  # the units name the user "kiosk"; $1 = downloaded unit
+  sed -i "s/^User=.*/User=${KIOSK_USER}/; s/^Group=.*/Group=$(id -gn "$KIOSK_USER")/" "$1"
 }
 
 tmkdir() {  # a directory of our own (removed with its content on uninstall)
@@ -631,10 +665,27 @@ ExecStart=
 ExecStart=-/sbin/agetty --skip-login --nonewline --noissue --autologin ${KIOSK_USER} %I \$TERM
 Type=simple
 GETTY
-  put "${home}/.bash_profile" 0644 "${KIOSK_USER}:${KIOSK_USER}" <<'PROFILE'
+  put_home "${home}/.bash_profile" 0644 <<'PROFILE'
 # Start the kiosk display on tty1
+# A setting from config.yaml, or from the last good copy: this runs before AVAkiOSC has repaired a damaged file
+setting() {  # KEY DEFAULT
+  /opt/avakiosc/venv/bin/python3 - "$1" "$2" 2>/dev/null <<'PY' || echo "$2"
+import sys, yaml
+for path in ('/etc/avakiosc/config.yaml', '/etc/avakiosc/config.yaml.last'):
+    try:
+        with open(path, 'rb') as f:
+            value = yaml.safe_load(f).get(sys.argv[1])
+    except Exception:
+        continue
+    if value is not None:
+        print(value)
+        break
+else:
+    print(sys.argv[2])
+PY
+}
 if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
-  ENGINE=$(/opt/avakiosc/venv/bin/python3 -c "import yaml; print((yaml.safe_load(open('/etc/avakiosc/config.yaml')) or {}).get('browser_engine','chromium'))" 2>/dev/null || echo chromium)
+  ENGINE=$(setting browser_engine chromium)
   if [ "$ENGINE" = "wpe" ]; then
     # WPE draws straight to the screen (DRM/KMS) from avakiosc.service; no X server.
     # Keep tty1 blank and swallow keyboard input so nothing reaches a shell.
@@ -642,7 +693,7 @@ if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
     clear
     exec sleep infinity
   fi
-  SERVER=$(/opt/avakiosc/venv/bin/python3 -c "import yaml; print((yaml.safe_load(open('/etc/avakiosc/config.yaml')) or {}).get('display_server','x11'))" 2>/dev/null || echo x11)
+  SERVER=$(setting display_server x11)
   if [ "$SERVER" = "wayland" ]; then
     # Cage ends with the program it was given: sleep keeps it there while avakiosc.service
     # starts, restarts and stops Chromium in it
@@ -662,9 +713,7 @@ if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
 fi
 PROFILE
   # Openbox only keeps windows full screen: no menus, no shortcuts, no frames
-  tmkdir "${home}/.config/openbox"
-  chown "${KIOSK_USER}:" "${home}/.config" "${home}/.config/openbox"
-  put "${home}/.config/openbox/rc.xml" 0644 "${KIOSK_USER}:${KIOSK_USER}" <<'OPENBOX'
+  put_home "${home}/.config/openbox/rc.xml" 0644 <<'OPENBOX'
 <?xml version="1.0" encoding="UTF-8"?>
 <openbox_config xmlns="http://openbox.org/3.4/rc">
   <focus><focusNew>yes</focusNew></focus>
@@ -675,7 +724,7 @@ PROFILE
   <applications><application class="*"><decor>no</decor></application></applications>
 </openbox_config>
 OPENBOX
-  put "${home}/.hushlogin" 0644 "${KIOSK_USER}:${KIOSK_USER}" </dev/null   # no greeting on the screen
+  put_home "${home}/.hushlogin" 0644 </dev/null   # no greeting on the screen
   # Lets the kiosk user silence touchscreens and keyboards (WebAdmin: Block touch, Block the keyboard)
   put /etc/udev/rules.d/90-avakiosc-input.rules 0644 <<'UDEV'
 SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHSCREEN}=="1", GOTO="avakiosc_input"
@@ -764,24 +813,43 @@ NODEPATH
   track /var/log/avakiosc
 
   log_step "Services and console autologin"
-  track /etc/systemd/system/avakiosc.service
-  fetch "${UNIT_SRC}/avakiosc.service" /etc/systemd/system/avakiosc.service
-  track /etc/systemd/system/avakiosc-webadmin.service
-  fetch "${UNIT_SRC}/avakiosc-webadmin.service" /etc/systemd/system/avakiosc-webadmin.service
+  for f in avakiosc.service avakiosc-webadmin.service; do
+    track "/etc/systemd/system/$f"
+    fetch "${UNIT_SRC}/$f" "/etc/systemd/system/$f"
+    unit_for_user "/etc/systemd/system/$f"
+  done
   track /etc/systemd/system/multi-user.target.wants/avakiosc.service
   track /etc/systemd/system/multi-user.target.wants/avakiosc-webadmin.service
 
   setup_console
 
-  put "${home}/.xinitrc" 0755 "${KIOSK_USER}:${KIOSK_USER}" <<'XINIT'
+  put_home "${home}/.xinitrc" 0755 <<'XINIT'
 #!/bin/sh
+# A setting from config.yaml, or from the last good copy
+setting() {  # KEY DEFAULT
+  /opt/avakiosc/venv/bin/python3 - "$1" "$2" 2>/dev/null <<'PY' || echo "$2"
+import sys, yaml
+for path in ('/etc/avakiosc/config.yaml', '/etc/avakiosc/config.yaml.last'):
+    try:
+        with open(path, 'rb') as f:
+            value = yaml.safe_load(f).get(sys.argv[1])
+    except Exception:
+        continue
+    if value is not None:
+        print(value)
+        break
+else:
+    print(sys.argv[2])
+PY
+}
+
 # Disable screen blanking / DPMS
 xset s off
 xset s noblank
 xset -dpms
 
 # Apply screen rotation from config (normal|left|right|inverted)
-ROTATION=$(/opt/avakiosc/venv/bin/python3 -c "import yaml; print((yaml.safe_load(open('/etc/avakiosc/config.yaml')) or {}).get('screen_rotation','normal'))" 2>/dev/null || echo normal)
+ROTATION=$(setting screen_rotation normal)
 if [ "$ROTATION" != "normal" ]; then
   OUTPUT=$(xrandr --query | awk '/ connected/{print $1; exit}')
   [ -n "$OUTPUT" ] && xrandr --output "$OUTPUT" --rotate "$ROTATION"
@@ -802,7 +870,7 @@ done
 unclutter -idle 0.5 -root &
 
 # Launch the on-screen keyboard (auto-shows only when a text field gains focus, via AT-SPI)
-VKBD=$(/opt/avakiosc/venv/bin/python3 -c "import yaml; print((yaml.safe_load(open('/etc/avakiosc/config.yaml')) or {}).get('virtual_keyboard', True))" 2>/dev/null || echo True)
+VKBD=$(setting virtual_keyboard True)
 case "$VKBD" in
   [Tt]rue) command -v onboard >/dev/null && onboard & ;;
 esac
@@ -816,7 +884,7 @@ fi
 openbox-session
 XINIT
 
-  put "${home}/.Xmodmap" 0644 "${KIOSK_USER}:${KIOSK_USER}" <<'XMAP'
+  put_home "${home}/.Xmodmap" 0644 <<'XMAP'
 ! Map F1-F12 to no-op (best-effort lock-down of the X session)
 keysym F1 = VoidSymbol
 keysym F2 = VoidSymbol
@@ -885,13 +953,14 @@ DCONF
 
 configure_chromium() {  # $1 = cage|chromium|chrome: browser policies and command line
   # Managed browser policies: lock the UI, home page = kiosk URL
-  local policy dir
+  local policy dir url
+  url="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$KIOSK_URL")"
   policy="$(cat <<POL
 {
-  "HomepageLocation": "${KIOSK_URL}",
+  "HomepageLocation": ${url},
   "HomepageIsNewTabPage": false,
   "RestoreOnStartup": 4,
-  "RestoreOnStartupURLs": ["${KIOSK_URL}"],
+  "RestoreOnStartupURLs": [${url}],
   "IncognitoModeAvailability": 1,
   "PasswordManagerEnabled": false,
   "BrowserAddPersonEnabled": false,
@@ -914,11 +983,22 @@ POL
   CHROME_CMD_TEMPLATE="${BROWSER_BIN} ${CHROMIUM_FLAGS} '{url}'"
 }
 
+yaml_string() {  # $1 as a YAML value; through a pipe, so that a password is not in the list of processes
+  printf '%s' "$1" | python3 -c 'import sys, yaml; sys.stdout.write(yaml.safe_dump(sys.stdin.buffer.read().decode("utf-8", "replace"), default_style=chr(34), allow_unicode=True, width=1000000))'
+}
+
 write_config() {
+  local url user pass
+  url="$(yaml_string "$KIOSK_URL")"
+  user="$(yaml_string "$WEBADMIN_USER")"
+  pass="$(yaml_string "$WEBADMIN_PASS")"
   tmkdir /etc/avakiosc
+  # the copies of an earlier installation must not come back; recorded first, so that they do for an uninstall
+  track "${CONFIG_FILE}.last"
+  track "${CONFIG_FILE}.bad"
   put "${CONFIG_FILE}" 0600 "${SERVICE_USER}:${SERVICE_USER}" <<YAML
 start_mode: "website"
-start_url: "${KIOSK_URL}"
+start_url: ${url}
 start_app: ""
 mdns_name: ""
 debug_port: 9222
@@ -929,8 +1009,8 @@ udp_text_bind: "${OSC_BIND}"
 udp_text_port: ${UDP_TEXT_PORT}
 web_bind: "${WEBADMIN_BIND}"
 web_port: ${WEBADMIN_PORT}
-web_user: "${WEBADMIN_USER}"
-web_pass: "${WEBADMIN_PASS}"
+web_user: ${user}
+web_pass: ${pass}
 browser_engine: "${BROWSER_ENGINE_CFG}"
 browser_profile: "${BROWSER_PROFILE}"
 display_server: "${DISPLAY_SERVER_CFG:-x11}"
@@ -953,6 +1033,7 @@ ntp_server: ""
 reload_schedules: []
 node_apps_enabled: false
 YAML
+  rm -f "${CONFIG_FILE}.last"
   chown -R "${SERVICE_USER}:${SERVICE_USER}" /etc/avakiosc
 }
 
@@ -982,26 +1063,31 @@ report_version() {  # which version the kiosk runs now
   echo "AVAkiOSC $(app_version) is running."
 }
 
-save_installer_copy() {  # kept for --uninstall, which then works offline
-  local dest="$STATE_DIR/setup-avakiosc.sh"
-  if [ -f "$0" ] && grep -q "AVAkiOSC" "$0" 2>/dev/null && [ "$(readlink -f "$0")" != "$(readlink -f "$dest")" ]; then
-    cp "$0" "$dest.new"
+stage_installer() {  # $1 = file: this script, or the latest one when this is the saved copy
+  if [ -f "$0" ] && grep -q "AVAkiOSC" "$0" 2>/dev/null && [ "$(readlink -f "$0")" != "$(readlink -f "$STATE_DIR/setup-avakiosc.sh")" ]; then
+    cp "$0" "$1"
   else
-    fetch "${INSTALLER_SRC}" "$dest.new"   # running from the saved copy: refresh it
+    fetch "${INSTALLER_SRC}" "$1" && [ -s "$1" ]
   fi
-  chmod 700 "$dest.new"
+}
+
+save_installer_copy() {  # $1 = from stage_installer; kept for --uninstall, which then works offline
+  local dest="$STATE_DIR/setup-avakiosc.sh"
+  install -m 0700 "$1" "$dest.new"
+  sync "$dest.new"
   mv -f "$dest.new" "$dest"
 }
 
 do_install() {
-  local engine
+  local engine copy
   if [ -f "$STATE_DIR/complete" ]; then
     echo "AVAkiOSC is already installed. Use --update for the latest app files, or --uninstall first." >&2
     exit 1
   fi
   if [ -d "$STATE_DIR" ]; then
     echo "An earlier AVAkiOSC installation did not finish; undoing it first."
-    do_uninstall || true
+    # in a shell of its own: it switches "set -e" off, and it is about the user of that installation
+    ( KIOSK_USER_GIVEN=""; do_uninstall ) || true
   fi
   if [ -f /etc/systemd/system/avakiosc.service ]; then
     echo "NOTE: AVAkiOSC was installed before by an older installer (no install record);"
@@ -1060,7 +1146,9 @@ REPORT
   installed_pkgs | LC_ALL=C comm -13 "$STATE_DIR/pkgs-before" - > "$STATE_DIR/pkgs-added"
   cut -d: -f1 /etc/passwd | LC_ALL=C sort | LC_ALL=C comm -13 "$STATE_DIR/users-before" - | grep -vx "${KIOSK_USER}" > "$STATE_DIR/users-added" || true
   cut -d: -f1 /etc/group | LC_ALL=C sort | LC_ALL=C comm -13 "$STATE_DIR/groups-before" - | grep -vx "${KIOSK_USER}" > "$STATE_DIR/groups-new" || true
-  save_installer_copy
+  copy="$(mktemp)"
+  if stage_installer "$copy"; then save_installer_copy "$copy"; else echo "WARNING: no copy of this script was kept for --uninstall: keep the script." >&2; fi
+  rm -f "$copy"
   date '+%Y-%m-%d %H:%M:%S' > "$STATE_DIR/complete"
   TXN_ACTIVE=0
 
@@ -1072,35 +1160,69 @@ REPORT
   report_version
 }
 
+as_kiosk() { runuser -u "$KIOSK_USER" -- "$@"; }
+
+# /opt/avakiosc belongs to the kiosk user, who can put a link in place of a folder: root does not write there.
+# The files arrive on stdin, because the downloads are for root only.
+stage_app() {  # $1 = folder with the downloads: each file beside the one it is going to replace
+  local f mode
+  [ -L /opt/avakiosc/app ] || chown -h "${SERVICE_USER}:" /opt/avakiosc/app
+  for f in ${APP_FILES}; do
+    case "$f" in app/avakiosc.py|app/webadmin.py|app/install-node.sh) mode=0755 ;; *) mode=0644 ;; esac
+    as_kiosk sh -c 'rm -f "$1" && cat > "$1" && chmod "$2" "$1"' sh "/opt/avakiosc/app/${f##*/}.new" "$mode" < "$1/${f##*/}" || return 1
+  done
+}
+
+download_update() {  # $1 = folder
+  local f
+  for f in ${APP_FILES} app/network-tool.py "${UNIT_SRC}/avakiosc.service" "${UNIT_SRC}/avakiosc-webadmin.service"; do
+    fetch "$f" "$1/${f##*/}" && [ -s "$1/${f##*/}" ] || return 1
+  done
+  if [ -d "$STATE_DIR" ]; then stage_installer "$1/setup-avakiosc.sh" || return 1; fi
+}
+
 do_update() {
-  local tmp f home
+  local tmp f
   if [ ! -f /etc/systemd/system/avakiosc.service ]; then
     echo "AVAkiOSC is not installed." >&2
     exit 1
   fi
+  use_installed_user
+  if ! id -u "$KIOSK_USER" >/dev/null 2>&1; then
+    echo "ERROR: there is no user ${KIOSK_USER}. Give the user of the kiosk: sudo KIOSK_USER=name bash $0 --update" >&2
+    exit 1
+  fi
   tmp="$(mktemp -d)"
   log_step "Downloading the latest AVAkiOSC files"
-  for f in ${APP_FILES} app/network-tool.py "${UNIT_SRC}/avakiosc.service" "${UNIT_SRC}/avakiosc-webadmin.service"; do
-    fetch "$f" "$tmp/${f##*/}"
-  done
-  for f in ${APP_FILES}; do
-    install -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0644 "$tmp/${f##*/}" "/opt/avakiosc/app/${f##*/}.new"
-  done
+  if ! download_update "$tmp"; then   # all of it before anything is replaced
+    rm -rf "$tmp"
+    echo "ERROR: the download failed (is there a network?). Nothing was changed." >&2
+    exit 1
+  fi
+  if ! stage_app "$tmp"; then
+    rm -rf "$tmp"
+    echo "ERROR: /opt/avakiosc/app cannot be written (disk full?). AVAkiOSC was not changed." >&2
+    exit 1
+  fi
   sync   # a full disk or a power cut must not leave half of a file, or of the version
-  for f in ${APP_FILES}; do mv -f "/opt/avakiosc/app/${f##*/}.new" "/opt/avakiosc/app/${f##*/}"; done
-  chmod 755 /opt/avakiosc/app/avakiosc.py /opt/avakiosc/app/webadmin.py /opt/avakiosc/app/install-node.sh
-  mkdir -p /opt/avakiosc/apps
-  chown "${SERVICE_USER}:${SERVICE_USER}" /opt/avakiosc/apps
+  for f in ${APP_FILES}; do as_kiosk mv -f "/opt/avakiosc/app/${f##*/}.new" "/opt/avakiosc/app/${f##*/}"; done
+  [ -e /opt/avakiosc/apps ] || [ -L /opt/avakiosc/apps ] || mkdir -p /opt/avakiosc/apps
+  chown -h "${SERVICE_USER}:${SERVICE_USER}" /opt/avakiosc/apps
   # AVAkiOSC replaces the settings in one step and keeps copies next to them: it has to own the folder
   if [ -d "${CONFIG_FILE%/*}" ]; then chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_FILE%/*}"; fi
-  install -m 0644 "$tmp/avakiosc.service" "$tmp/avakiosc-webadmin.service" /etc/systemd/system/
-  sync
+  for f in avakiosc.service avakiosc-webadmin.service; do
+    unit_for_user "$tmp/$f"
+    put "/etc/systemd/system/$f" 0644 < "$tmp/$f"
+  done
   # new with LogsDirectory= in the unit: ours to remove on uninstall, even if it is there already
   if [ -d "$STATE_DIR" ] && ! tracked /var/log/avakiosc; then echo /var/log/avakiosc >> "$STATE_DIR/created"; fi
   if [ ! -x "${VENV_DIR}/bin/python" ]; then
     echo "WARNING: ${VENV_DIR} is missing; reinstall AVAkiOSC." >&2
   fi
-  if [ -d "$STATE_DIR" ]; then save_installer_copy; fi
+  if [ -d "$STATE_DIR" ]; then
+    save_installer_copy "$tmp/setup-avakiosc.sh"
+    echo "$KIOSK_USER" > "$STATE_DIR/kiosk-user"
+  fi
   setup_root_actions "$tmp/network-tool.py"
   rm -rf "$tmp"
   setup_mdns
@@ -1145,6 +1267,7 @@ do_uninstall() {  # undo everything in the install record; keeps going past indi
     echo "No install record in ${STATE_DIR}: this AVAkiOSC was installed by an older installer." >&2
     return 3
   fi
+  use_installed_user
   [ -f "$STATE_DIR/pkgs-added" ] || installed_pkgs | LC_ALL=C comm -13 "$STATE_DIR/pkgs-before" - > "$STATE_DIR/pkgs-added"
   [ -f "$STATE_DIR/users-added" ] || cut -d: -f1 /etc/passwd | LC_ALL=C sort | LC_ALL=C comm -13 "$STATE_DIR/users-before" - | grep -vx "${KIOSK_USER}" > "$STATE_DIR/users-added"
   [ -f "$STATE_DIR/groups-new" ] || cut -d: -f1 /etc/group | LC_ALL=C sort | LC_ALL=C comm -13 "$STATE_DIR/groups-before" - | grep -vx "${KIOSK_USER}" > "$STATE_DIR/groups-new"
@@ -1166,6 +1289,7 @@ do_uninstall() {  # undo everything in the install record; keeps going past indi
     cp -a "$STATE_DIR/backup$p" "$p"
   done
   tac "$STATE_DIR/created-dirs" | while IFS= read -r p; do rmdir -- "$p" 2>/dev/null; done
+  rm -rf "$DIRECT_VIDEO_DIR".new "$DIRECT_VIDEO_DIR".old "$DIRECT_VIDEO_DIR".gone   # of install-rpi4.sh, after a power cut
   systemctl daemon-reload
   systemctl reset-failed getty@tty1.service 2>/dev/null
   systemctl restart getty@tty1.service   # back to the normal console login

@@ -7,14 +7,15 @@ const { PageLoader } = require('../electron/apps/page-loader.js')
 const SITE = 'https://example.com/'
 
 describe('websites', () => {
-  let loaded, listeners, pages
+  let loaded, waiting, listeners, pages
   beforeEach(() => {
     loaded = []
+    waiting = []
     listeners = {}
     const window = {
       isDestroyed: () => false,
       webContents: { on: (name, f) => { listeners[name] = f }, executeJavaScript: async () => {}, session: { webRequest: { onHeadersReceived () {} } } },
-      loadURL: async (url) => { loaded.push(url) }
+      loadURL: async (url) => { (url.startsWith('data:') ? waiting : loaded).push(url) }
     }
     pages = new PageLoader(() => window, () => ({ find: () => null }))
     pages.attach(window)
@@ -68,6 +69,25 @@ describe('websites', () => {
     pages.cancel()
     mock.timers.tick(300000)
     assert.deepEqual(loaded, [SITE])
+    mock.timers.reset()
+  })
+
+  test('are not loaded again two minutes after only the part after # changed', () => {
+    mock.timers.enable({ apis: ['setTimeout'] })
+    pages.show(`${SITE}#a`)
+    pages.show(`${SITE}#b`)
+    loaded.length = 0
+    listeners['did-navigate-in-page'](null, `${SITE}#b`, true)
+    mock.timers.tick(5 * 60000)
+    assert.deepEqual(loaded, [])
+    mock.timers.reset()
+  })
+
+  test('show the waiting page with the reason meanwhile', () => {
+    mock.timers.enable({ apis: ['setTimeout'] })
+    answer(503)
+    mock.timers.tick(100)
+    assert.match(decodeURIComponent(waiting[0]), /<h1>example\.com<\/h1><p id="s">The server answers with error 503 for \/</)
     mock.timers.reset()
   })
 

@@ -35,6 +35,18 @@ async function ask (method, path, body, headers = auth) {
   return { status: response.status, type: response.headers.get('content-type'), body: text.startsWith('{') ? JSON.parse(text) : text }
 }
 
+test('what follows an answer is also done when the browser is gone already', async () => {
+  const done = []
+  const handle = createWebApi({
+    config: () => ({ web_user: 'a', web_pass: 'b' }),
+    features: () => ({ network: true }),
+    network: { undo: async () => ({ answer: { ok: true }, afterwards: () => done.push('undo') }) }
+  })
+  const req = { method: 'POST', url: '/api/network/undo', headers: { host: 'x', authorization: 'Basic ' + Buffer.from('a:b').toString('base64') } }
+  await new Promise((resolve) => handle(req, { destroyed: true, once: () => {}, writeHead: () => {}, end: resolve }))
+  assert.deepEqual(done, ['undo'])
+})
+
 describe('web API', () => {
   test('asks for the password, in JSON', async () => {
     const answer = await ask('GET', '/api/status', undefined, {})
@@ -44,8 +56,8 @@ describe('web API', () => {
 
   test('errors are JSON with a sentence', async () => {
     for (const [method, path, body, status, message] of [
-      ['GET', '/api/nothing', undefined, 404, /nothing at/],
-      ['PUT', '/api/config', {}, 404, /nothing at/],
+      ['GET', '/api/nothing', undefined, 404, /Not found/],
+      ['PUT', '/api/config', {}, 405, /does not take PUT/],
       ['POST', '/api/command', '{', 400, /not valid JSON/],
       ['POST', '/api/config', '[]', 400, /JSON object/],
       ['POST', '/api/config', { bad: 1 }, 400, /bad is wrong/],
@@ -69,7 +81,8 @@ describe('web API', () => {
     assert.equal((await ask('POST', '/api/input', { disable_touch: true, test_mode: true })).status, 200)
     assert.deepEqual(calls, [['home', {}], { disable_touch: true }])
     assert.deepEqual((await ask('GET', '/api/screen')).body, { rotation: 'normal', output: null })
-    assert.deepEqual((await ask('GET', '/api/keyboard')).body, { available: false, enabled: false, running: false })
+    const { reason, ...keyboard } = (await ask('GET', '/api/keyboard')).body
+    assert.deepEqual(keyboard, { available: false, enabled: false, running: false })
     assert.deepEqual((await ask('GET', '/api/network')).body, { interfaces: [], trial: null })
     assert.equal((await ask('GET', '/api/apps/x')).body, 'apps')
   })

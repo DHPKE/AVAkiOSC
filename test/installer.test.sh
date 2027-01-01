@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Checks the installers without changing the computer: bash test/installer.test.sh
 # Needs python3 with yaml (PYTHON=... for another one). The scripts must have LF line ends, as a Linux checkout has them.
+# The variables are read by the sourced functions
+# shellcheck disable=SC2034,SC2010
 set -euo pipefail
 cd "$(dirname "$0")/.."
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 fail=0
-PY="${PYTHON:-python3}"
+PY="$(command -v "${PYTHON:-python3}" || echo "${PYTHON:-python3}")"   # the full path: a function named python3 below calls it
 "$PY" -c "import yaml" || { echo "FAIL: $PY has no yaml"; exit 1; }
 is() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1"; echo "  want: $3"; echo "  got:  $2"; fail=1; fi; }
 
@@ -20,6 +22,8 @@ is "the units are the same" "$(cmp packaging/systemd/avakiosc.service Debian-ins
   put() { cat > "$T/kiosk.yaml"; }
   tmkdir() { :; }
   chown() { :; }
+  python3() { "$PY" "$@"; }
+  CONFIG_FILE="$T/kiosk.yaml" STATE_DIR="$T/none"
   # shellcheck disable=SC2034  # read by write_config
   BROWSER_ENGINE_CFG=chromium BROWSER_PROFILE=gpu CHROME_CMD_TEMPLATE="chromium '{url}'" TOUCH_KEYBOARD=no
   write_config
@@ -29,7 +33,7 @@ missing() { "$PY" -c "import sys, yaml; c = yaml.safe_load(open(sys.argv[1])); p
 is "a new kiosk has all settings of the page" "$(missing "$T/kiosk.yaml" "$PAGE_KEYS")" ""
 is "its example has them too" "$(missing Debian-installer/config.yaml.example "$PAGE_KEYS")" ""
 DESKTOP_KEYS="${PAGE_KEYS/ hardware_video/} kiosk launch_at_login suppress_dialogs allowed_permissions"
-sed -n '/cat > "\$CONFIG_FILE" <<YAML$/,/^YAML$/p' scripts/install-rpi4.sh | sed '1d;$d; s/\${KIOSK_URL}/https:\/\/example.com/' > "$T/desktop.yaml"
+sed -n '/cat > "\$CONFIG_FILE" <<YAML$/,/^YAML$/p' scripts/install-rpi4.sh | sed '1d;$d; s/\${URL_YAML}/https:\/\/example.com/' > "$T/desktop.yaml"
 is "a new desktop app on a Pi too" "$(missing "$T/desktop.yaml" "$DESKTOP_KEYS")" ""
 is "the desktop example too" "$(missing config/config.yaml.example "$DESKTOP_KEYS")" ""
 
@@ -68,5 +72,129 @@ report() {  # $1 = state of the services, $2 = how often systemd started them ag
 is "version of a kiosk that runs" "$(report active 0)" "AVAkiOSC 1.2.3 is running."
 is "a service that keeps ending does not run" "$(report active 3 | grep -c 'does not run')" 1
 is "a stopped one neither" "$(report inactive 0 | grep -c 'does not run')" 1
+
+# A password and an address with characters that mean something in YAML arrive as they are
+(
+  # shellcheck source=/dev/null
+  source scripts/setup-avakiosc.sh
+  put() { cat > "$T/odd.yaml"; }
+  tmkdir() { :; }
+  chown() { :; }
+  python3() { "$PY" "$@"; }
+  CONFIG_FILE="$T/odd.yaml" STATE_DIR="$T/none"
+  echo 'web_pass: "of an earlier installation"' > "$T/odd.yaml.last"
+  # shellcheck disable=SC2034  # read by write_config
+  BROWSER_ENGINE_CFG=chromium BROWSER_PROFILE=gpu CHROME_CMD_TEMPLATE="chromium '{url}'" TOUCH_KEYBOARD=no
+  # shellcheck disable=SC2034
+  WEBADMIN_PASS=$'Sh\\ow "a\\tb" \t$x \xc3\xa4 \xf0\x9f\x98\x80 #: \x7f' WEBADMIN_USER='o"k\\' KIOSK_URL='https://example.org/?q="a\b"'
+  write_config
+  printf '%s\n%s\n%s\n' "$WEBADMIN_PASS" "$WEBADMIN_USER" "$KIOSK_URL" > "$T/want"
+)
+"$PY" -c "import sys, yaml; c = yaml.safe_load(open(sys.argv[1], 'rb')); sys.stdout.buffer.write(''.join(c[k] + chr(10) for k in ('web_pass', 'web_user', 'start_url')).encode())" "$T/odd.yaml" > "$T/got" || true
+is "password, user and address as given" "$(od -c < "$T/got")" "$(od -c < "$T/want")"
+is "no old copy beside a new config.yaml" "$(ls "$T/odd.yaml.last" 2>/dev/null || true)" ""
+
+# What tty1 starts, also while config.yaml is damaged
+sed -n "/put_home \"\${home}\/.bash_profile\"/,/^PROFILE\$/p" scripts/setup-avakiosc.sh | sed '1d;$d' \
+  | sed -n '/^setting() {/,/^}$/p' | sed "s|/opt/avakiosc/venv/bin/python3|$PY|; s|/etc/avakiosc/|$T/tty/|g" > "$T/setting.sh"
+mkdir -p "$T/tty"
+tty_setting() {  # $1 = config.yaml, $2 = config.yaml.last
+  printf '%s' "$1" > "$T/tty/config.yaml"; printf '%s' "$2" > "$T/tty/config.yaml.last"
+  # shellcheck source=/dev/null
+  ( source "$T/setting.sh"; echo "$(setting browser_engine chromium) $(setting display_server x11)" )
+}
+LAST=$'browser_engine: wpe\ndisplay_server: wayland\n'
+is "tty1 reads config.yaml" "$(tty_setting $'browser_engine: chromium\ndisplay_server: x11\n' "$LAST")" "chromium x11"
+is "an empty file: the last good one" "$(tty_setting '' "$LAST")" "wpe wayland"
+is "a broken one too" "$(tty_setting 'browser_engine: "chrom' "$LAST")" "wpe wayland"
+is "one that lost its end too" "$(tty_setting $'browser_engine: chromium\n' "$LAST")" "chromium wayland"
+is "without any: the defaults" "$(tty_setting '' '')" "chromium x11"
+
+# put() replaces a link instead of writing through it
+(
+  # shellcheck source=/dev/null
+  source scripts/setup-avakiosc.sh
+  STATE_DIR="$T/none"
+  echo secret > "$T/other"; ln -s "$T/other" "$T/link"
+  echo new | put "$T/link" 0644
+)
+is "a link is replaced, its target stays" "$(cat "$T/other") $(cat "$T/link") $([ -L "$T/link" ] && echo link || echo file)" "secret new file"
+
+# The user of an installation
+user_of() {  # $1 = given, $2 = written down
+  (
+    # shellcheck source=/dev/null
+    source scripts/setup-avakiosc.sh
+    STATE_DIR="$T/state" CONFIG_FILE="$T/no-config" KIOSK_USER_GIVEN="$1"
+    rm -rf "$STATE_DIR"; mkdir -p "$STATE_DIR"
+    [ -z "$2" ] || echo "$2" > "$STATE_DIR/kiosk-user"
+    installed_user
+  )
+}
+is "the given user" "$(user_of show other)" show
+is "the one written down" "$(user_of '' show)" show
+is "else kiosk" "$(user_of '' '')" kiosk
+printf 'User=kiosk\nGroup=kiosk\n' > "$T/unit"
+(
+  # shellcheck source=/dev/null
+  source scripts/setup-avakiosc.sh
+  KIOSK_USER=show; id() { echo staff; }
+  unit_for_user "$T/unit"
+)
+is "the units run as that user" "$(tr '\n' ' ' < "$T/unit")" "User=show Group=staff "
+
+# An update without network, or with one file missing, replaces nothing
+offline() {  # $1 = part of the name of the file that cannot be downloaded
+  (
+    # shellcheck source=/dev/null
+    source scripts/setup-avakiosc.sh
+    STATE_DIR="$T/state"; mkdir -p "$STATE_DIR"
+    use_installed_user() { KIOSK_USER=root SERVICE_USER=root; }
+    # shellcheck disable=SC2317
+    fetch() { case "$1" in *"$FAILS"*) : > "$2"; return 4 ;; *) echo x > "$2" ;; esac; }
+    install() { echo replaced; }
+    put() { echo replaced; }
+    eval "$(declare -f do_update | sed 's|\[ ! -f /etc/systemd/system/avakiosc.service \]|false|')"
+    FAILS="$1"; do_update
+  ) 2>&1 | grep -c 'replaced\|Nothing was changed' || true
+}
+is "no network: a message, nothing replaced" "$(offline app/)" 1
+is "lost at the last unit too" "$(offline webadmin.service)" 1
+
+# The address of the desktop app on a Pi
+(
+  KIOSK_URL='https://example.org/?q="a\b"'
+  eval "$(grep '^  URL_YAML=' scripts/install-rpi4.sh)"
+  printf 'start_url: "%s"\n' "$URL_YAML" > "$T/url.yaml"
+  "$PY" -c "import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))['start_url'])" "$T/url.yaml" > "$T/url"
+)
+is "an address with quotes and backslashes" "$(cat "$T/url")" 'https://example.org/?q="a\b"'
+
+# Raspberry Pi: a power cut while the browser or the desktop app is replaced
+(
+  eval "$(sed -n '/^recover_program() {/,/^}/p;/^restore_browser() {/,/^}/p;/^drop_old_browser() {/,/^}/p;/^install_program() {/,/^}/p' scripts/install-rpi4.sh)"
+  sudo() { case "$1" in systemctl) ;; *) "$@" ;; esac; }
+  sync() { :; }
+  # shellcheck disable=SC2034
+  DIRECT_VIDEO_DIR="$T/video" INSTALL_DIR="$T/app" BINARY=bin
+  mkdir -p "$T/video.old"; echo old > "$T/video.old/v"
+  restore_browser >/dev/null
+  echo "$(cat "$T/video/v") $(ls "$T" | grep -c '^video')" > "$T/r1"
+  mkdir -p "$T/video.old"; echo old2 > "$T/video.old/v"; echo untried > "$T/video/v"
+  restore_browser >/dev/null
+  cat "$T/video/v" > "$T/r2"
+  mkdir -p "$T/app.old" "$T/unpacked"; echo 1 > "$T/app.old/bin"; echo 2 > "$T/unpacked/bin"
+  chmod() { command chmod "$@"; }
+  cp() { return 1; }   # cut off while the new one is written
+  set +e; ( set -e; install_program "$T/unpacked" ) 2>/dev/null; set -e
+  cat "$T/app/bin" > "$T/r3"
+  unset -f cp
+  install_program "$T/unpacked"
+  echo "$(cat "$T/app/bin") $(ls "$T" | grep -c '^app')" > "$T/r4"
+)
+is "only the old browser is left: back in place" "$(cat "$T/r1")" "old 1"
+is "a browser that was not confirmed: the old one again" "$(cat "$T/r2")" old2
+is "the desktop app stays while the new one is written" "$(cat "$T/r3")" 1
+is "and is replaced as a whole" "$(cat "$T/r4")" "2 1"
 
 exit $fail

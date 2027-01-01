@@ -11,7 +11,7 @@ const END_OF_DIRECTORY = Buffer.from([0x50, 0x4b, 0x05, 0x06])
 /** The files in a zip: [{ name, size, read() }]. read() throws an error for a damaged file. */
 function readZip (file) {
   const zip = fs.readFileSync(file)
-  const label = path.basename(file)
+  const label = 'The file' // it has a temporary name here
   const end = zip.lastIndexOf(END_OF_DIRECTORY)
   if (end < 0) throw new Error(`${label} is not a zip file`)
 
@@ -30,7 +30,7 @@ function readZip (file) {
     const size = zip.readUInt32LE(entry + 24)
     const read = () => {
       const content = isDeflated ? inflate(data, size, name) : data
-      if (content.length !== size || (crc32 && crc32(content) !== checksum)) throw new Error(`${name} is damaged in ${label}`)
+      if (content.length !== size || (crc32 && crc32(content) !== checksum)) throw new Error(`${name} is damaged in the file`)
       return content
     }
     entries.push({ name, size, read })
