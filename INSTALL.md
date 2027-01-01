@@ -235,7 +235,7 @@ With the watchdog on (**System** page), AVAkiOSC goes on step by step when Chrom
 2. After 3 failed starts, and at least 2 minutes, it starts the screen session (X or Cage) again.
 3. If that does not help either, it restarts the device 10 minutes later: at most once in 6 hours, never during an update, and no more than twice until the browser runs again.
 
-This only happens with a browser command that has already worked on this device. One that never answered, such as Google Chrome with its usual profile, is left alone.
+This only happens with a browser command that has already worked on this device. One that never answered, such as Google Chrome with its usual profile, is left alone. Nothing is restarted either while no monitor is connected: on Cage (Raspberry Pi 4 with `--direct-video`) the browser only starts once there is one.
 
 Below that, the installer and every update set up what brings back a device that stopped as a whole:
 

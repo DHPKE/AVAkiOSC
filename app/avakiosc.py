@@ -86,6 +86,7 @@ state = {
     'launched': float('-inf'),    # the last start of the browser
     'tab_answered': False,        # a page of this browser has answered: Chromium itself can do so while its graphics hang
     'connected_since': None,      # and since then
+    'waits_for_monitor': False,   # the browser does, as far as we know
     'failed_starts': 0,           # browsers in a row that never answered
     'failing_since': None,        # the first of them
     'next_recovery': 0,           # when more is done than starting the browser again
@@ -970,15 +971,36 @@ def start_limit():
     return max(START_TIMEOUT, 2 * state['config'].get('devtools_wait', 60), min(600, 3 * (worked_after() or 0)))
 
 
+def is_without_monitor():
+    """Every output says so. Chromium on Cage starts only once there is a monitor, and waits for it as long as it takes."""
+    states = []
+    for path in glob.glob(MONITOR_STATES):
+        try:
+            with open(path) as f:
+                states.append((os.path.basename(os.path.dirname(path)), f.read().strip()))
+        except OSError:
+            return False   # changing just now
+    states = [value for name, value in states if 'Writeback' not in name]
+    return bool(states) and all(value == 'disconnected' for value in states)
+
+
 def never_answered():
     """The browser runs, but is not there although it had its time"""
-    return (not state['was_connected'] and can_recover()
-            and time.monotonic() - state['launched'] > start_limit())
+    if state['was_connected']:
+        return False
+    is_waiting = is_without_monitor()
+    if is_waiting != state['waits_for_monitor']:
+        state['waits_for_monitor'] = is_waiting
+        logger.info("The browser does not answer, and no monitor is connected: waiting for one" if is_waiting else "A monitor is connected")
+    if is_waiting:
+        state['launched'] = time.monotonic()   # its time begins with the monitor
+        return False
+    return can_recover() and time.monotonic() - state['launched'] > start_limit()
 
 
 def start_failed():
     """Counts a browser that ended, or is ended, without ever having answered. More than one: see above."""
-    if state['tab_answered'] or not can_recover():
+    if state['tab_answered'] or not can_recover() or is_without_monitor():
         return
     now = time.monotonic()
     if not state['failing_since']:

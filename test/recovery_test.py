@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -38,7 +39,9 @@ class Recovery(unittest.TestCase):
                          tab_answered=False, start_confirmed=True, connected_since=None, failed_starts=0, failing_since=None, next_recovery=0, screen_restarted=False,
                          hardware_video=None, wanted_url='http://page/', stopped=False, deaths=[], reset_timer=None)
         self.command = CHROMIUM
-        for name, value in (('WORKED_FILE', self.file), ('RECOVER_TOOL', __file__), ('browser_command', lambda: self.command), ('_launch_browser', self.launch),
+        self.outputs = os.path.join(folder.name, 'drm')
+        self.monitor('connected')
+        for name, value in (('WORKED_FILE', self.file), ('MONITOR_STATES', os.path.join(self.outputs, 'card*-*', 'status')), ('RECOVER_TOOL', __file__), ('browser_command', lambda: self.command), ('_launch_browser', self.launch),
                             ('_connect_devtools', self.connect), ('schedule_auto_reset', lambda: None),
                             ('run_as_root', lambda *command: self.asked.append((self.now, command)))):
             patch = mock.patch.object(avk, name, value)
@@ -48,6 +51,13 @@ class Recovery(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         self.worked()
+
+    def monitor(self, *states):
+        for number, text in enumerate((*states, 'unknown')):
+            name = 'card1-Writeback-1' if number == len(states) else f'card1-HDMI-A-{number + 1}'
+            os.makedirs(os.path.join(self.outputs, name), exist_ok=True)
+            with open(os.path.join(self.outputs, name, 'status'), 'w') as f:
+                f.write(text + '\n')
 
     def worked(self, seconds=15.0):
         """This browser command has answered before, after so many seconds"""
@@ -208,6 +218,39 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.asked, [])
         self.watch(60 * 60)
         self.assertEqual(self.actions(), ['done'])
+
+    def test_not_without_a_monitor(self):
+        """Chromium on Cage waits for one. Seen on a Raspberry Pi whose monitor was unplugged for hours"""
+        self.monitor('disconnected', 'disconnected')
+        self.exits = False
+        self.watch(5 * 60 * 60)
+        self.assertEqual((self.launches, self.asked), (1, []))
+        self.monitor('connected', 'disconnected')
+        self.watch(170)
+        self.assertEqual(self.launches, 1, 'it has its time from now on')
+        self.answers = True
+        self.watch(60 * 60)
+        self.assertEqual((self.launches, self.asked), (1, []))
+        self.assertLess(avk.worked_after(), 200, 'the hours of waiting are not its own')
+
+    def test_nor_when_it_ends_without_one(self):
+        self.monitor('disconnected')
+        self.watch(60 * 60)
+        self.assertEqual(self.asked, [])
+
+    def test_a_monitor_that_does_not_help(self):
+        self.monitor('disconnected')
+        self.exits = False
+        self.watch(60 * 60)
+        self.monitor('connected')
+        self.watch(40 * 60)
+        self.assertEqual(self.actions()[:2], ['screen', 'reboot'])
+
+    def test_an_output_that_does_not_know(self):
+        for states, expected in ((['unknown'], False), (['disconnected', 'unknown'], False), (['disconnected'], True), ([], False)):
+            shutil.rmtree(self.outputs)
+            self.monitor(*states)
+            self.assertEqual(avk.is_without_monitor(), expected, states)
 
     def test_not_for_wpe(self):
         avk.state['config']['browser_engine'] = 'wpe'
