@@ -695,8 +695,9 @@ UDEV
 }
 
 quiet_policies() {  # $1 = folder of the managed policies; a file of its own, so that --update can add it
-  # Everything that would open a window or ask a question is refused without asking. To let a page
-  # use the camera or microphone, add VideoCaptureAllowedUrls / AudioCaptureAllowedUrls.
+  # Everything that would open a window or ask a question is refused without asking. AVAkiOSC still
+  # loads the address of a refused window in the kiosk window. To let a page use the camera or
+  # microphone, add VideoCaptureAllowedUrls / AudioCaptureAllowedUrls.
   put "$1/avakiosc_quiet.json" 0644 <<'POL'
 {
   "DownloadRestrictions": 3,
@@ -916,7 +917,10 @@ POL
 write_config() {
   tmkdir /etc/avakiosc
   put "${CONFIG_FILE}" 0600 "${SERVICE_USER}:${SERVICE_USER}" <<YAML
+start_mode: "website"
 start_url: "${KIOSK_URL}"
+start_app: ""
+mdns_name: ""
 debug_port: 9222
 autostart: true
 osc_bind: "${OSC_BIND}"
@@ -936,10 +940,17 @@ screen_rotation: "normal"
 virtual_keyboard: $([ "$TOUCH_KEYBOARD" = yes ] && echo true || echo false)
 screensaver_enabled: true
 screensaver_timeout: 120
+screensaver_interval: 60
 hide_cursor: false
 disable_touch: false
 disable_keyboard: false
+test_mode: false
+always_on_top: false
+watchdog: true
+hardware_video: true
 suppress_dialogs: true
+ntp_server: ""
+reload_schedules: []
 node_apps_enabled: false
 YAML
   chown -R "${SERVICE_USER}:${SERVICE_USER}" /etc/avakiosc
@@ -952,6 +963,23 @@ start_kiosk() {
   systemctl reset-failed getty@tty1.service 2>/dev/null || true
   systemctl restart getty@tty1.service   # autologin: X for Chromium, a blank console for WPE
   systemctl restart avakiosc.service
+}
+
+app_version() {  # of the installed files
+  sed -n "s/^VERSION = '\([0-9][0-9.]*\)'.*/\1/p" /opt/avakiosc/app/nodeapps.py 2>/dev/null | head -n 1 || true
+}
+
+report_version() {  # which version the kiosk runs now
+  local unit restarts
+  sleep 10   # systemd starts a service that ends at once again: it has counted that by then
+  for unit in avakiosc.service avakiosc-webadmin.service; do
+    restarts="$(systemctl show -p NRestarts --value "$unit" 2>/dev/null || true)"
+    if [ "${restarts:-0}" != 0 ] || ! systemctl is-active --quiet "$unit"; then
+      echo "AVAkiOSC $(app_version) is installed, but $unit does not run: sudo journalctl -u $unit"
+      return 0
+    fi
+  done
+  echo "AVAkiOSC $(app_version) is running."
 }
 
 save_installer_copy() {  # kept for --uninstall, which then works offline
@@ -1041,6 +1069,7 @@ REPORT
   echo "Packages added: $(wc -l < "$STATE_DIR/pkgs-added"); remove everything again with: ${STATE_DIR}/setup-avakiosc.sh --uninstall"
   echo "WebAdmin: http://<this device>:${WEBADMIN_PORT}  (user/pass ${WEBADMIN_USER}/${WEBADMIN_PASS}: change it)"
   echo "OSC on ${OSC_BIND}:${OSC_PORT}; UDP text on ${OSC_BIND}:${UDP_TEXT_PORT}."
+  report_version
 }
 
 do_update() {
@@ -1062,6 +1091,8 @@ do_update() {
   chmod 755 /opt/avakiosc/app/avakiosc.py /opt/avakiosc/app/webadmin.py /opt/avakiosc/app/install-node.sh
   mkdir -p /opt/avakiosc/apps
   chown "${SERVICE_USER}:${SERVICE_USER}" /opt/avakiosc/apps
+  # AVAkiOSC replaces the settings in one step and keeps copies next to them: it has to own the folder
+  if [ -d "${CONFIG_FILE%/*}" ]; then chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_FILE%/*}"; fi
   install -m 0644 "$tmp/avakiosc.service" "$tmp/avakiosc-webadmin.service" /etc/systemd/system/
   sync
   # new with LogsDirectory= in the unit: ours to remove on uninstall, even if it is there already
@@ -1086,6 +1117,7 @@ do_update() {
   systemctl daemon-reload
   systemctl try-restart avakiosc-webadmin.service avakiosc.service || true
   echo "AVAkiOSC updated."
+  report_version
 }
 
 leftover_report() {

@@ -17,7 +17,7 @@ function getFeatures ({ platform = process.platform, hasNetworkManager = false }
     hide_cursor: true,
     disable_touch: true,
     disable_keyboard: true,
-    screensaver: 'Not available in this version yet',
+    screensaver: true,
     rotation: 'Turn the screen in the display settings of this computer',
     keyboard: 'Use the on-screen keyboard of this computer',
     network,

@@ -1,25 +1,34 @@
-start_url: "https://threatmap.checkpoint.com"
-debug_port: 9222
-autostart: true
+# Settings of the desktop app (macOS, Windows, Linux). The kiosk of setup-avakiosc.sh has its own:
+# Debian-installer/config.yaml.example. A setting that is missing has the value shown here.
+start_mode: website         # website (start_url, also a stream) or app (start_app)
+start_url: "https://example.com"
+start_app: ""               # name of an uploaded app
+kiosk: true                 # false: a normal window, for development
+autostart: true             # open the window when AVAkiOSC starts
+reset_time: 3600            # seconds after which the start page is loaded again; 0: never
+mdns_name: ""               # empty: the host name
 osc_bind: "0.0.0.0"
 osc_port: 9000
 udp_text_bind: "0.0.0.0"
 udp_text_port: 9100
-web_bind: "0.0.0.0"
+web_bind: "0.0.0.0"         # 127.0.0.1: the web admin only on this computer
 web_port: 8080
 web_user: "admin"
-web_pass: "changeme"
-browser_engine: "chromium"  # chromium (X11) | wpe (WPE WebKit/cog on DRM/KMS); chosen by the installer's hardware check
-browser_profile: "gpu"      # informational: gpu | software (+lowmem) | drm
-# wpe_platform_params: "renderer=gles"   # WPE only, passed to cog --platform-params (rotation is added from screen_rotation)
-chrome_cmd_template: "chromium --no-first-run --disable-infobars --kiosk --start-maximized --force-renderer-accessibility --remote-debugging-port={debug} '{url}'"
-reset_time: 3600
-hmac_secret: ""
-allowed_ips: []
-screen_rotation: "normal"   # normal | left | right | inverted
-virtual_keyboard: true      # on-screen keyboard, auto-shows on focused text fields
-screensaver_enabled: true   # flat moving-clock screensaver to prevent burn-in
-screensaver_timeout: 120    # seconds of idle time before the screensaver activates
-screensaver_interval: 60    # seconds until the next background, when several were uploaded
-node_apps_enabled: false    # run uploaded Node.js apps (WebAdmin > Apps)
-local_url_wait: 60          # max seconds to wait for a localhost start URL (e.g. a Node.js app) at launch
+web_pass: "changeme"        # change this
+hmac_secret: ""             # UDP text commands then need a signature
+allowed_ips: []             # empty: everybody may send OSC and UDP commands
+hide_cursor: false
+disable_touch: false
+disable_keyboard: false
+test_mode: false
+always_on_top: false
+launch_at_login: false      # start with the computer
+watchdog: true              # start again what hangs
+suppress_dialogs: true      # message boxes of pages are answered at once
+allowed_permissions: []     # such as [media], for pages that need the camera or microphone
+screensaver_enabled: false
+screensaver_timeout: 120    # seconds without input
+screensaver_interval: 60    # seconds until the next background, when there are several
+ntp_server: ""              # empty: the time servers of the computer
+reload_schedules: []        # such as {enabled: true, time: "03:00", type: daily, days: []}
+node_apps_enabled: false    # run uploaded Node.js apps and Node-RED flows

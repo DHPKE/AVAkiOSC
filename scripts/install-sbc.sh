@@ -261,6 +261,7 @@ quiet_boot() {
 report() {
   local a b
   echo "Board         : ${BOARD_NAME:-?} ($(dpkg --print-architecture), $(nproc) cores)"
+  echo "AVAkiOSC      : $(sed -n "s/^VERSION = '\([0-9][0-9.]*\)'.*/\1/p" /opt/avakiosc/app/nodeapps.py 2>/dev/null || true)"
   echo "System on disk: $(df -m --output=used / | tail -1 | tr -d ' ') MB used, $(dpkg-query -f '.\n' -W | wc -l) packages"
   echo "Memory        : $(free -m | awk '/^Mem/{ print $3 " MB used, " $7 " MB available of " $2 }')"
   read -r -a a < /proc/stat; sleep 10; read -r -a b < /proc/stat

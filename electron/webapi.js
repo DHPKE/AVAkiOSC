@@ -2,6 +2,7 @@
 
 // The HTTP side of the web admin: who may ask, and what is answered. Has no dependency on Electron.
 const { isSame } = require('./config')
+const { MAX_PICTURE_BYTES } = require('./pictures')
 
 const MAX_BODY = 1024 * 1024
 const INPUTS = ['hide_cursor', 'disable_touch', 'disable_keyboard']
@@ -18,24 +19,37 @@ class HttpError extends Error {
   }
 }
 
-/** Reads and parses the JSON object of a request. */
-function readBody (req) {
+/** Reads the body of a request, up to a limit. */
+function readBytes (req, limit, tooLong) {
   return new Promise((resolve, reject) => {
     const chunks = []
     let length = 0
     req.on('data', (chunk) => {
       length += chunk.length
-      if (length <= MAX_BODY) chunks.push(chunk) // the rest is not kept, but the browser only reads the answer after it
+      if (length <= limit) chunks.push(chunk) // the rest is not kept, but the browser only reads the answer after it
     })
     req.on('error', reject)
     req.on('end', () => {
-      if (length > MAX_BODY) return reject(new HttpError(413, 'The request is too long'))
-      let body
-      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { return reject(new Error('The request is not valid JSON')) }
-      if (body === null || typeof body !== 'object' || Array.isArray(body)) return reject(new Error('Send a JSON object'))
-      resolve(body)
+      if (length > limit) return reject(new HttpError(413, tooLong))
+      resolve(Buffer.concat(chunks))
     })
   })
+}
+
+/** Reads and parses the JSON object of a request. */
+async function readBody (req) {
+  const bytes = await readBytes(req, MAX_BODY, 'The request is too long')
+  let body
+  try { body = JSON.parse(bytes.toString('utf8')) } catch { throw new Error('The request is not valid JSON') }
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new Error('Send a JSON object')
+  return body
+}
+
+const readPicture = (req) => readBytes(req, MAX_PICTURE_BYTES, `The picture is too large, ${MAX_PICTURE_BYTES / (1024 * 1024)} MB at most`)
+
+function sendPicture (res, { data, type }) {
+  res.writeHead(200, { 'Content-Type': type, 'Content-Length': data.length, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-cache' })
+  res.end(data)
 }
 
 /** Another website, open in the browser of the administrator, can send requests with the saved password. */
@@ -47,9 +61,9 @@ function isForeign ({ headers }) {
 /**
  * @param {object} kiosk
  *   config(), page(): the HTML, status(), getSettings(), postSettings(body), command(cmd, params), apps(req, res, url),
- *   features(), network: { list(), apply(body): returns what to do after the answer }
+ *   features(), network: see network.js. pictures: see pictures.js
  */
-function createWebApi ({ config, page, status, getSettings, postSettings, command, apps, features, network }) {
+function createWebApi ({ config, page, status, getSettings, postSettings, command, apps, features, network, pictures }) {
   const unavailable = (name) => () => { throw new Error(features()[name]) }
 
   const routes = {
@@ -79,13 +93,39 @@ function createWebApi ({ config, page, status, getSettings, postSettings, comman
     'POST /api/screen': unavailable('rotation'),
     'GET /api/keyboard': () => ({ available: false, enabled: false, running: false }),
     'POST /api/keyboard': unavailable('keyboard'),
-    'GET /api/network': () => ({ interfaces: network.list() }),
-    'POST /api/network': async (req, res) => {
-      if (features().network !== true) throw new Error(features().network)
-      const afterwards = network.apply(await readBody(req))
-      res.once('finish', afterwards) // it may cut the connection for a moment
+    'GET /api/network': () => network.state(),
+    'POST /api/network': async (req, res) => trial(res, network.try, await readBody(req)),
+    'POST /api/network/keep': (req, res) => trial(res, network.keep),
+    'POST /api/network/undo': (req, res) => trial(res, network.undo),
+    'GET /api/screensaver': () => pictures.list(),
+    'GET /api/screensaver/logo': () => pictures.readLogo(),
+    'POST /api/screensaver/logo': async (req) => {
+      pictures.setLogo(await readPicture(req))
+      return { ok: true }
+    },
+    'POST /api/screensaver/logo/standard': () => (pictures.chooseLogo('standard'), { ok: true }),
+    'POST /api/screensaver/logo/none': () => (pictures.chooseLogo('none'), { ok: true }),
+    'POST /api/screensaver/backgrounds': async (req) => {
+      pictures.addBackground(await readPicture(req))
       return { ok: true }
     }
+  }
+
+  /** What takes the connection down for a moment is done after the answer. */
+  async function trial (res, what, body) {
+    if (features().network !== true) throw new Error(features().network)
+    const { answer, afterwards } = await what(body)
+    if (afterwards) res.once('close', afterwards)
+    return answer
+  }
+
+  /** /api/screensaver/backgrounds/<name> */
+  function backgroundRoute (method, pathname) {
+    const [, name] = /^\/api\/screensaver\/backgrounds\/([^/]+)$/.exec(pathname) || []
+    if (!name) return null
+    if (method === 'GET') return () => pictures.readBackground(name)
+    if (method === 'DELETE') return () => (pictures.removeBackground(name), { ok: true })
+    return null
   }
 
   async function handle (req, res) {
@@ -114,9 +154,11 @@ function createWebApi ({ config, page, status, getSettings, postSettings, comman
       return res.end(page())
     }
 
-    const route = routes[`${req.method} ${url.pathname}`]
+    const route = routes[`${req.method} ${url.pathname}`] || backgroundRoute(req.method, url.pathname)
     if (!route) throw new HttpError(404, `There is nothing at ${req.method} ${url.pathname}`)
-    sendJson(res, 200, await route(req, res))
+    const result = await route(req, res)
+    if (Buffer.isBuffer(result?.data)) return sendPicture(res, result)
+    sendJson(res, 200, result)
   }
 
   return (req, res) => {

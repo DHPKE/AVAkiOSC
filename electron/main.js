@@ -1,6 +1,6 @@
 'use strict'
 
-const { app, BrowserWindow, Menu, ipcMain, powerSaveBlocker, session } = require('electron')
+const { app, BrowserWindow, Menu, ipcMain, powerMonitor, powerSaveBlocker, session } = require('electron')
 const path  = require('path')
 const fs    = require('fs')
 const os    = require('os')
@@ -22,7 +22,10 @@ const { createClock } = require('./ntp')
 const { applyPermissions } = require('./permissions')
 const { platformName, getFeatures } = require('./features')
 const { testPictureUrl } = require('./test-picture')
-const network = require('./network')
+const { createNetwork, hasNetworkManager } = require('./network')
+const { createScreensaver } = require('./screensaver')
+const { createOverlay } = require('./overlay')
+const { createPictures } = require('./pictures')
 
 const PORT_RETRY = 10 * 1000
 const HANG_TIMEOUT = 90 * 1000 // 'unresponsive' comes after half a minute, so two minutes in all
@@ -78,6 +81,9 @@ let ntpTimer             = null  // periodic NTP sync
 let apps                 = null  // uploaded Node.js apps and Node-RED flows
 let features             = getFeatures()
 let isClockSynchronized  = null  // null: cannot be told
+let saver                = null  // the screensaver
+let pictures             = null  // of the screensaver
+let network              = null
 
 const clock = createClock()
 
@@ -211,7 +217,7 @@ function setHome (changes, isForced = false) {
     if (page !== undefined) apps.setPage(name, page)
     if (!apps.getUrl(name)) {
       apps.setPage(name, oldPage)
-      throw new Error(`${name} has no page. Enter one, such as /dashboard`)
+      throw new Error(`${name} has no page. Enter one, such as /dashboard`) // the field of the start page
     }
     apps.setAutostart(name, true)
     if (current && apps.mayRun(name) && apps.getState(name) === 'inactive') apps.start(name)
@@ -238,7 +244,8 @@ const screen = createScreen({
     // Not from the WebAdmin, whose port may be in use, or only be open on another address
     pages.load(testPictureUrl(getName(), getLocalIPs()))
   },
-  reload:      () => mainWindow.reload()
+  reload:      () => mainWindow.reload(),
+  cover:       { isShown: () => !!saver?.isShown(), lift: () => saver?.lift() }
 })
 
 /** Also while the browser is closed. */
@@ -272,7 +279,7 @@ function limitMemory () {
 function getAppUrl (name) {
   if (!apps.names().includes(name)) throw new Error(`There is no app called ${JSON.stringify(name.slice(0, 80))}`)
   const url = apps.getUrl(name)
-  if (!url) throw new Error(`${name} has no page. Enter one under Data`)
+  if (!url) throw new Error('This app has no page. Enter one under Data')
   return url
 }
 
@@ -333,7 +340,7 @@ function tickScheduler () {
   for (const entry of cfg.reload_schedules) {
     if (scheduleMatchesNow(entry, now)) {
       console.log(`[scheduler] reload triggered by schedule: ${entry.time} type=${entry.type}`)
-      if (mainWindow) screen.reload() // does not open a closed browser
+      screen.refresh() // does not open a closed browser
       break  // only one reload per minute tick
     }
   }
@@ -347,6 +354,33 @@ function startScheduler () {
     startScheduler()
     tickScheduler()
   }, 60000 - Date.now() % 60000)
+}
+
+// ── Screensaver and network ────────────────────────────────────────────────
+
+function startScreensaver () {
+  pictures = createPictures({
+    folder:       path.join(app.getPath('userData'), 'screensaver'),
+    page:         path.join(__dirname, '..', 'app', 'screensaver.html'),
+    standardLogo: path.join(__dirname, 'webadmin', 'pke-logo.svg')
+  })
+  saver = createScreensaver({
+    config:     () => cfg,
+    homeUrl:    () => getHomeUrl(),
+    screen,
+    query:      () => pictures.url(cfg.screensaver_interval),
+    overlay:    createOverlay({ window: () => mainWindow, onInput: (input) => saver.input(input) }),
+    systemIdle: () => powerMonitor.getSystemIdleTime(),
+    // On Linux, Chromium resets the idle time itself, such as when a video starts. Windows and macOS count only input
+    isOnlyWindow: () => process.platform === 'linux' && !!mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()
+  })
+  setInterval(() => saver.tick(), 1000)
+}
+
+/** Also puts the settings back that were being tried when AVAkiOSC ended. */
+function startNetwork () {
+  network = createNetwork({ file: path.join(app.getPath('userData'), 'network-trial.json') })
+  network.init()
 }
 
 // ── Input / Display helpers ────────────────────────────────────────────────
@@ -477,6 +511,9 @@ function applySettings (changes, previous) {
   const has = (key) => Object.hasOwn(changes, key)
   const isNew = (key) => has(key) && JSON.stringify(cfg[key]) !== JSON.stringify(previous[key])
   if (has('hide_cursor') || has('disable_touch')) applyInputSettings()
+  if (['screensaver_enabled', 'screensaver_timeout', 'screensaver_interval'].some(has)) {
+    saver.changed(isNew('screensaver_enabled') || isNew('screensaver_timeout'))
+  }
   if (has('always_on_top')) applyWindowBehavior()
   if (has('launch_at_login')) applyLoginItem(true)
   if (isNew('ntp_server')) startNtpSync()
@@ -683,7 +720,8 @@ function startApps () {
       saveConfig()
     }
     screen.move(move) // also where test mode goes back to
-    if (pages.url && move(pages.url) !== pages.url) screen.goto(move(pages.url))
+    // Beneath the screensaver, which stays
+    if (pages.url && move(pages.url) !== pages.url) screen[saver.isShown() ? 'below' : 'goto'](move(pages.url))
   })
   try {
     apps.init()
@@ -727,7 +765,8 @@ function startWebAdmin () {
     command:  (cmd, params) => commands.dispatch(cmd, params),
     apps:     createAppRoutes(apps, appKiosk),
     features: () => features,
-    network
+    network,
+    pictures
   })
   const server = http.createServer(handle)
   server.requestTimeout = UPLOAD_TIMEOUT
@@ -767,16 +806,21 @@ function createWindow () {
   const contents = window.webContents
 
   contents.on('before-input-event', (event, input) => {
-    if (cfg.disable_keyboard) event.preventDefault()
+    // The page beneath the screensaver may have taken the focus back. Its keys end it, and do not reach the page
+    const isCovered = saver.isBlocking()
+    saver.input({ type: input.type, keyCode: input.code })
+    if (isCovered || cfg.disable_keyboard) event.preventDefault()
     // F12 opens devtools only in non-kiosk / dev mode
     else if (!isKiosk() && input.key === 'F12') contents.openDevTools({ mode: 'detach' })
   })
+  contents.on('input-event', (_e, input) => saver.input(input))
   // Not at 'did-navigate': the page before may still arrive while the next one is on its way
   contents.on('did-stop-loading', () => { if (window === mainWindow && !contents.isLoading()) screen.visited(contents.getURL()) })
   contents.on('did-navigate-in-page', (_e, url, isMainFrame) => { if (window === mainWindow && isMainFrame) screen.visited(url) })
 
   window.on('closed', () => {
     if (window !== mainWindow) return // "restart" has opened the next one
+    saver.lift()
     mainWindow = null
     // Such as with Alt+F4
     if (isKiosk() && cfg.autostart && !isQuitting) openWindow()
@@ -796,6 +840,7 @@ function openWindow () {
 /** For "restart": the new window is there before the old one goes, so that AVAkiOSC does not end with its last one. */
 function renewWindow () {
   const old = mainWindow
+  saver.lift()
   pages.cancel()
   createWindow()
   if (old && !old.isDestroyed()) old.destroy()
@@ -844,9 +889,9 @@ function keepAlive (contents) {
 
 function start () {
   // One that fails must not keep the kiosk from starting
-  const readFeatures = () => Object.assign(features, getFeatures({ hasNetworkManager: network.hasNetworkManager() }))
+  const readFeatures = () => Object.assign(features, getFeatures({ hasNetworkManager: hasNetworkManager() }))
   ipcMain.on('avakiosc:page-settings', (event) => { event.returnValue = pageSettings() })
-  for (const step of [readConfig, startWatchdog, applyLoginItem, readFeatures, startOsc, startUdp, startMdns, startNtpSync, startScheduler, startApps, startWebAdmin]) {
+  for (const step of [readConfig, startWatchdog, applyLoginItem, readFeatures, startOsc, startUdp, startMdns, startNtpSync, startScheduler, startApps, startScreensaver, startNetwork, startWebAdmin]) {
     try { step() } catch (e) { console.error(`[app] ${step.name}:`, e) }
   }
   applyPermissions(session.defaultSession, () => cfg.allowed_permissions)
@@ -889,6 +934,9 @@ app.on('before-quit', () => {
   // Does not wait for them, which would hold up a logout
   if (apps) apps.close().catch((e) => console.error('[apps]', e.message))
   screen.close()
+  saver?.close()
+  // After "restart_app" the next AVAkiOSC goes on with the trial
+  if (!isRestarting) network?.quit()
   clearTimeout(scheduleTimer)
   clearInterval(ntpTimer)
   if (oscServer) oscServer.close()

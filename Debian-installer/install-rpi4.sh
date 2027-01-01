@@ -227,6 +227,8 @@ LIBZ="$(/sbin/ldconfig -p | awk '/libz\.so\.1 .*AArch64/{ print $NF; exit }')"
 if [[ -n "$LIBZ" ]]; then ln -s "$LIBZ" "$TMPDIR_WORK/libz.so"; fi
 LD_LIBRARY_PATH="$TMPDIR_WORK" "$APPIMAGE_FILE" --appimage-extract >/dev/null
 cd - >/dev/null
+# the version that is in the package, whatever its file is called
+APP_VERSION="$(cat "$TMPDIR_WORK"/squashfs-root/*.desktop 2>/dev/null | sed -n 's/^X-AppImage-Version=//p' | head -n 1 || true)"
 
 # ── Install to /opt/AVAkiOSC ──────────────────────────────────────────────
 echo "Installing to ${INSTALL_DIR}..."
@@ -381,7 +383,10 @@ CONFIG_FILE="$CONFIG_DIR/config.yaml"
 if [[ ! -f "$CONFIG_FILE" ]]; then
   mkdir -p "$CONFIG_DIR"
   cat > "$CONFIG_FILE" <<YAML
+start_mode: "website"
 start_url: "${KIOSK_URL}"
+start_app: ""
+mdns_name: ""
 osc_bind: "0.0.0.0"
 osc_port: 9000
 udp_text_bind: "0.0.0.0"
@@ -396,7 +401,20 @@ allowed_ips: []
 kiosk: true
 autostart: true
 hide_cursor: false
+disable_touch: false
+disable_keyboard: false
 test_mode: false
+always_on_top: false
+launch_at_login: false
+watchdog: true
+screensaver_enabled: false
+screensaver_timeout: 120
+screensaver_interval: 60
+suppress_dialogs: true
+allowed_permissions: []
+ntp_server: ""
+reload_schedules: []
+node_apps_enabled: false
 YAML
   chmod 600 "$CONFIG_FILE"
   echo "Config written: ${CONFIG_FILE}"
@@ -561,30 +579,40 @@ fi
 # the patches of https://github.com/hbofz/tenfoot, and cage: under labwc the picture is still painted.
 take_over_settings() {  # $1 = config.yaml of the desktop app, if there is one
   sudo python3 - "$1" /etc/avakiosc/config.yaml "$URL_GIVEN" <<'PY'
-import os, sys, yaml
-BOOLEANS = 'hide_cursor disable_touch disable_keyboard test_mode watchdog node_apps_enabled'.split()
-NUMBERS = 'osc_port udp_text_port web_port reset_time'.split()
+import os, re, sys, yaml
+BOOLEANS = 'hide_cursor disable_touch disable_keyboard test_mode watchdog node_apps_enabled screensaver_enabled suppress_dialogs'.split()
+NUMBERS = 'osc_port udp_text_port web_port reset_time screensaver_timeout screensaver_interval'.split()
 OTHERS = ('osc_bind udp_text_bind web_bind web_user web_pass hmac_secret allowed_ips start_mode start_app mdns_name '
           'ntp_server reload_schedules start_url').split()
 new = yaml.safe_load(open(sys.argv[2]))
 old = (yaml.safe_load(open(sys.argv[1])) or {}) if os.path.exists(sys.argv[1]) else {}
+new['screensaver_enabled'] = False   # off in the desktop app unless it was switched on: it would cover a video
+
+def is_on(value):   # as in app/nodeapps.py, which root does not run: the kiosk user can change it
+    if isinstance(value, (bool, int, float)):
+        return value != 0
+    text = str(value).strip().lower()
+    try:
+        return float(text) != 0
+    except ValueError:
+        return text in ('true', 'on', 'yes')
+
 for name in BOOLEANS + NUMBERS + OTHERS:
     value = old.get(name)
     if value is None:
         continue
     if name in BOOLEANS:   # the desktop app also takes values that were written by hand
-        value = str(value).strip().lower() in ('1', 'true', 'on', 'yes')
+        value = is_on(value)
     elif name in NUMBERS:
         try:
             value = int(value)
         except ValueError:
             continue
     elif name == 'allowed_ips' and not isinstance(value, list):
-        value = [ip.strip() for ip in str(value).split(',') if ip.strip()]
+        value = [ip for ip in re.split(r'[\s,;]+', str(value)) if ip]
     if sys.argv[3] == 'true' and name in ('start_url', 'start_mode'):
         continue
     new[name] = value
-new['screensaver_enabled'] = False   # the desktop app has none; it would cover a video after two minutes
 with open(sys.argv[2] + '.new', 'w') as f:
     yaml.safe_dump(new, f, sort_keys=False, allow_unicode=True)
 was = os.stat(sys.argv[2])
@@ -704,6 +732,11 @@ install_direct_video() {
     echo "Taking over the settings and apps of the desktop app..."
     take_over_settings "$CONFIG_FILE"
     if [[ -d "$HOME/.config/avakiosc/apps/state" ]]; then take_over_apps "$HOME/.config/avakiosc/apps"; fi
+    if [[ -d "$HOME/.config/avakiosc/screensaver" ]]; then   # own logo and backgrounds, kept the same way
+      sudo mkdir -p /opt/avakiosc/screensaver
+      sudo cp -r "$HOME/.config/avakiosc/screensaver/." /opt/avakiosc/screensaver/
+      sudo chown -R kiosk:kiosk /opt/avakiosc/screensaver
+    fi
     sudo touch "$KIOSK_RECORD/taken-over"
     sudo systemctl restart avakiosc-webadmin.service avakiosc.service
   fi
@@ -721,7 +754,8 @@ fi
 
 # ── Done ──────────────────────────────────────────────────────────────────────
 echo ""
-echo "AVAkiOSC ${VERSION} installed successfully."
+echo "AVAkiOSC ${APP_VERSION:-$VERSION} installed successfully."
+if pgrep -x "$BINARY" >/dev/null 2>&1; then echo "The AVAkiOSC that runs now is still the old one: restart the Raspberry Pi (sudo reboot)."; fi
 echo ""
 echo "  Install dir : ${INSTALL_DIR}"
 echo "  Config      : ${CONFIG_FILE}"

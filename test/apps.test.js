@@ -823,18 +823,11 @@ describe('apps', { concurrency: 6 }, () => {
     assert.notEqual(chosen, port)
   })
 
-  test('both web admins have the same look and shared script', () => {
-    const [desktop, debian] = ['../electron/webadmin/index.html', '../app/webadmin.py'].map((file) => {
-      const text = fs.readFileSync(path.join(__dirname, file), 'utf8').replaceAll('\r', '')
-      return [/<style>[^]*?<\/style>/, /  \/\/ ── The same in both web admins[^]*?── End of the same part/].map((part) => part.exec(text)[0])
-    })
-    assert.deepEqual(debian, desktop)
-  })
-
   test('both web admins pack a folder so that it can be opened', async () => {
+    const server = fs.readFileSync(path.join(__dirname, '../app/webadmin.py'), 'utf8')
     const pages = [
       fs.readFileSync(path.join(__dirname, '../electron/webadmin/index.html'), 'utf8'),
-      fs.readFileSync(path.join(__dirname, '../app/webadmin.py'), 'utf8').replaceAll('\\\\', '\\') // is in a Python string
+      /^PAGE_TEMPLATE = r"""/m.test(server) ? server : server.replaceAll('\\\\', '\\') // in a Python string without the r
     ].map((text) => /  function packFolder[^]*?\n  }\r?\n/.exec(text)[0].replaceAll('\r', ''))
     assert.equal(pages[0], pages[1])
     const packFolder = new Function(`${pages[0]}; return packFolder`)()

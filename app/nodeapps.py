@@ -22,11 +22,14 @@ An update is installed beside the running version (.new-<name>), and takes its p
 has worked. The version before is kept as .prev-<name> until the new one is saved.
 """
 
+import contextlib
 import fcntl
 import glob
 import json
+import logging
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -1503,17 +1506,28 @@ def write_config(path, cfg):
     """Replaces the settings in one step, so that a power cut cannot leave half of them. They hold
     the password: readable for the service user only."""
     path = os.path.realpath(path)
-    text = yaml.safe_dump(cfg, default_flow_style=False)
+    data = yaml.safe_dump(cfg, default_flow_style=False).encode()
     try:
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.config-')
+        _replace_file(path, data)
     except PermissionError:
         # the folder belongs to somebody else: only the file itself can be written
-        with open(path, 'w') as f:
-            f.write(text)
-        return
+        with open(path, 'wb') as f:
+            f.write(data)
+
+
+def _replace_file(path, data, like=None):
+    """Writes the file in one step. With like=, it gets the rights and the owner of that file."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.config-')
     try:
-        with open(fd, 'w') as f:
-            f.write(text)
+        with open(fd, 'wb') as f:
+            if like:
+                info = os.stat(like)
+                os.fchmod(f.fileno(), info.st_mode & 0o777)
+                try:
+                    os.fchown(f.fileno(), info.st_uid, info.st_gid)
+                except PermissionError:
+                    pass
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -1522,21 +1536,211 @@ def write_config(path, cfg):
             os.remove(tmp)
 
 
+# The settings of a device whose file is lost, and of the keys that the kiosk service needs
+DEFAULT_CONFIG = {
+    'start_url': 'https://example.com', 'debug_port': 9222, 'autostart': True,
+    'osc_bind': '0.0.0.0', 'osc_port': 9000, 'udp_text_bind': '0.0.0.0',
+    'udp_text_port': 9100, 'reset_time': 3600, 'hmac_secret': '', 'allowed_ips': [],
+    'chrome_cmd_template': "chromium --no-first-run --disable-infobars --kiosk --start-maximized --remote-debugging-port={debug} '{url}'",
+    'screensaver_enabled': True, 'screensaver_timeout': 120, 'screensaver_interval': 60,
+    'hide_cursor': False, 'disable_touch': False, 'disable_keyboard': False, 'suppress_dialogs': True,
+    'test_mode': False, 'reload_schedules': [], 'ntp_server': '', 'always_on_top': False, 'watchdog': True,
+    'hardware_video': True
+}
+# what else can be in the file and is taken over from a damaged one, with its kind
+OTHER_SETTINGS = {
+    'web_user': '', 'web_pass': '', 'web_bind': '', 'web_port': 0, 'browser_engine': '', 'browser_profile': '',
+    'display_server': '', 'wayland_display': '', 'screen_rotation': '', 'virtual_keyboard': True,
+    'node_apps_enabled': True, 'start_mode': '', 'start_app': '', 'start_page': '', 'mdns_name': '',
+}
+DIRECT_VIDEO_BROWSER = '/opt/avakiosc-video/chromium/chrome'
+# as setup-avakiosc.sh writes it
+_BROWSER_COMMAND = ('{program} --no-first-run --disable-infobars --noerrdialogs --disable-session-crashed-bubble '
+                    "--kiosk --start-maximized --remote-debugging-port={{debug}}{flags} '{{url}}'")
+_DIRECT_VIDEO_FLAGS = (' --use-angle=gles --disable-dev-shm-usage --enable-features=WaylandOverlayDelegation'
+                       ' --disable-gpu-memory-buffer-video-frames --password-store=basic')
+
+
+@contextlib.contextmanager
+def _settings_lock(path):
+    """The kiosk service and the WebAdmin, one after the other. Not to be taken twice."""
+    try:
+        lock = os.open(os.path.dirname(path), os.O_RDONLY)
+    except PermissionError:
+        yield
+        return
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(lock)
+
+
+def _parse_settings(data):
+    cfg = yaml.safe_load(data.decode('utf-8-sig'))
+    if not isinstance(cfg, dict) or not cfg:
+        raise ValueError('empty or not a list of settings')
+    return cfg
+
+
+# written at the installation and never taken out again: a file without one of them has lost a part
+_MUST_STAY = ('web_user', 'web_pass', 'browser_engine', 'display_server', 'chrome_cmd_template')
+
+
+def _cut_off(path, data, cfg):
+    """A file that lost its end can still read as a list of settings. Only the last good one tells."""
+    try:
+        with open(path + '.last', 'rb') as f:
+            content = f.read()
+        last = _parse_settings(content)
+    except (OSError, ValueError, yaml.YAMLError):
+        return ''
+    lost = [key for key in _MUST_STAY if last.get(key) is not None and cfg.get(key) is None]
+    if lost:
+        return f'{", ".join(lost)} missing'
+    # cut inside the last value, so no line end; an editor that only drops that one changes nothing
+    if not data.endswith(b'\n') and content.startswith(data) and content != data + b'\n':
+        return 'cut off'
+    return ''
+
+
+def _keep_last(path, data):
+    """config.yaml.last: the settings as they were read the last time, for the day the file is damaged"""
+    last = path + '.last'
+    try:
+        with open(last, 'rb') as f:
+            if f.read() == data:
+                return
+    except OSError:
+        pass
+    try:
+        _replace_file(last, data, like=path)
+    except OSError as e:
+        logging.getLogger('avakiosc').debug(f'{last}: {e}')
+
+
+def _salvage(data):
+    """The settings that can still be read in a damaged file, one by one"""
+    lines = data.decode('utf-8', 'replace').lstrip('\ufeff').splitlines(True)
+    if lines and not lines[-1].endswith('\n'):
+        lines.pop()   # cut off in the middle
+    blocks = []
+    for line in lines:
+        if re.match(r'[A-Za-z_]', line):
+            blocks.append(line)
+        elif blocks and line[:1] in (' ', '-'):
+            blocks[-1] += line
+    found = {}
+    for block in blocks:
+        try:
+            entry = yaml.safe_load(block)
+        except (yaml.YAMLError, ValueError):
+            continue
+        for key, value in entry.items() if isinstance(entry, dict) else ():
+            kind = DEFAULT_CONFIG.get(key, OTHER_SETTINGS.get(key))
+            if kind is None or value is None:
+                continue
+            if isinstance(kind, str):   # a password or a name of digits only is a number to YAML
+                fits = isinstance(value, (str, int))
+            elif isinstance(kind, list):
+                fits = isinstance(value, (list, str))
+            else:
+                fits = type(value) is type(kind)
+            if fits and (key != 'chrome_cmd_template' or '{url}' in str(value)):
+                found[key] = value
+    return found
+
+
+def _installed_browser(folder):
+    """browser_engine, display_server and chrome_cmd_template, from what setup-avakiosc.sh has installed"""
+    if os.path.exists(DIRECT_VIDEO_BROWSER):
+        return {'browser_engine': 'chromium', 'display_server': 'wayland',
+                'chrome_cmd_template': _BROWSER_COMMAND.format(program=DIRECT_VIDEO_BROWSER, flags=_DIRECT_VIDEO_FLAGS)}
+    try:
+        with open(os.path.join(folder, 'hardware-report.txt'), encoding='utf-8', errors='replace') as f:
+            found = re.search(r'^\s*Installed\s*:\s*(cage|chromium|chrome|wpe)\b', f.read(), re.M)
+    except OSError:
+        found = None
+    if found:
+        engine = found.group(1)
+    elif shutil.which('cage'):
+        engine = 'cage'
+    elif shutil.which('google-chrome-stable'):
+        engine = 'chrome'
+    else:
+        engine = 'wpe' if shutil.which('cog') and not shutil.which('chromium') else 'chromium'
+    program = 'google-chrome-stable' if engine == 'chrome' else 'chromium'
+    return {'browser_engine': 'wpe' if engine == 'wpe' else 'chromium',
+            'display_server': 'wayland' if engine == 'cage' else 'x11',
+            'chrome_cmd_template': _BROWSER_COMMAND.format(program=program, flags='')}
+
+
+def _repair_settings(path, data, why):
+    """The damaged file is kept as config.yaml.bad and replaced by the last good one. Without that: by what
+    can still be read in it, what is installed and the defaults. Returns the settings."""
+    log = logging.getLogger('avakiosc')
+    log.error(f'{path} is damaged: {why}')
+    is_new_password = False
+    try:
+        with open(path + '.last', 'rb') as f:
+            content = f.read()
+        cfg = _parse_settings(content)
+        source = 'the settings as they were before'
+    except (OSError, ValueError, yaml.YAMLError):
+        salvaged = _salvage(data)
+        cfg = {**DEFAULT_CONFIG, **_installed_browser(os.path.dirname(path)), 'web_user': 'admin', **salvaged}
+        source = 'default settings' + (f', and from the damaged file: {", ".join(sorted(salvaged))}' if salvaged else '')
+        # never a password that everybody knows, unless this device had it
+        if not str(cfg.get('web_pass') or ''):
+            cfg['web_pass'] = secrets.token_urlsafe(12)
+            is_new_password = True
+        content = yaml.safe_dump(cfg, default_flow_style=False).encode()
+    try:
+        _replace_file(path + '.bad', data, like=path)
+        _replace_file(path, content, like=path)
+        log.error(f'The damaged file is kept as {path}.bad, now in use: {source}')
+        _keep_last(path, content)
+        if is_new_password:
+            log.error(f'The password of the WebAdmin is lost and now a random one: see or change web_pass in {path}')
+    except OSError as e:
+        log.error(f'{path} cannot be repaired ({e}), in use: {source}')
+        if is_new_password:
+            log.error(f'The password of the WebAdmin is lost: set web_pass in {path}')
+    return cfg
+
+
+def _read_settings(path):
+    with open(path, 'rb') as f:
+        data = f.read()   # a file that cannot be read says nothing about what is in it: OSError goes on
+    try:
+        cfg = _parse_settings(data)
+        why = _cut_off(path, data, cfg)
+    except (ValueError, yaml.YAMLError) as e:
+        why = str(e).split('\n')[0]   # the first line only: the next ones quote the file, maybe the password
+    if why:
+        return _repair_settings(path, data, why)
+    _keep_last(path, data)
+    return cfg
+
+
+def load_config(path):
+    """The settings of the file. Both services read it with this: a damaged or empty file is repaired."""
+    path = os.path.realpath(path)
+    with _settings_lock(path):
+        return _read_settings(path)
+
+
 def change_config(path, changes, defaults=None):
     """Changes these settings and leaves all others as they are in the file at this moment. The kiosk
     service and the WebAdmin both use it, one after the other: neither may write back an old value."""
     path = os.path.realpath(path)
-    lock = os.open(os.path.dirname(path), os.O_RDONLY)
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        with open(path) as f:
-            cfg = yaml.safe_load(f) or {}
+    with _settings_lock(path):
+        cfg = _read_settings(path)
         if any(cfg.get(key, (defaults or {}).get(key)) != value for key, value in changes.items()):
             cfg.update(changes)
             write_config(path, cfg)
+            _keep_last(path, yaml.safe_dump(cfg, default_flow_style=False).encode())
         return cfg
-    finally:
-        os.close(lock)
 
 
 def _app_data(action, name, text='', run_file=''):

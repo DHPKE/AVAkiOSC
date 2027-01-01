@@ -1,11 +1,11 @@
 # Installing AVAkiOSC
 
-AVAkiOSC ships two different ways to run it. Pick the one that matches your machine.
+AVAkiOSC ships two different ways to run it. Pick the one that matches your machine. Both have the same version number, web admin and commands: [README](README.md) describes how they behave, and [what a platform cannot do](README.md#what-a-platform-cannot-do).
 
 | Path | Use case | Browser engine |
 |---|---|---|
 | **Electron app** (`.deb` / `.dmg` / `.exe` / `.AppImage`) | Desktop machines (macOS, Windows, Ubuntu Desktop), Raspberry Pi | Chromium embedded in Electron |
-| **Debian/Ubuntu kiosk installer** ([`Debian-installer/`](Debian-installer/)) | Dedicated headless/kiosk box that boots straight into a locked-down browser | Chromium (apt), falls back to Google Chrome |
+| **Debian/Ubuntu kiosk installer** ([`Debian-installer/`](Debian-installer/)) | Dedicated headless/kiosk box that boots straight into a locked-down browser | Chromium (apt) or Google Chrome on X11 or Cage, or WPE WebKit |
 
 ---
 
@@ -20,6 +20,10 @@ Download the file for your platform from [Releases](https://github.com/DHPKE/AVA
 | Ubuntu / Debian | `avakiosc_*_amd64.deb` (or `arm64.deb` on ARM) |
 | Linux (any distro) | `AVAkiOSC-*.AppImage` |
 | Windows | `AVAkiOSC-Setup-*.exe` |
+
+A macOS installer has to be built on a Mac (see [Building from source](#building-from-source)), so a release may come without the `.dmg` files.
+
+**Update:** install the new file over the old one. Settings, apps and screensaver pictures are kept. The version is shown on the **System** page of the web admin.
 
 ### Ubuntu / Debian install
 
@@ -42,16 +46,23 @@ Config file lookup order:
 2. `<userData>/config.yaml` (e.g. `~/.config/avakiosc/` on Linux)
 3. `/etc/avakiosc/config.yaml` (Linux system-wide)
 
-See [`config/config.yaml.example`](config/config.yaml.example) for all available options (start URL, kiosk mode, OSC/UDP ports, web admin credentials, etc).
+See [`config/config.yaml.example`](config/config.yaml.example) for all options of the desktop app (start URL, kiosk mode, OSC/UDP ports, web admin credentials, etc).
 
 ### Autostart on login (Ubuntu Desktop)
 
+Switch on **Start with the computer** on the **System** page of the web admin (or set `launch_at_login: true`), and enable automatic login for the user in Settings.
+
+### IP settings on the Linux desktop
+
+The web admin can change them on a Linux computer with NetworkManager. It reads them as your user and changes them with `sudo -n nmcli`, so your user needs the right to run `nmcli` with sudo **without a password**. Without it, **Try** answers with an error and nothing changes. The `.deb` does not give this right by itself. To give it (replace `show` with your user name):
+
 ```bash
-mkdir -p ~/.config/autostart
-cp /usr/share/applications/avakiosc.desktop ~/.config/autostart/
+echo 'show ALL=(root) NOPASSWD: /usr/bin/nmcli connection modify *, /usr/bin/nmcli -w 45 connection up *' | sudo tee /etc/sudoers.d/avakiosc-network
+sudo chmod 440 /etc/sudoers.d/avakiosc-network
+sudo visudo -c
 ```
 
-Then enable automatic login for the user in Settings.
+These are the two commands that AVAkiOSC runs. They let every program of that user change the network settings, so do it only on a computer that is a kiosk.
 
 ### Building from source
 
@@ -60,7 +71,7 @@ git clone https://github.com/DHPKE/AVAkiOSC.git
 cd AVAkiOSC
 npm install
 npm run build:linux    # → dist/*.deb + *.AppImage
-npm run build:mac      # → dist/*.dmg
+npm run build:mac      # → dist/*.dmg (on a Mac only)
 npm run build:win      # → dist/*-Setup.exe
 ```
 
@@ -105,8 +116,8 @@ bash install-rpi4.sh --direct-video avakiosc-video-rpi4-155.0.8059.79.tar.zst
 Pictures per second that reached a 1920×1200 screen at 59.95 Hz, same 1080p60 WebRTC stream: desktop app 46.8 with the graphics chip 50 % busy, this kiosk 55 to 59 with 0 %. A video file: 59.4 to 59.9. Pages without video are as fast as before.
 
 - Run it over SSH: the desktop ends during the installation.
-- Settings and uploaded apps of the desktop app are taken over. The desktop app stays installed but does not start any more. `--no-direct-video` goes back to it; apps uploaded and settings changed since then are lost.
-- Running `install-rpi4.sh` again without options updates AVAkiOSC. The browser is only replaced with `--direct-video` and a newer package: **it gets no security updates from apt**, so show pages that you trust.
+- Settings, uploaded apps and screensaver pictures of the desktop app are taken over. The desktop app stays installed but does not start any more. `--no-direct-video` goes back to it; apps uploaded and settings changed since then are lost.
+- Running `install-rpi4.sh` again without options updates AVAkiOSC (a freshly downloaded copy of the script, with `setup-avakiosc.sh` of the same version next to it or none). The browser is only replaced with `--direct-video` and a newer package: **it gets no security updates from apt**, so show pages that you trust.
 - There is no on-screen keyboard.
 - The package has to be built; the patches ([hbofz/tenfoot](https://github.com/hbofz/tenfoot)) and build options are in its folder `source`.
 
@@ -166,23 +177,36 @@ What the script does:
 0. Checks the hardware, picks the browser and stops if the machine has no display output (see below).
 1. Records the current state of the system in `/var/lib/avakiosc-install` (installed packages, accounts, file list), so `--uninstall` can undo exactly what the install does. If the install fails part-way, it undoes itself.
 2. Installs Python 3 with Flask, PyYAML, requests and websocket-client from Debian (nothing is compiled), plus `curl`, `wget`, `sudo` and fonts. Without `--appliance` it also sets time zone, locale and time sync, and installs `build-essential` and `unattended-upgrades`.
-3. Creates the `kiosk` Linux user. Its password stays locked (tty1 autologin needs none). Its only root right is a sudo rule for restarting the two services.
+3. Creates the `kiosk` Linux user. Its password stays locked (tty1 autologin needs none). Its only root rights are a sudo rule for restarting the two services, setting the time server and changing the IP settings.
 4. Sets up a Python virtualenv at `/opt/avakiosc/venv` (Debian's packages plus `python-osc` and `pychrome` from PyPI).
 5. Installs the official Node.js LTS build to `/opt/avakiosc/node` (unless `INSTALL_NODEJS=no`) and enables systemd lingering for the kiosk user, so Node.js apps can start at boot.
 6. Installs the systemd units [`Debian-installer/avakiosc.service`](Debian-installer/avakiosc.service) and [`Debian-installer/avakiosc-webadmin.service`](Debian-installer/avakiosc-webadmin.service), and autologin on `tty1`.
 7. Installs the browser chosen by the hardware check. For Chromium/Chrome also an X session (Xorg, Openbox, on-screen keyboard) and managed policies that lock the homepage and disable incognito/download prompts/password manager. WPE needs no X server.
-8. Writes `/etc/avakiosc/config.yaml`, starts everything and **checks that the browser's picture reaches the display** (see below).
+8. Writes `/etc/avakiosc/config.yaml`, starts everything and **checks that the browser's picture reaches the display** (see below). At the end it says which version is running.
 
 After install, review `/etc/avakiosc/config.yaml` and change the web admin password.
 
-Who may send commands: `allowed_ips` limits OSC and UDP text to those addresses (this device is always allowed for OSC, the WebAdmin sends from it). `hmac_secret` requires a signature on every UDP text command, also on those without arguments such as `stop`; OSC has no signature, so limit it with `allowed_ips`.
+Who may send commands: `allowed_ips` limits OSC and UDP text to those addresses (this device is always allowed). `hmac_secret` requires a signature on every UDP text command, also on those without arguments such as `stop`; OSC has no signature, so limit it with `allowed_ips`.
+
+### Updating the Linux kiosk
+
+```bash
+wget -O setup-avakiosc.sh https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/scripts/setup-avakiosc.sh
+sudo bash setup-avakiosc.sh --update
+```
+
+Settings and apps are kept. At the end it says which version is running; the **System** page of the web admin shows it too. A kiosk that was installed with another `KIOSK_USER` needs it again here.
+
+The copy of the script that the installation kept works as well (`sudo bash /var/lib/avakiosc-install/setup-avakiosc.sh --update`). An old copy knows only the files of its own time: **run it a second time**, because the first run replaces the copy itself. This applies to every version up to 0.2.5, which also does not say the version. A copy of an old script that you keep somewhere else stays old: delete it and download the script again.
+
+An update changes no setting, and the X session (`~kiosk/.xinitrc`) stays as the installation wrote it.
 
 ### Small ARM boards: Tinker Board, Raspberry Pi 4 and 5
 
 [`scripts/install-sbc.sh`](scripts/install-sbc.sh) runs the installer above and then removes everything from the system that a kiosk does not need. Start from a small image without a desktop: Armbian minimal on the Tinker Board, Raspberry Pi OS Lite (64-bit) on a Pi.
 
 ```bash
-wget https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/scripts/install-sbc.sh
+wget -O install-sbc.sh https://raw.githubusercontent.com/DHPKE/AVAkiOSC/main/scripts/install-sbc.sh
 sudo bash install-sbc.sh --url https://my-show-page.com --password a-strong-password
 sudo reboot
 ```
@@ -203,9 +227,13 @@ What it does after the install:
 
 ### Only the page on the screen
 
-Pop-up windows, message boxes of a page, notifications, downloads, printing, file dialogs and questions about location, USB, camera or microphone are refused without asking (`/etc/chromium/policies/managed/avakiosc_quiet.json`). A link that opens a new window therefore does nothing. While a page cannot be reached, the screen stays black and the page is loaded as soon as its server answers. `suppress_dialogs: false` in `config.yaml` allows windows and message boxes again. To let a page use the camera or microphone, add `VideoCaptureAllowedUrls` or `AudioCaptureAllowedUrls` to the policy file.
+Notifications, downloads, printing, file dialogs and questions about location, USB, camera or microphone are refused without asking by the browser policies (`/etc/chromium/policies/managed/avakiosc_quiet.json`, for Google Chrome in `/etc/opt/chrome`). The policies also keep new windows from opening: AVAkiOSC loads their address in the kiosk window instead. Message boxes of a page are answered at once; `suppress_dialogs: false` in `config.yaml` brings them back. While a page cannot be reached, the screen shows a spinner and the reason. To let a page use the camera or microphone (`allowed_permissions` is a setting of the desktop app), add a policy file of your own in the same folder, such as `camera.json`, because `--update` writes `avakiosc_quiet.json` again:
 
-The **Display** page of the WebAdmin has switches to hide the mouse pointer and to block touch or the keyboard. They work at once and are also OSC and UDP commands (`/hide_cursor`, `/disable_touch`, `/disable_keyboard` with 1 or 0); sent that way, they last until the kiosk restarts.
+```json
+{ "VideoCaptureAllowedUrls": ["https://example.com"], "AudioCaptureAllowedUrls": ["https://example.com"] }
+```
+
+The **Display and input** page of the WebAdmin has switches to hide the mouse pointer and to block touch or the keyboard. They work at once, are also OSC and UDP commands (`/hide_cursor`, `/disable_touch`, `/disable_keyboard` with 1 or 0) and stay after a restart. Without the switch, X11 hides a pointer that does not move; Cage and WPE show it as usual.
 
 The on-screen keyboard needs over 100 MB of memory and is only installed when a touchscreen is connected. `TOUCH_KEYBOARD=yes` (or `--touch`) installs it anyway.
 
@@ -237,13 +265,14 @@ If the install or the check fails (a missing package, a browser that crashes on 
 
 - The on-screen keyboard (onboard) is not available.
 - Rotation is passed to cog at launch: changing it in the WebAdmin restarts the browser.
+- Errors 404 and 5xx of other computers and loads that hang go unnoticed, and the mouse pointer cannot be hidden.
 - It plays HLS [streams](README.md#streams) without sound, and has no WebRTC.
 - The screensaver measures idle time from `/dev/input` (the kiosk user is in the `input` group).
-- Clear Cache restarts cog with empty cache and data folders.
+- **Clear browser data** restarts cog with empty cache and data folders.
 - `wpe_platform_params` in `config.yaml` (default `renderer=gles`) and `wpe_extra_args` are passed to cog.
 - If cog exits on its own, AVAkiOSC starts it again within a few seconds. cog's output of its last start is in `~kiosk/.cache/avakiosc-cog.log`.
 
-**Cage instead of X:** `BROWSER_ENGINE=cage` runs Chromium on the Wayland compositor Cage, without X server and on-screen keyboard. It is not the default: on a Tinker Board (three alternating runs each, 1920×1200) X with Openbox reached 58 to 60 fps with 28 to 32 % CPU, Cage 49 to 60 fps with 42 to 45 %, with the same memory in use. Other boards may differ. So far only Cage itself was measured, not an installation with it.
+**Cage instead of X:** `BROWSER_ENGINE=cage` runs Chromium on the Wayland compositor Cage, without X server, on-screen keyboard and **Always on top**. A new screen rotation is applied at once. It is not the default: on a Tinker Board (three alternating runs each, 1920×1200) X with Openbox reached 58 to 60 fps with 28 to 32 % CPU, Cage 49 to 60 fps with 42 to 45 %, with the same memory in use. Other boards may differ. So far only Cage itself was measured, not an installation with it.
 
 To switch engines later, set `browser_engine: chromium` or `wpe` in `config.yaml` and reboot. The other engine's package must be installed.
 
@@ -259,15 +288,13 @@ The service also logs to `/var/log/avakiosc/avakiosc.log` (rotated at 1 MB, thre
 
 ### Screensaver
 
-A moving clock, which appears when nobody has used the kiosk for a while (**Display and input** in the web admin). It ends with the first touch, click or key, and the start page is there at once, because it was loaded below the clock. That first touch does nothing on the page.
-
-Upload a logo of your own, or show none, and add full-screen backgrounds, which take turns. The pictures are in `/opt/avakiosc/screensaver`; `--update` keeps them, `--uninstall` removes them.
+As in the desktop app ([README](README.md#screensaver)), but on from the start. The own logo and backgrounds are in `/opt/avakiosc/screensaver`; `--update` keeps them, `--uninstall` removes them.
 
 ### IP settings
 
 The web admin changes them under **Network**: DHCP, or an address, gateway and DNS server of your own (IPv4). It works with systemd-networkd (also below netplan, as on Armbian), NetworkManager (Raspberry Pi OS) and `/etc/network/interfaces`.
 
-New settings are only tried for 3 minutes. The page moves to the new address; log in there and press **Keep**. Without it the old settings come back, and also when the device restarts before that. So settings for another network cannot be prepared here: the browser has to reach the new address.
+New settings are only tried for 3 minutes. The page moves to the new address; log in there and press **Keep**. With **Undo**, or without **Keep**, the old settings come back, and also when the device restarts before that. So settings for another network cannot be prepared here: the browser has to reach the new address.
 
 With systemd-networkd, the settings are in `/etc/systemd/network/05-avakiosc-<interface>.network`. Delete that file and restart to use those of netplan again.
 
@@ -293,16 +320,16 @@ The kiosk can run your own Node.js apps and Node-RED flows and show them in the 
    - If the archive already contains `node_modules`, the app counts as prebuilt: no install and no build, only `npm rebuild`, which compiles native addons for this device and recreates the `node_modules/.bin` links. This suits devices without internet access; if an addon cannot be rebuilt offline, the log says so. Packages of BrightSign Pack run as they are.
    - Flows run in Node-RED 4.1.20 without its editor.
    - It then starts the app with `PORT=<port>` and `NODE_ENV=production`: the `start` script if there is one, otherwise the file named in `"main"`, `index.js`, `server.js` or `app.js`. An app with none of these is refused with a clear message (a static site needs a `start` script that serves it).
-   - The app should listen on `process.env.PORT`. If it listens on a fixed port instead, the WebAdmin says so and **Show in kiosk** opens the port it really uses.
-4. Use **Show in kiosk** to open the app in the kiosk browser, or **Load at start** to load it at every boot. The button is green while it is on. Pressing it again switches it off, and the app no longer starts by itself. The **Startup** page has the same choice (**Website** / **App**), where you can also enter the page of an app that has no dashboard. At boot, the kiosk waits up to `local_url_wait` seconds (default 60) for a `localhost` start URL to answer with its page before opening it.
+   - The app should listen on `process.env.PORT`. If it listens on a fixed port instead, the WebAdmin says so and **Show on kiosk** opens the port it really uses.
+4. Use **Show on kiosk** to open the app in the kiosk browser, or **Load at start** to load it at every boot. The button is green while it is on. Pressing it again switches it off, and the app no longer starts by itself. The **Startup** page has the same choice (**Website** / **App**), where you can also enter the page of an app that has no dashboard. While the app starts, the screen says so, and shows its page as soon as it is there.
 5. **Data** has the inputs and outputs of the app, the variables that it uses without describing them, other environment variables, and the page to show. Apps from an earlier version of AVAkiOSC need a **Reinstall** first.
 
-Uploading an app under an existing name replaces its code but keeps its port and autostart setting. If the new version fails to install or build, the previous version is put back and keeps running, and the error is shown next to the app. Each app has a **Log** with npm's output and the app's stdout/stderr, plus Start/Stop/Restart, **Reinstall** (runs npm again) and **Delete**.
+Uploading an app under an existing name replaces its code but keeps its port and autostart setting. The old version keeps running until the new one is installed, and is then running or stopped as before. If the new version fails to install or build, the old one stays, and the error is shown next to the app. This needs free space for both. Each app has a **Log** with npm's output and the app's stdout/stderr, plus Start/Stop/Restart, **Reinstall** (runs npm again) and **Delete**.
 
 How it works:
 
 - Apps live in `/opt/avakiosc/apps/<name>/`. Their settings and logs are in `/opt/avakiosc/apps/.state/`.
-- Each app runs as a systemd **user** service of the kiosk user (`avakiosc-app@<name>.service`), started again 10 seconds after it exits, however often, and at once after a change of its **App data**. While it waits, the WebAdmin shows **exited, restarting…**; **Stop** ends that. Apps with autostart on start at boot.
+- Each app runs as a systemd **user** service of the kiosk user (`avakiosc-app@<name>.service`). An app that ends is started again after 2 seconds, then after longer pauses up to a minute; after three crashes in a row it shows as failed and is still tried again. A change of its **App data** starts it at once, and **Stop** ends it. Apps with autostart on start at boot.
 - An app's log is cut down to its last 256 KB once it grows past 2 MB, so a chatty app cannot fill the disk.
   ```bash
   sudo -u kiosk XDG_RUNTIME_DIR=/run/user/$(id -u kiosk) systemctl --user status 'avakiosc-app@*'
@@ -310,15 +337,13 @@ How it works:
 - Turning the feature off in the WebAdmin stops all apps and keeps them from starting at boot.
 - `node`, `npm` and `npx` are on the `PATH` for login shells (`/etc/profile.d/avakiosc-node.sh`). **Install / Retry Node.js runtime** in the WebAdmin downloads the runtime again; this needs internet access.
 
-> After an update from a version that cannot play streams (0.2.4 and all before it, including the older 2.x), run `--update` a second time: the first run still uses the old list of files.
-
 > Uploaded apps run with the kiosk user's permissions. Only upload code you trust, and protect the WebAdmin with a strong password.
 
 ---
 
 ## Uninstalling
 
-**Electron `.deb` package:**
+**Desktop app:** on Windows and macOS as other programs are removed. The `.deb`:
 
 ```bash
 sudo apt remove avakiosc

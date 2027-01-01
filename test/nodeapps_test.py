@@ -4,6 +4,8 @@
 import glob, io, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time, unittest, zipfile
 from unittest import mock
 
+import yaml
+
 BASE = tempfile.mkdtemp()
 CONFIG = os.path.join(BASE, 'config.yaml')
 os.environ.update(AVAKIOSC_BASE=BASE, AVAKIOSC_CONFIG=CONFIG, XDG_RUNTIME_DIR=tempfile.mkdtemp())
@@ -596,6 +598,148 @@ class Apps(unittest.TestCase):
         self.state = 'active'
         self.assertEqual(check(1), ['kill --signal=SIGKILL house'])
         self.assertEqual(check(nodeapps.MISSED_BEATS), [])   # has time to start
+
+
+class Settings(unittest.TestCase):
+    """A damaged or empty config.yaml must lose neither the login nor the kind of browser"""
+
+    GOOD = {'start_url': 'http://website/', 'web_user': 'me', 'web_pass': 'own', 'browser_engine': 'wpe', 'osc_port': 9001}
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.path = os.path.join(self.folder, 'config.yaml')
+        for name, new in (('DIRECT_VIDEO_BROWSER', '/nowhere'),):
+            patch = mock.patch.object(nodeapps, name, new)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def write(self, text, path=''):
+        with open(self.path + path, 'w') as f:
+            f.write(text)
+
+    def read(self, path=''):
+        with open(self.path + path) as f:
+            return f.read()
+
+    def load(self):
+        with self.assertLogs('avakiosc', 'ERROR') as log:
+            cfg = nodeapps.load_config(self.path)
+        return cfg, '\n'.join(log.output)
+
+    def test_the_last_good_file_is_kept_and_comes_back(self):
+        nodeapps.write_config(self.path, self.GOOD)
+        os.chmod(self.path, 0o640)
+        self.assertEqual(nodeapps.load_config(self.path), self.GOOD)
+        self.assertEqual((self.read('.last'), os.stat(self.path + '.last').st_mode & 0o777), (self.read(), 0o640))
+        number = os.stat(self.path + '.last').st_ino
+        nodeapps.load_config(self.path)
+        self.assertEqual(os.stat(self.path + '.last').st_ino, number)   # not written again
+        nodeapps.change_config(self.path, {'reset_time': 5})
+        self.assertEqual(self.read('.last'), self.read())
+        os.chmod(self.path, 0o640)
+        for text in ('', 'web_pass: [', '- a\n'):
+            self.write(text)
+            self.assertEqual(self.load()[0], dict(self.GOOD, reset_time=5))
+            self.assertEqual((self.read('.bad'), self.read(), os.stat(self.path).st_mode & 0o777), (text, self.read('.last'), 0o640))
+
+    def test_a_change_to_an_empty_file_keeps_everything_else(self):
+        nodeapps.write_config(self.path, self.GOOD)
+        nodeapps.load_config(self.path)
+        self.write('')
+        with self.assertLogs('avakiosc', 'ERROR'):
+            nodeapps.change_config(self.path, {'reset_time': 5})
+        self.assertEqual(yaml.safe_load(self.read()), dict(self.GOOD, reset_time=5))
+
+    def test_without_the_last_one_what_can_be_read_is_taken(self):
+        for last in (None, '', 'a: ['):
+            if last is not None:
+                self.write(last, '.last')
+            self.write('web_user: me\nweb_pass: changeme\nbrowser_engine: wpe\nosc_port: words\nallowed_ips:\n- 192.0.2.7\nstart_url: "cut\n')
+            cfg, log = self.load()
+            self.assertEqual([cfg[k] for k in ('web_user', 'web_pass', 'browser_engine', 'osc_port', 'allowed_ips', 'start_url')],
+                             ['me', 'changeme', 'wpe', 9000, ['192.0.2.7'], 'https://example.com'])
+            self.assertEqual(yaml.safe_load(self.read('.last')), cfg)
+            os.remove(self.path + '.last')
+
+    def test_a_file_that_lost_its_end_is_not_taken(self):
+        full = dict(nodeapps.DEFAULT_CONFIG, web_user='me', web_pass='own-password', web_port=8088, browser_engine='chromium',
+                    display_server='wayland')
+        nodeapps.write_config(self.path, full)
+        nodeapps.load_config(self.path)
+        text = self.read()
+        cuts = [text.index(f'\n{key}:') + 1 for key in ('display_server', 'web_pass', 'web_port', 'web_user')]
+        cuts += [text.index('own-password') + 3, len(text) - 2]
+        for cut in cuts:
+            self.write(text[:cut])
+            self.assertEqual(self.load()[0], full, text[:cut][-40:])
+            self.assertEqual((self.read(), self.read('.last')), (text, text))
+        self.write(text[:-1])   # only the last line end is gone
+        self.assertEqual(nodeapps.load_config(self.path), full)
+        self.write(text.replace('allowed_ips: []\n', ''))   # taken out by hand
+        self.assertNotIn('allowed_ips', nodeapps.load_config(self.path))
+        self.assertEqual(self.read('.last'), self.read())
+
+    def test_a_lost_password_is_not_the_one_everybody_knows(self):
+        self.write('x: [\nweb_pass: chang')   # cut off in the middle
+        cfg, log = self.load()
+        self.assertEqual(cfg['web_user'], 'admin')
+        self.assertGreaterEqual(len(cfg['web_pass']), 12)
+        self.assertNotIn(cfg['web_pass'], log)
+        self.assertEqual(nodeapps.load_config(self.path)['web_pass'], cfg['web_pass'])
+
+    def test_the_browser_that_is_installed(self):
+        for report, programs, expected in (('  Installed    : cage (gpu)\n', (), ('chromium', 'wayland', 'chromium ')),
+                                           ('  Installed    : wpe (drm)\n', ('cage',), ('wpe', 'x11', 'chromium ')),
+                                           ('  Installed    : chrome (gpu)\n', (), ('chromium', 'x11', 'google-chrome-stable ')),
+                                           ('', ('cage', 'chromium'), ('chromium', 'wayland', 'chromium ')),
+                                           ('', ('cog',), ('wpe', 'x11', 'chromium ')),
+                                           ('', ('chromium',), ('chromium', 'x11', 'chromium '))):
+            with open(os.path.join(self.folder, 'hardware-report.txt'), 'w') as f:
+                f.write(report)
+            with mock.patch.object(nodeapps.shutil, 'which', lambda name: name if name in programs else None):
+                found = nodeapps._installed_browser(self.folder)
+            self.assertEqual((found['browser_engine'], found['display_server']), expected[:2])
+            self.assertTrue(found['chrome_cmd_template'].startswith(expected[2]) and '{debug}' in found['chrome_cmd_template'] and "'{url}'" in found['chrome_cmd_template'])
+        with mock.patch.object(nodeapps, 'DIRECT_VIDEO_BROWSER', __file__):
+            self.assertIn(__file__ + ' ', nodeapps._installed_browser(self.folder)['chrome_cmd_template'])
+
+    def test_a_folder_that_cannot_be_written(self):
+        nodeapps.write_config(self.path, self.GOOD)
+        nodeapps.load_config(self.path)
+        self.write('a: [')
+
+        def refused(*args, **kwargs):
+            raise PermissionError(13, 'Permission denied')
+        with mock.patch.object(nodeapps.tempfile, 'mkstemp', refused):
+            self.assertEqual(self.load()[0], self.GOOD)
+        self.assertEqual(self.read(), 'a: [')   # it could not be kept as .bad, so it stays
+
+    def test_a_file_that_cannot_be_read_is_not_damaged(self):
+        with self.assertRaises(FileNotFoundError):
+            nodeapps.load_config(self.path)
+        os.mkdir(self.path)
+        with self.assertRaises(IsADirectoryError):
+            nodeapps.load_config(self.path)
+        self.assertEqual(os.listdir(self.folder), ['config.yaml'])
+
+    def test_both_programs_at_once(self):
+        nodeapps.write_config(self.path, self.GOOD)
+        nodeapps.load_config(self.path)
+        code = ('import sys; sys.path.insert(0, sys.argv[2]); import nodeapps; sys.stdin.read(); '
+                'print(nodeapps.load_config(sys.argv[1])["web_pass"])')
+        for last in (True, False):
+            if not last:
+                os.remove(self.path + '.last')
+            self.write('web_pass: [')
+            both = [subprocess.Popen([sys.executable, '-B', '-c', code, self.path, os.path.dirname(nodeapps.__file__)],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) for _ in range(6)]
+            for one in both:
+                one.stdin.close()
+            found = {one.stdout.read() for one in both}
+            self.assertEqual([one.wait() for one in both], [0] * len(both))
+            self.assertEqual((len(found), self.read('.bad')), (1, 'web_pass: ['))
+            self.assertEqual(found, {yaml.safe_load(self.read())['web_pass'] + '\n'})
 
 
 if __name__ == '__main__':

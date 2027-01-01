@@ -10,7 +10,7 @@ files:
   - "nodeapps/**"
   - "player/**"
   - "package.json"
-  - "!electron/webadmin/pke-logo.svg" # for the Debian kiosk
+  - "app/screensaver.html" # also shown by the Debian kiosk
   - "!node_modules/js-yaml/dist"
 
 # The Node.js of the apps runs these files, and cannot read inside app.asar

@@ -21,7 +21,7 @@ before(async () => {
     command: async (cmd, params) => { if (cmd === 'no') throw new Error('Unknown command: no'); calls.push([cmd, params]) },
     apps: (_req, res) => { res.end('apps') },
     features: () => features,
-    network: { list: () => [], apply: () => () => {} }
+    network: { state: async () => ({ interfaces: [], trial: null }) }
   }))
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   base = `http://127.0.0.1:${server.address().port}`
@@ -70,7 +70,7 @@ describe('web API', () => {
     assert.deepEqual(calls, [['home', {}], { disable_touch: true }])
     assert.deepEqual((await ask('GET', '/api/screen')).body, { rotation: 'normal', output: null })
     assert.deepEqual((await ask('GET', '/api/keyboard')).body, { available: false, enabled: false, running: false })
-    assert.deepEqual((await ask('GET', '/api/network')).body, { interfaces: [] })
+    assert.deepEqual((await ask('GET', '/api/network')).body, { interfaces: [], trial: null })
     assert.equal((await ask('GET', '/api/apps/x')).body, 'apps')
   })
 

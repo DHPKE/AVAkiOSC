@@ -74,6 +74,8 @@ class Case(unittest.TestCase):
 
     def config(self, **values):
         self.settings = dict({'web_user': 'a', 'web_pass': 'b'}, **values)
+        if os.path.exists(CONFIG + '.last'):   # a new device, not one whose file lost a setting
+            os.remove(CONFIG + '.last')
         with open(CONFIG, 'w') as f:
             yaml.safe_dump(self.settings, f)
 
@@ -193,6 +195,8 @@ class Status(Case):
 
 class Login(Case):
     def test_missing_values_are_those_of_the_desktop_app(self):
+        if os.path.exists(CONFIG + '.last'):   # a file that never had a login, not one that lost it
+            os.remove(CONFIG + '.last')
         with open(CONFIG, 'w') as f:
             f.write('start_url: http://a/\n')
         self.call('GET', '/api/status', auth=('admin', 'changeme'))
@@ -203,11 +207,21 @@ class Login(Case):
         self.call('GET', '/api/status', status=401, auth=('admin', 'changeme'))
 
     def test_a_damaged_file_does_not_quote_the_password(self):
+        if os.path.exists(CONFIG + '.last'):
+            os.remove(CONFIG + '.last')
         with open(CONFIG, 'w') as f:
             f.write('web_pass: "secret-word\n')
-        with self.assertLogs(webadmin.app.logger, 'ERROR'):
-            error = self.call('GET', '/api/status', status=500)['error']
-        self.assertEqual(error, 'The settings file of this device cannot be read')
+        with self.assertLogs('avakiosc', 'ERROR') as log:
+            self.call('GET', '/api/status', status=401, auth=('a', 'b'))
+        self.assertNotIn('secret-word', '\n'.join(log.output))
+
+    def test_a_damaged_file_is_replaced_by_the_last_good_one(self):
+        self.call('GET', '/api/status')
+        with open(CONFIG, 'w') as f:
+            f.write('web_pass: [')
+        with self.assertLogs('avakiosc', 'ERROR'):
+            self.call('GET', '/api/status')
+        self.assertEqual(self.saved(), self.settings)
 
     def test_errors_are_json(self):
         self.assertIn('error', self.call('GET', '/api/status', status=401, auth=('a', 'no')))
@@ -317,6 +331,23 @@ class Config(Case):
         self.post('/api/config', {'test_mode': False, 'start_url': 'http://e/', 'hardware_video': False})
         self.assertEqual(self.sent, [('test_mode', 0), ('reload_config',), ('home',)])
         self.assertIs(self.saved()['hardware_video'], False)
+
+    def test_the_black_page_stays_when_the_home_page_changes(self):
+        self.app('house')
+        self.config(start_url='http://a/', node_apps_enabled=True)
+        self.state_file({'url': 'about:blank', 'screen': 'black'})
+        self.addCleanup(self.state_file, None)
+        self.post('/api/config', {'start_url': 'http://b/'})
+        self.post('/api/apps/house/home')
+        self.assertNotIn(('home',), self.sent)
+        self.config(start_url='about:blank')   # looks like the black page, but it is the home page
+        self.sent.clear()
+        self.post('/api/config', {'start_url': 'http://c/'})
+        self.assertEqual(self.sent, [('reload_config',), ('home',)])
+        self.state_file({'url': None, 'screen': None})
+        self.sent.clear()
+        self.post('/api/config', {'start_url': 'http://d/'})
+        self.assertEqual(self.sent, [('reload_config',), ('home',)])
 
     def test_app_at_the_start(self):
         self.app('house', page='')
@@ -439,11 +470,11 @@ class Apps(Case):
                                         (b'data', 'b.tgz', None, None, False)])
 
     def test_upload_refused(self):
-        self.refused('/api/apps?filename=a&port=x', b'1', 'Port must be a number')
-        self.refused('/api/apps?filename=a', b'', 'No file uploaded')
-        self.refused('/api/apps', b'', 'No file uploaded')
+        self.refused('/api/apps?filename=a&port=x', b'1', 'The port must be a number')
+        self.refused('/api/apps?filename=a', b'', 'The file is empty')
+        self.refused('/api/apps', b'', 'The file is empty')
         self.config()
-        self.refused('/api/apps?filename=a', b'1', 'Node.js apps are disabled')
+        self.refused('/api/apps?filename=a', b'1', 'Apps are switched off')
         self.patch(webadmin, 'MAX_UPLOAD_BYTES', 10)
         self.refused('/api/apps?filename=a', bytes(11), status=413)
         self.assertEqual(self.uploads, [])
@@ -457,7 +488,7 @@ class Apps(Case):
             self.post(f'/api/apps/{path}', body)
         self.assertEqual(done, [('reinstall', 'x'), ('reinstall', 'x'), ('start', 'x'), ('set_autostart', 'x', False),
                                 ('install_runtime',), ('install_runtime',), ('apply_enabled', True), ('apply_enabled', True)])
-        self.assertEqual(self.post('/api/apps/x/dance', status=404), {'error': 'Unknown action: dance'})
+        self.assertEqual(self.post('/api/apps/x/dance', status=404), {'error': 'Not found'})
         self.post('/api/apps/x/start', '{', 400)
 
     def test_load_at_start_without_a_restart(self):

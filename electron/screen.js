@@ -7,7 +7,7 @@ const { PLAYER, isStream, hideLogin } = require('./streams')
 
 const MAX_TIMEOUT = 2 ** 31 - 1 // setTimeout fires at once if it is longer
 
-/** Nothing covers the page yet. The screensaver will */
+/** Nothing covers the page. The desktop app passes the screensaver */
 const NO_COVER = { isShown: () => false, lift: () => {} }
 
 /**
@@ -29,6 +29,7 @@ function createScreen ({ config, homeUrl, hasWindow, openWindow, renewWindow, sh
     // After "stop" the screen stays black, and in test mode the picture stays
     if (!hasWindow() || isTest || isStopped || !seconds) return
     timer = setTimeout(() => {
+      if (cover.isShown()) return // the screensaver stays until somebody is there
       // It connects again by itself, and would only be interrupted
       if (isStream(current) && current === homeUrl()) return scheduleReset()
       log('[reset] auto-reset to home')
@@ -65,6 +66,24 @@ function createScreen ({ config, homeUrl, hasWindow, openWindow, renewWindow, sh
     goto,
     showCurrent,
     scheduleReset,
+
+    /** Loads a page beneath the screensaver, which stays. */
+    below (address) {
+      const url = checkUrl(address)
+      isStopped = false
+      set(url, url === 'about:blank' ? 'black' : 'page')
+      clearTimeout(timer)
+      show(url)
+      log(`[nav] → ${hideLogin(url)}`)
+    },
+
+    /** A reload at a set time: a screensaver over the page stays. */
+    refresh () {
+      if (!hasWindow()) return
+      reload()
+      scheduleReset()
+      log('[nav] reload')
+    },
 
     /** At the start, and when somebody asks for the window again. */
     start () {

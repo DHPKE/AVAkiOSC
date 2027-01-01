@@ -258,21 +258,25 @@ class Reload(Base):
         self.assertGreater(avk.state['woken_at'], 0)
 
     def test_damaged_file_keeps_the_settings(self):
+        avk.reload_config()
         before = dict(avk.state['config'])
         with open(self.path, 'w') as f:
             f.write('a: [')
         avk.reload_config()
-        self.assertEqual(avk.state['config'], before)
-        self.assertFalse(os.path.exists(self.path + '.bad'))
+        self.assertEqual((avk.state['config'], self.saved()), (before, before))
+        with open(self.path + '.bad') as f:
+            self.assertEqual(f.read(), 'a: [')
 
     def test_damaged_file_at_the_start(self):
+        avk.read_yaml_config(self.path)
+        before = dict(avk.state['config'])
         for text in ('a: [', '', '- a\n- b\n'):
             with open(self.path, 'w') as f:
                 f.write(text)
             avk.read_yaml_config(self.path)
             with open(self.path + '.bad') as f:
                 self.assertEqual(f.read(), text)
-            self.assertEqual((avk.state['config'], self.saved()), (avk.DEFAULT_CONFIG, avk.DEFAULT_CONFIG))
+            self.assertEqual((avk.state['config'], self.saved()), (before, before))
 
     def test_file_that_is_not_there(self):
         os.remove(self.path)
@@ -338,6 +342,17 @@ class Apps(Base):
         self.assertEqual(self.follow(), [])
         self.started = 2
         self.assertEqual(self.follow(), ['http://localhost:3001/room?x=1'])
+        self.assertEqual(self.follow(), [])
+
+    def test_an_app_of_an_earlier_version_does_not_say_when_it_started(self):
+        self.started = None
+        avk.watch_app('http://localhost:3001/room?x=1')
+        self.assertEqual(self.follow(), [])
+        self.started = time.time() * 1000 + 1000   # started after the page was loaded
+        self.assertEqual(self.follow(), ['http://localhost:3001/room?x=1'])
+        self.started = None
+        avk.watch_app('http://localhost:3001/room?x=1')
+        self.started = time.time() * 1000 - 1000   # was running before: nothing to load
         self.assertEqual(self.follow(), [])
 
     def test_follows_a_new_port(self):

@@ -2,6 +2,8 @@
 
 OSC / UDP-controlled browser kiosk for **Linux**, **macOS** and **Windows**. Versions for Android and iOS are planned.
 
+There are two programs with one version number and one behaviour: the **desktop app** (Windows, macOS, Linux desktop) and the **Linux kiosk** (a device with Debian, Armbian or Raspberry Pi OS that only shows the page). This page describes both. What one of them cannot do is listed under [What a platform cannot do](#what-a-platform-cannot-do).
+
 A full-screen browser window is controlled remotely via OSC or plain UDP text messages — navigate to a URL, reload, clear cache, and more. Devices advertise themselves on the local network via **mDNS** so you never need to look up an IP address.
 
 AVAkiOSC also shows content without another web server or player:
@@ -17,16 +19,20 @@ AVAkiOSC also shows content without another web server or player:
 1. [Quick start (desktop)](#quick-start-desktop)
 2. [Escaping kiosk mode](#escaping-kiosk-mode)
 3. [Web admin panel](#web-admin-panel)
-4. [Streams](#streams)
-5. [Node.js apps and Node-RED flows](#nodejs-apps-and-node-red-flows)
-6. [Roomwire](#roomwire)
-7. [OSC command reference](#osc-command-reference)
-8. [UDP plaintext command reference](#udp-plaintext-command-reference)
-9. [Finding devices on the network (mDNS)](#finding-devices-on-the-network-mdns)
-10. [Configuration file](#configuration-file)
-11. [Building from source](#building-from-source)
-12. [Mobile (Android / iOS) - planned](#mobile-android--ios---planned---no-release-available)
-13. [Linux kiosk machine setup](#linux-kiosk-machine-setup)
+4. [How the kiosk behaves](#how-the-kiosk-behaves)
+5. [Streams](#streams)
+6. [Node.js apps and Node-RED flows](#nodejs-apps-and-node-red-flows)
+7. [Roomwire](#roomwire)
+8. [OSC command reference](#osc-command-reference)
+9. [UDP plaintext command reference](#udp-plaintext-command-reference)
+10. [HTTP API](#http-api)
+11. [Finding devices on the network (mDNS)](#finding-devices-on-the-network-mdns)
+12. [Configuration file](#configuration-file)
+13. [What a platform cannot do](#what-a-platform-cannot-do)
+14. [What is new in 0.3.0](#what-is-new-in-030)
+15. [Building from source](#building-from-source)
+16. [Mobile (Android / iOS) - planned](#mobile-android--ios---planned---no-release-available)
+17. [Linux kiosk machine setup](#linux-kiosk-machine-setup)
 
 ---
 
@@ -44,7 +50,9 @@ Go to [Releases](https://github.com/DHPKE/AVAkiOSC/releases) and download the fi
 | Linux (any distro) | `AVAkiOSC-*.AppImage` |
 | Windows | `AVAkiOSC-Setup-*.exe` |
 
-macOS 13 (Ventura) or newer is required.
+macOS 13 (Ventura) or newer is required. A macOS installer has to be built on a Mac, so a release may come without the `.dmg` files: then [build it yourself](#building-from-source).
+
+The files of a release are for the desktop app. The Linux kiosk is installed with a script: see [Linux kiosk machine setup](#linux-kiosk-machine-setup).
 
 ### Run in development mode (no kiosk)
 
@@ -73,9 +81,7 @@ Open a browser on **any other device** on the same network and go to:
 http://<hostname>.local:8080
 ```
 
-Log in with the credentials from your config (default: `admin` / `changeme`), then use the **Stop** button to navigate the kiosk to `about:blank`, or **Restart** to reload.
-
-To fully quit the app from the admin panel, use the OS-level approach below — there is no remote quit command by design (safety).
+Log in with the credentials from your config (default: `admin` / `changeme`). On the **Kiosk** page, **Black screen** hides the page, and **Restart…** on the **System** page starts AVAkiOSC anew. **Quit…** there ends the desktop app. The Linux kiosk always runs AVAkiOSC, so it has no Quit. Quitting needs the password of the web admin: OSC and UDP cannot do it.
 
 ### Keyboard shortcuts (when you have a keyboard attached)
 
@@ -83,10 +89,12 @@ To fully quit the app from the admin panel, use the OS-level approach below — 
 |---|---|---|
 | **All** | Exit dev mode (`--no-kiosk`) | `Alt+F4` / `Cmd+Q` |
 | **All** | Kiosk mode | The shortcuts to quit, close, reload or open DevTools do nothing. A closed window opens again. Copy and paste work |
-| **Windows** | Task Manager | `Ctrl+Shift+Esc`, then end the `avakiosc` process |
+| **Windows** | Task Manager | `Ctrl+Shift+Esc`, then end the whole task `AVAkiOSC` |
 | **macOS** | Force quit | `Cmd+Option+Esc`, select AVAkiOSC |
-| **Linux (X11)** | Kill window | `Ctrl+Alt+T` on another TTY, then `pkill avakiosc`. On a Raspberry Pi set up with `install-rpi4.sh`, first end the loop that starts it again: `pkill -f 'pgrep -x avakiosc'` |
-| **Linux (kiosk machine)** | Switch TTY | `Ctrl+Alt+F2`, log in, then `sudo systemctl stop avakiosc` |
+| **Linux desktop** | End the program | From another text console (`Ctrl+Alt+F3`) or over SSH: `pkill avakiosc`. On a Raspberry Pi set up with `install-rpi4.sh`, first end the loop that starts it again: `pkill -f 'pgrep -x avakiosc'` |
+| **Linux kiosk** | Stop the service | The kiosk has no other text console: log in over SSH, see below |
+
+The watchdog of the desktop app starts a program again that was ended this way (see [Watchdog](#watchdog-crashes-and-memory)). **Quit** in the web admin ends it for good.
 
 ### Via SSH (headless / kiosk machine)
 
@@ -97,16 +105,16 @@ sudo systemctl stop avakiosc
 
 ### Via OSC or UDP (from a controller)
 
-Send the `stop` command — this navigates the kiosk to a blank page but keeps the app running (ready to receive a `start` or `goto` command):
+Send the `stop` command: the screen turns black and stays black, while AVAkiOSC and its browser keep running. `home`, `goto` or `start` show a page again.
 
 ```
 OSC:  /stop
 UDP:  stop
 ```
 
-### Disable kiosk mode permanently
+### Disable kiosk mode permanently (desktop app)
 
-Set `kiosk: false` in your config file (see [Configuration](#configuration-file)) and restart the app. The window will be a normal resizable frame with a title bar — press `F12` to open DevTools.
+Set `kiosk: false` in your config file (see [Configuration](#configuration-file)) and restart the app. The window will be a normal resizable frame with a title bar — press `F12` to open DevTools. The Linux kiosk has no such mode.
 
 ---
 
@@ -121,27 +129,67 @@ Protected by HTTP Basic Auth — default credentials: `admin` / `changeme`.
 
 ### What you can do from the admin panel
 
+The panel is the same on every platform. A switch or button that this device does not have is shown switched off, with the reason next to it.
+
 | Page | What it is for |
 |---|---|
-| **Kiosk** | What is on screen now, open another page or stream, reload, start page, black screen |
+| **Kiosk** | What is on screen now, open another page or stream, reload, start page, black screen, clear browser data |
 | **Apps** | Upload Node.js apps and Node-RED flows, show them on the kiosk, see their log and data |
 | **Roomwire** | Import projects of Roomwire Studio, connect them to the Q-SYS Core, show a room on the kiosk or load it at every start |
 | **Startup** | What loads at the start (a website, a stream or an app), and when the kiosk returns to it |
 | **Schedule** | Times at which the page is loaded again, time server |
-| **Display and input** | Mouse pointer, touch, keyboard, test picture. On the Linux kiosk also the screensaver: a clock with your own logo and full-screen backgrounds |
-| **Network** | Name and addresses to copy, IP settings (Linux; the desktop app needs NetworkManager for them) |
-| **System** | Device name, watchdog, always on top, restart. In the desktop app also start with the computer and quit |
+| **Display and input** | Screen rotation, mouse pointer, touch, keyboard, on-screen keyboard, test picture, and the [screensaver](#screensaver) with its pictures |
+| **Network** | Name and addresses to copy, [IP settings](#ip-settings) |
+| **System** | Device name, watchdog, start with the computer, always on top, restart, quit, and the version of AVAkiOSC |
 | **Commands** | All OSC, UDP and HTTP commands with your own values, ready to copy into a control system |
 
-### Watchdog
+Saved settings work at once, without a restart of AVAkiOSC or the browser. The page on the screen only changes when the start page changed.
 
-The desktop app starts a small second process, which starts AVAkiOSC again when it crashes, or when it does not respond for two minutes. If it keeps crashing, the pause before the next start grows up to a minute. To end AVAkiOSC, use **Quit** on the **System** page: a program that is ended in the task manager comes back. Switch the watchdog off there, or with `watchdog: false` in the configuration. It does not run with `--no-kiosk`. On the Debian kiosk, systemd does the same, and a page that crashes, or hangs for more than a minute, is loaded in a new browser.
+---
 
-The desktop app also looks after what it shows: a page that crashes, or does not respond for two minutes, is loaded again. After a crash of the graphics process, such as during the update of a driver, the page is loaded again too, and after several of them AVAkiOSC starts again. When the cache on the disk is larger than 500 MB, it is emptied. What websites store themselves, such as offline data, is not: **Clear browser data** deletes it, and logins too. The Debian kiosk with Chromium does the same: after a crash of the graphics process it starts the browser again, at most once an hour, and otherwise only loads the page again.
+## How the kiosk behaves
 
-Some pages need more and more memory over the weeks. When AVAkiOSC with its pages uses more than half of the memory (4 GB at most) and has run for a day, the desktop app starts again. The Debian kiosk starts the browser again when less than 7 % of the memory is free, at most every 6 hours.
+### Pages
 
-A page that cannot be loaded, or that never answers, is tried again until it is there. When two devices take a Roomwire room from each other again and again, the **Roomwire** page says so: each room can only be shown by one device.
+- **Waiting:** while a server or an app is not ready, the screen shows a spinner and the reason, and the page appears as soon as it answers.
+- **Errors:** a page that answers with error 404 or 5xx, or that is still loading after two minutes, is tried again, with growing pauses.
+- **New windows:** `window.open` and links with `target=_blank` load their `http` or `https` address in the kiosk window. Nothing else opens.
+- **Message boxes** are answered at once: `alert` is closed, `confirm` and `prompt` are cancelled, and leaving a page is allowed. `suppress_dialogs: false` in the configuration brings the boxes back.
+- **Permissions:** camera, microphone, location and notifications are refused. In kiosk mode, downloads, printing and file dialogs do not open. The desktop app can allow some of it for pages that need it: `allowed_permissions: [media]` is camera and microphone. On the Linux kiosk this is a [policy file of the browser](INSTALL.md#only-the-page-on-the-screen).
+- **Return:** after `reset_time` seconds without a command, the start page (or start app) is loaded again. A stream that is the start page is not interrupted.
+
+### Stop, restart, reload, clear
+
+| Command | What happens |
+|---|---|
+| `stop` | Black screen. The browser keeps running. No return to the start page and no screensaver until a command shows a page |
+| `restart` | The browser (desktop app: the window) starts anew with the address, or the start page |
+| `reload` | Loads the page again. Opens the browser if it is closed |
+| `clear` | Deletes cache, cookies and everything that websites have stored, logins too. The page stays |
+
+### Screensaver
+
+A moving clock that appears after `screensaver_timeout` seconds without input (120, at least 10), with the start page loaded beneath. Any touch, click or key ends it and does nothing on the page, and so does a command that shows a page. It does not appear over a stream, on the test picture or on the black screen. Upload a logo of your own, or show none, and add full-screen backgrounds, which take turns every `screensaver_interval` seconds (60, at least 5).
+
+It is **on** on the Linux kiosk and **off** in the desktop app until you switch it on, on the **Display and input** page.
+
+### Mouse pointer, touch, keyboard
+
+**Hide the mouse pointer** hides it everywhere on the page, also while it loads. Without the switch, the Linux kiosk with Chromium on X11 hides a pointer that does not move; elsewhere it stays as the system shows it. **Block touch** and **Block the keyboard** keep the page from reacting. All three are also OSC and UDP commands.
+
+### IP settings
+
+Under **Network**: DHCP, or an address, gateway and DNS servers of your own (IPv4). On the Linux kiosk, and in the desktop app on a Linux computer with NetworkManager, new settings are only **tried** for 3 minutes. The page moves to the new address; log in there and press **Keep**. With **Undo**, or without **Keep**, the old settings come back, also when AVAkiOSC or the computer starts again before that. Windows and macOS: change the address in the settings of the computer. Linux desktop: [what it needs](INSTALL.md#ip-settings-on-the-linux-desktop).
+
+### Watchdog, crashes and memory
+
+A program, browser or page that **crashes** is always started or loaded again. One that **hangs** for two minutes is too, while the watchdog is on (**System** page, or `watchdog: false`). In the desktop app a small second process does this; if AVAkiOSC keeps crashing, the pause before the next start grows up to a minute. A program that is ended in the task manager comes back, so end it with **Quit** on the **System** page. It does not run with `--no-kiosk`. On the Linux kiosk, systemd does the same.
+
+After a crash of the graphics process, such as during the update of a driver, the desktop app loads the page again, and starts again after several of them. The Linux kiosk with Chromium starts the browser again, at most once an hour, and otherwise only loads the page again.
+
+Some pages need more and more memory over the weeks. When AVAkiOSC with its pages uses more than half of the memory (4 GB at most) and has run for a day, the desktop app starts again. The Linux kiosk starts the browser again when less than 7 % of the memory is free, at most every 6 hours. The desktop app also empties a cache on the disk that is larger than 500 MB.
+
+When two devices take a Roomwire room from each other again and again, the **Roomwire** page says so: each room can only be shown by one device.
 
 ---
 
@@ -160,7 +208,7 @@ WebRTC has the shorter delay. HLS is some seconds behind, and also plays recordi
 - **Login:** `http://user:password@10.0.0.5/hall/whep`. Characters such as `@`, `:` and `#` have to be encoded: `%40`, `%3A`, `%23`.
 - **Without sound:** add `#muted`. **Fill the screen**, and cut off what does not fit: add `#cover`. Both: `#muted&cover`.
 - **Interruptions:** AVAkiOSC connects again until the stream is back, also when the picture stands still without an error. After some seconds the screen says what is wrong.
-- A stream that is the start page is not interrupted by the return to the start page, and the Linux kiosk shows no screensaver over a stream.
+- A stream that is the start page is not interrupted by the return to the start page, and no screensaver covers a stream.
 - **Formats:** H.264 plays everywhere. H.265 depends on the computer and does not play in the Chromium of Debian. The sound of HLS can be AAC or Opus. Browsers have no AAC in WebRTC: such a stream needs Opus, or has no sound.
 - Browsers cannot play RTSP, SRT, RTMP or multicast. A server such as [MediaMTX](https://github.com/bluenviron/mediamtx) turns them into HLS and WebRTC.
 - **Linux kiosk:** with the WPE browser, which the installer chooses for weak hardware, only HLS plays, and without sound. The server of the stream has to allow other websites (CORS), as most streaming servers do. The desktop app has neither limit.
@@ -171,13 +219,13 @@ WebRTC has the shorter delay. HLS is some seconds behind, and also plays recordi
 
 ## Node.js apps and Node-RED flows
 
-AVAkiOSC runs your own apps on the kiosk and shows their pages, on macOS, Windows and Linux. It takes the same projects as [BrightSign Pack](https://github.com/DHPKE/BrightsignApp), and its packages and backups too. The installers include Node.js 24, so nothing else has to be installed.
+AVAkiOSC runs your own apps on the kiosk and shows their pages, on macOS, Windows and Linux. It takes the same projects as [BrightSign Pack](https://github.com/DHPKE/BrightsignApp), and its packages and backups too. The desktop app includes Node.js 24, and the setup script of the Linux kiosk installs it.
 
 1. Open the web admin panel and switch on **Run apps** on the **Apps** page. It is off at first.
 2. Choose a file or a folder, or paste flows from the clipboard, and press **Upload**.
 3. Press **Show on kiosk** to show it now. **Load at start** is green while the app starts with AVAkiOSC and loads first. Press it again to switch that off: the app no longer starts by itself, and the website loads at the next start. The same choice is on the **Startup** page: **Load at start: Website / App**.
 
-An app that only has to run in the background starts by itself while **Start with AVAkiOSC** is on (**Autostart** on the Linux kiosk).
+An app that only has to run in the background starts by itself while **Start with AVAkiOSC** is on.
 
 | Upload | What happens |
 |---|---|
@@ -194,13 +242,13 @@ FYI:
 - **Folders:** the browser packs a folder before it uploads it. It leaves out `.git`, and `node_modules` of projects, so npm installs the modules again. For a kiosk without internet, upload a `.zip` or `.tgz` with `node_modules` instead.
 - **Port:** the app gets a free one as `PORT`, a package keeps its own if it is free. If an app ignores `PORT`, AVAkiOSC finds out where it listens.
 - **Page:** a Node-RED dashboard is found automatically. Enter another page under **Data**. While the app starts, the kiosk says so, and loads the page as soon as it is there.
-- **Updates:** upload an app with the same name. The old version runs until the new one is installed, and stays if that fails. Files that the app wrote into its own folder are lost.
-- **Crashes:** an app that ends is started again, after a longer pause each time (up to a minute). One that does not respond for two minutes too, unless it needs a start script.
+- **Updates:** upload an app with the same name. The old version runs until the new one is installed, and is then running or stopped as before. If the update fails, the old version stays, and the app says why. Files that the app wrote into its own folder are lost. **Reinstall** runs the installation again and keeps those files; without internet the installed version stays. The Linux kiosk needs free space for both versions while it updates.
+- **Crashes:** an app that ends is started again, after a pause that grows from 2 seconds to a minute. After three crashes in a row it shows as failed, and is still tried again. One that does not respond for two minutes is started again too, unless it needs a start script.
 - **Data:** shows every variable that the app describes or uses (`process.env.NAME`, `env.get('NAME')` in function nodes, `${NAME}` in the fields of other nodes, `.env`). The inputs and outputs work as in [App data of BrightSign Pack](https://github.com/DHPKE/BrightsignApp/blob/main/docs/app-data.md): `brightsign` in `package.json`, empty variables in flow tabs, `process.on('brightsign-inputs')`, `process.emit('brightsign-output')` and `setOutput` in function nodes. You can add any other environment variable. They are stored as plain text.
 - **Differences to a player:** modules with compiled code work here. What needs a BrightSign player, such as `@brightsign/...` modules, does not.
 - **Security:** apps can do everything that AVAkiOSC may do on the computer, and whoever has the password of the web admin panel can upload them. Change the default password first.
 
-Apps are stored in the folder `apps` of [userData](#where-is-userdata).
+Apps are stored in the folder `apps` of [userData](#where-is-userdata), on the Linux kiosk in `/opt/avakiosc/apps`.
 
 ---
 
@@ -213,9 +261,9 @@ AVAkiOSC runs projects of Roomwire Studio, the tool for user interfaces of rooms
 1. In Roomwire Studio, download the package for the web server.
 2. Open the **Roomwire** page of the web admin and import the `.zip` as it is. On a Linux kiosk without Node.js, the page first offers to download it.
 3. Under **Connection**, enter the IP address of the Core and save. The page then shows whether the Core and every room are connected.
-4. Press **Show on kiosk** or **Load at start** next to a room. **Load at start** is green while it is on, and pressing it again switches it off. For panels that open the rooms from this kiosk while it shows something else, switch on **Start with AVAkiOSC** (**Autostart** on the Linux kiosk).
+4. Press **Show on kiosk** or **Load at start** next to a room. **Load at start** is green while it is on, and pressing it again switches it off. For panels that open the rooms from this kiosk while it shows something else, switch on **Start with AVAkiOSC**.
 
-**Stop** ends a project until the next start of the device. To keep it off, also switch off **Autostart** (desktop app: **Start with AVAkiOSC**) in its row.
+**Stop** ends a project until the next start of the device. To keep it off, also switch off **Start with AVAkiOSC** in its row.
 
 ### Connection
 
@@ -253,23 +301,25 @@ Default port: **9000 UDP**
 
 | Address | Arguments | Action |
 |---|---|---|
-| `/goto` | `string url` | Navigate to URL, or play a [stream](#streams) |
-| `/start` | *(optional)* `string url` | Navigate to URL (or home if no arg) |
-| `/home` | — | Navigate to home URL |
-| `/stop` | — | Navigate to `about:blank` |
+| `/goto` | *(optional)* `string url` | Show the address, or play a [stream](#streams). Without one: the start page |
+| `/start` | *(optional)* `string url` | The same as `/goto` |
+| `/home` | — | Show the start page |
+| `/stop` | — | Black screen |
 | `/app` | `string name` | Show an uploaded app |
-| `/reload` | — | Reload current page |
-| `/restart` | *(optional)* `string url` | Navigate to URL (or home) |
-| `/clear` | — | Clear browser cache and storage |
-| `/set_reset_time` | `int seconds` | Set auto-reset timer (0 = disabled) |
-| `/status` | — | Log current status to console |
-| `/test_mode` | `int` 1 or 0 | Test picture with the name and IP addresses |
-| `/hide_cursor`, `/disable_touch`, `/disable_keyboard` | `int` 1 or 0 | Hide the mouse pointer, block touch or the keyboard |
-| `/always_on_top` | `int` 1 or 0 | Bring the page back in front when another window opens |
-| `/hardware_video` | `int` 1 or 0 | Linux kiosk with Chromium on an ASUS Tinker Board: decode videos in the hardware. Starts the browser again |
-| `/launch_at_login` | `int` 1 or 0 | Start with the computer (desktop app only: the Debian kiosk always does) |
-| `/restart_app` | — | Restart AVAkiOSC |
+| `/reload` | — | Load the page again |
+| `/restart` | *(optional)* `string url` | Start the browser anew with the address, or the start page |
+| `/clear` | — | Delete cache, cookies and everything that websites have stored |
+| `/set_reset_time` | `int seconds` | Return to the start page after this time (0 = never). Whole numbers only |
+| `/status` | — | Write the status into the log |
+| `/test_mode` | `1` or `0` | Test picture with the name, the IP addresses and the version |
+| `/hide_cursor`, `/disable_touch`, `/disable_keyboard` | `1` or `0` | Hide the mouse pointer, block touch or the keyboard |
+| `/always_on_top` | `1` or `0` | Bring the page back in front when another window opens |
+| `/hardware_video` | `1` or `0` | Linux kiosk with Chromium on an ASUS Tinker Board: decode videos in the hardware. Starts the browser again |
+| `/launch_at_login` | `1` or `0` | Start with the computer. The Linux kiosk always does |
+| `/restart_app` | — | Restart AVAkiOSC, and the apps that start with it |
 | `/sync_ntp` | — | Set the clock from the time server |
+
+A switch without a value means **on**. `0`, `false`, `off` and `no` switch off. Arguments that a command does not need are ignored. Commands and values that cannot be used are written into the log. The watchdog and quitting need the password of the web admin, so OSC and UDP do not have them.
 
 The **Commands** page of the web admin panel lists them ready to copy.
 
@@ -279,7 +329,7 @@ The **Commands** page of the web admin panel lists them ready to copy.
 
 **URLs** can start with `http://`, `https://` or `file://`. Without one of these, `http://` is added, so `example.com` and `localhost:3000` work. [Streams](#streams) can also start with `hls://`, `hlss://`, `whep://` or `wheps://`. Everything else except `about:blank` is refused. This also applies to UDP, the web admin panel and `start_url`.
 
-OSC itself has no signature or password: `allowed_ips` in the [configuration](#configuration-file) is what protects it.
+OSC itself has no signature or password: `allowed_ips` in the [configuration](#configuration-file) is what protects it. Commands from the device itself are always accepted.
 
 ---
 
@@ -297,7 +347,10 @@ home
 stop
 clear
 set_reset_time 300
+hide_cursor 1
 ```
+
+The commands, their values and the rules for addresses are those of [OSC](#osc-command-reference).
 
 Useful for simple integrations (shell scripts, lighting consoles, custom hardware):
 
@@ -318,6 +371,66 @@ reload <hex_hmac_of_"reload">
 cmd="goto https://example.com"
 echo "$cmd $(printf %s "$cmd" | openssl dgst -sha256 -hmac "$SECRET" | sed 's/.* //')" | nc -u <hostname>.local 9100
 ```
+
+---
+
+## HTTP API
+
+Control systems can also use the web admin: same port, HTTP Basic Auth with its user and password.
+
+| Request | What it does |
+|---|---|
+| `POST /api/command` with `{"cmd": "goto", "params": {"url": "https://example.com"}}` | Any command of the OSC table, without the `/`. Parameters: `url`, `name` (for `app`), `seconds` (for `set_reset_time`), `value` (for switches). Also `watchdog`, and `quit_app` in the desktop app. `sync_ntp` answers with the real result |
+| `GET /api/status` | What the device does now, see [below](#status) |
+| `GET /api/config` | All settings with the values in use, without password and HMAC secret |
+| `POST /api/config` | Changes settings: `start_mode`, `start_url`, `start_app`, `start_page`, `reset_time`, `mdns_name`, `hide_cursor`, `disable_touch`, `disable_keyboard`, `test_mode`, `always_on_top`, `launch_at_login`, `watchdog`, `screensaver_enabled`, `screensaver_timeout`, `screensaver_interval`, `ntp_server`, `reload_schedules`, `hardware_video`, in the desktop app also `kiosk`. One wrong value and nothing is saved |
+
+The other requests of the web admin page:
+
+| Request | What it does |
+|---|---|
+| `POST /api/input` with `{"disable_touch": true}` | `hide_cursor`, `disable_touch`, `disable_keyboard`: `true` or `false` |
+| `GET`, `POST /api/screen` | Screen rotation: `{"rotation": "normal"}`, `left`, `right` or `inverted` (Linux kiosk) |
+| `GET`, `POST /api/keyboard` | On-screen keyboard: `{"enabled": true}` (Linux kiosk) |
+| `GET /api/network` | The network interfaces, and the settings that are being tried (`trial`) |
+| `POST /api/network` | Tries settings: `{"device": "eth0", "mode": "manual", "address": "192.168.1.50", "prefix": 24, "gateway": "192.168.1.1", "dns": "192.168.1.1"}`, or `"mode": "auto"` |
+| `POST /api/network/keep`, `/undo` | Keeps the tried settings, or goes back |
+| `GET /api/screensaver` | Which logo, and the names of the backgrounds |
+| `GET`, `POST /api/screensaver/logo` | The own logo. Send the picture as the body (PNG, JPEG or WebP) |
+| `POST /api/screensaver/logo/standard`, `/none` | The usual logo, or none |
+| `POST /api/screensaver/backgrounds` | Adds a background: the picture as the body |
+| `GET`, `DELETE /api/screensaver/backgrounds/<name>` | Shows or removes one |
+| `GET /api/apps` | The apps and their state |
+| `POST /api/apps?filename=…&name=…&port=…` | Uploads an app: the file as the body. `kind=roomwire` for a project of Roomwire Studio |
+| `POST /api/apps/<name>/<action>` | `start`, `stop`, `restart`, `reinstall` (or `retry`), `show`, `home`, `autostart`, `page`, `inputs` |
+| `GET /api/apps/<name>/data`, `/log` | Inputs and outputs, and the log |
+| `DELETE /api/apps/<name>` | Deletes the app |
+| `POST /api/apps/-/enabled` with `{"enabled": true}`, `/-/runtime` | Switches apps on, installs Node.js. Also as `/api/apps/enabled` and `/runtime` |
+
+To change anything under `/api/apps`, send the header `X-AVAkiOSC: 1` too: the desktop app requires it. Requests from another website are refused.
+
+```bash
+curl -u admin:changeme -H 'Content-Type: application/json' -d '{"cmd": "home"}' http://<hostname>.local:8080/api/command
+```
+
+An error answers with a status of 400 or higher and `{"error": "a sentence that says why"}`.
+
+### Status
+
+`GET /api/status` has the same keys on every platform:
+
+| Keys | Meaning |
+|---|---|
+| `version`, `platform`, `browser` | Version of AVAkiOSC; `windows`, `mac`, `linux` or `kiosk`; such as `Chromium 148` |
+| `active`, `url`, `screen`, `home` | Whether the browser is open, the address on the screen, `page`, `black`, `test` or `screensaver`, and the start page |
+| `start_mode`, `start_url`, `start_app`, `reset_time` (`reset_interval`) | What loads at the start, and the return to it |
+| `mdns_name`, `mdns`, `hostname`, `ip_addresses` | Device name, whether it is announced, host name, IPv4 addresses |
+| `osc_port`, `udp_text_port`, `web_port`, `needs_signature` | Ports, and whether UDP text needs a signature |
+| `hide_cursor`, `disable_touch`, `disable_keyboard`, `test_mode`, `always_on_top`, `launch_at_login`, `watchdog`, `hardware_video`, `hardware_video_active` | The switches, and whether videos are decoded in the hardware |
+| `crashes` (`restarts`) | How often it had to be started again |
+| `ntp_server`, `clock_synchronized`, `reload_schedules` | Time server, whether the clock is set (`null`: unknown), reload times |
+| `screensaver_enabled`, `screensaver_timeout`, `screensaver_interval`, `node_apps_enabled` | Screensaver and apps |
+| `features` | What this device can do: `true`, or a sentence that says why not |
 
 ---
 
@@ -347,13 +460,15 @@ avahi-browse _osc._udp             # Linux
 
 ## Configuration file
 
-AVAkiOSC looks for a config file in this order:
+The desktop app looks for a config file in this order:
 
 1. Path in the `AVAKIOSC_CONFIG` environment variable
 2. `<userData>/config.yaml` (writable app data folder)
 3. `/etc/avakiosc/config.yaml` (Linux system-wide)
 
 If none is found, built-in defaults are used. A file that is damaged is kept as `config.yaml.bad`, and the next one is used.
+
+The Linux kiosk has one file, `/etc/avakiosc/config.yaml`, and keeps a copy of the last good one as `config.yaml.last`. A damaged file is kept as `config.yaml.bad` and replaced by that copy. Without a copy, what can still be read is kept; if the password of the web admin is lost with the file, a random one is written into the new file.
 
 ### Full config reference
 
@@ -363,15 +478,11 @@ start_mode: website
 start_url: "https://example.com"
 start_app: ""            # name of an uploaded app
 
-# Enable full-screen kiosk mode (false = windowed, useful for development)
-kiosk: true
-
-# Automatically load the website or app again after this many seconds of inactivity (0 = disabled)
+# Automatically load the website or app again after this many seconds without a command (0 = disabled)
 reset_time: 3600
 
-# mDNS device name — shown in OSC browser and web admin
-# Default: machine hostname
-mdns_name: "my-kiosk"
+# mDNS device name — shown in OSC browser and web admin. Empty: the host name
+mdns_name: ""
 
 # OSC UDP listener
 osc_bind: "0.0.0.0"
@@ -387,8 +498,8 @@ web_port: 8080
 web_user: "admin"
 web_pass: "changeme"  # CHANGE THIS
 
-# Optional: restrict OSC/UDP control to specific IP addresses
-# Leave empty ([]) to allow all
+# Restrict OSC/UDP control to these addresses: a list, or one text with commas or spaces
+# Leave empty ([]) to allow all. This computer is always allowed
 allowed_ips: []
 #  - "192.168.1.50"
 #  - "10.0.0.1"
@@ -397,14 +508,34 @@ allowed_ips: []
 # Leave empty to disable
 hmac_secret: ""
 
-# Start kiosk browser on launch
+# Start kiosk browser on launch (desktop app; false: a command opens it)
 autostart: true
 
-# Start AVAkiOSC again when it crashes or hangs (desktop app)
-watchdog: true
+hide_cursor: false
+disable_touch: false
+disable_keyboard: false
+test_mode: false
+always_on_top: false
+watchdog: true           # start again what hangs
+suppress_dialogs: true   # answer message boxes of pages at once
+
+# Desktop app: start with the computer, and what pages may use, such as ["media"] for camera and microphone
+launch_at_login: false
+allowed_permissions: []
+
+# Missing: on on the Linux kiosk, off in the desktop app
+screensaver_enabled: false
+screensaver_timeout: 120
+screensaver_interval: 60
+
+ntp_server: ""           # time server; empty: those of the system
+reload_schedules: []     # times to load the page again, best set on the Schedule page
 
 # Run uploaded Node.js apps and Node-RED flows
 node_apps_enabled: false
+
+# Desktop app: full-screen kiosk mode (false = windowed, for development)
+kiosk: true
 ```
 
 ### Where is userData?
@@ -414,6 +545,64 @@ node_apps_enabled: false
 | macOS | `~/Library/Application Support/avakiosc/` |
 | Windows | `%APPDATA%\avakiosc\` |
 | Linux | `~/.config/avakiosc/` |
+
+---
+
+## What a platform cannot do
+
+| Not there | Where | Reason, as the web admin gives it |
+|---|---|---|
+| Start with the computer can be switched off | Linux kiosk | This device always starts AVAkiOSC |
+| Quit | Linux kiosk | This device always runs AVAkiOSC |
+| Screen rotation | Desktop app | Turn the screen in the display settings of this computer |
+| On-screen keyboard of AVAkiOSC | Desktop app | Use the on-screen keyboard of this computer |
+| On-screen keyboard | Linux kiosk with Chromium on X11, installed without a touchscreen | Not installed, because no touchscreen was connected |
+| On-screen keyboard | Linux kiosk with Cage or WPE | Not available with the browser of this device |
+| Always on top | Linux kiosk with Cage or WPE | There are no other windows on this device |
+| Hide the mouse pointer | Linux kiosk with WPE | Not available with the browser of this device |
+| Block touch, block the keyboard | Linux kiosk with an old system (the kernel has no `inhibited` switch) | The system of this device is too old for this |
+| IP settings | Windows, macOS | Change the IP address in the settings of this computer |
+| IP settings | Linux desktop without NetworkManager | Needs NetworkManager |
+| Switch for decoding videos in the hardware | Everything except the Linux kiosk with Chromium on X11 on an ASUS Tinker Board | The browser decides this by itself here |
+| Install Node.js | Desktop app | Included in AVAkiOSC |
+
+Also:
+
+- **WPE** (the browser of weak hardware) cannot be looked into as Chromium can: errors 404 and 5xx of another computer, later errors and the two-minute limit of a load go unnoticed, and message boxes and new windows are left to the browser. It plays only HLS, without sound.
+- **Windows** can only set the clock from the time server that is set in Windows. With another one, **Sync now** says so.
+
+---
+
+## What is new in 0.3.0
+
+Version 0.3.0 makes the desktop app and the Linux kiosk behave the same. What you may notice after an update:
+
+**Commands**
+- A switch without a value now switches **on** (before: off).
+- `stop` is a black screen that stays. It no longer returns to the start page by itself, and the Linux kiosk no longer closes its browser for it.
+- `restart` starts the browser (desktop app: the window) anew.
+- `goto` without an address goes to the start page. `set_reset_time` takes only whole numbers of seconds.
+- Addresses are checked and completed on every platform: `example.com` works, `javascript:` or `rtsp:` are refused.
+- `clear` now also deletes logins and everything that websites have stored.
+- `allowed_ips` is matched exactly, and programs on the device itself are always allowed.
+- Over HTTP, unknown commands, unknown or wrong settings and apps without a page are refused with a reason.
+
+**On the screen**
+- A waiting page with the reason instead of an empty or black screen. Pages that answer 404 are tried again.
+- New windows and `target=_blank` links open in the kiosk window.
+- Message boxes are answered at once, and pages are refused camera, microphone and location unless you [allow it](#pages).
+- A crashed page always comes back, also with the watchdog off. A hang is ended after two minutes.
+- The test picture shows the version, and "No network" when there is none.
+
+**Web admin**
+- One page for all platforms. Saving no longer restarts the Linux kiosk.
+- The desktop app has the screensaver (off until you switch it on) and, on Linux with NetworkManager, the IP settings with **Keep** and **Undo**.
+
+**Apps**
+- The old version keeps running while an update installs. A crashing app is started again after 2 seconds, then after longer pauses.
+- The Linux kiosk needs free space for two versions of an app while it updates.
+
+**Linux kiosk:** the settings of a damaged `config.yaml` are taken from a copy. How to update: [INSTALL.md](INSTALL.md#updating-the-linux-kiosk).
 
 ---
 
@@ -439,8 +628,10 @@ npm test
 npm run build:mac      # → dist/*.dmg
 npm run build:linux    # → dist/*.deb + *.AppImage
 npm run build:win      # → dist/*-Setup.exe
-npm run build:all      # all three
+npm run build:all      # all three (on a Mac only)
 ```
+
+The macOS installers can only be built on a Mac.
 
 ---
 
@@ -484,7 +675,7 @@ Same as desktop — all commands listed in the [OSC reference](#osc-command-refe
 
 ## Linux kiosk machine setup
 
-For a dedicated Debian/Ubuntu kiosk machine that boots straight into the browser, use the legacy installer script (installs Chromium + Python-based service). All installer scripts, systemd units, and a sample config now live in [`Debian-installer/`](Debian-installer/) — see [INSTALL.md](INSTALL.md) for full instructions.
+For a dedicated Debian/Ubuntu kiosk machine that boots straight into the browser, use the setup script (it installs Chromium and the Python service). Installer scripts, systemd units and a sample config live in [`Debian-installer/`](Debian-installer/) — see [INSTALL.md](INSTALL.md) for full instructions.
 
 ```bash
 sudo bash Debian-installer/setup-avakiosc.sh
@@ -492,11 +683,4 @@ sudo bash Debian-installer/setup-avakiosc.sh
 
 The Debian kiosk can also host **Node.js apps and Node-RED flows** and show them in the kiosk browser: upload them on the *Apps* page of the WebAdmin, and AVAkiOSC installs and runs them. Node.js and npm are installed by the setup script. See [INSTALL.md › Node.js apps](INSTALL.md#nodejs-apps).
 
-For the new Electron-based service on Linux, install the `.deb` from Releases and enable it as a systemd service:
-
-```bash
-sudo dpkg -i avakiosc_*.deb
-sudo systemctl enable --now avakiosc
-```
-
-The service runs as the current user's desktop session. For a true headless kiosk, configure autologin and add `avakiosc` to the autostart of your window manager.
+On a Linux computer with a desktop, install the `.deb` from Releases instead: see [INSTALL.md](INSTALL.md#1-macos--windows--ubuntu-desktop-electron-app) for how to start it at the login.

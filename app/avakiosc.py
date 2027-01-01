@@ -84,49 +84,17 @@ state = {
 }
 
 
-DEFAULT_CONFIG = {
-    'start_url': 'https://example.com', 'debug_port': 9222, 'autostart': True,
-    'osc_bind': '0.0.0.0', 'osc_port': 9000, 'udp_text_bind': '0.0.0.0',
-    'udp_text_port': 9100, 'reset_time': 3600, 'hmac_secret': '', 'allowed_ips': [],
-    'chrome_cmd_template': "chromium --no-first-run --disable-infobars --kiosk --start-maximized --remote-debugging-port={debug} '{url}'",
-    'screensaver_enabled': True, 'screensaver_timeout': 120, 'screensaver_interval': 60,
-    'hide_cursor': False, 'disable_touch': False, 'disable_keyboard': False, 'suppress_dialogs': True,
-    'test_mode': False, 'reload_schedules': [], 'ntp_server': '', 'always_on_top': False, 'watchdog': True,
-    'hardware_video': True
-}
-
-
-def load_config(path):
-    """The settings of the file. None if it cannot be read; OSError and ValueError tell which of the two."""
-    with open(path, encoding='utf-8') as f:
-        config = yaml.safe_load(f)
-    if not isinstance(config, dict):
-        raise ValueError('empty or not a list of settings')
-    return config
+DEFAULT_CONFIG = nodeapps.DEFAULT_CONFIG
 
 
 def read_yaml_config(path):
-    """Read configuration from YAML file. A damaged one is kept as config.yaml.bad, as the desktop app does."""
+    """Read configuration from YAML file. A damaged one is repaired, see nodeapps.load_config."""
     try:
-        state['config'] = load_config(path)
+        state['config'] = nodeapps.load_config(path)
         logger.info(f"Loaded config: {path}")
-        return
     except OSError as e:
         logger.warning(f"Using defaults, {path}: {e}")
-    except (ValueError, yaml.YAMLError) as e:
-        logger.warning(f"Using defaults, {path} is damaged: {e}")
-        keep_damaged(path)
-    state['config'] = dict(DEFAULT_CONFIG)
-
-
-def keep_damaged(path):
-    """The next save must not overwrite a file that somebody may want to repair. The WebAdmin needs a file."""
-    try:
-        os.replace(path, f'{path}.bad')
-        logger.warning(f"The damaged file is kept as {path}.bad")
-        nodeapps.write_config(path, DEFAULT_CONFIG)
-    except OSError as e:
-        logger.error(f"{path}: {e}")
+        state['config'] = dict(DEFAULT_CONFIG)
 
 
 def config_path():
@@ -1039,7 +1007,7 @@ def watch_app(url):
         started = nodeapps.started_at(name)
     except (nodeapps.AppError, OSError, ValueError):
         port, started = urlsplit(url).port, None
-    state['app'] = {'name': name, 'port': port, 'started': started, 'checked': time.monotonic()}
+    state['app'] = {'name': name, 'port': port, 'started': started, 'checked': time.monotonic(), 'watched': time.time() * 1000}
 
 
 def follow_app():
@@ -1053,7 +1021,9 @@ def follow_app():
         port = urlsplit(nodeapps.url(app['name'])).port
     except (nodeapps.AppError, OSError, ValueError):
         return
-    is_new = started is not None and app['started'] is not None and started != app['started']
+    # an app that an earlier version started does not say when: then any start after the page was loaded counts
+    known = app['started'] if app['started'] is not None else None if state['wait'] else app['watched']
+    is_new = started is not None and known is not None and (started != known if app['started'] is not None else started > known)
     app['started'] = started if started is not None else app['started']
     parts = urlsplit(url)
     if port and app['port'] and port != app['port'] and parts.port == app['port']:
@@ -2359,7 +2329,7 @@ def dispatch_command(cmd_name, cmd_params):
 def reload_config():
     """Reads the file again after the WebAdmin has saved it, and applies what differs. Never opens another page."""
     try:
-        config = load_config(config_path())
+        config = nodeapps.load_config(config_path())
     except (OSError, ValueError, yaml.YAMLError) as e:
         logger.error(f"Reload config, keeping the present settings: {e}")
         return

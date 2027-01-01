@@ -122,14 +122,13 @@ _config_cache = (None, {})
 
 
 def read_config():
-    """The settings as they are in the file. Read again only after it changed."""
+    """The settings as they are in the file. Read again only after it changed. A damaged file is repaired."""
     global _config_cache
     info = os.stat(CONFIG_FILE)
     stamp = (CONFIG_FILE, info.st_mtime_ns, info.st_size, info.st_ino)
     known, cfg = _config_cache
     if known != stamp:
-        with open(CONFIG_FILE) as f:
-            cfg = yaml.safe_load(f) or {}
+        cfg = nodeapps.load_config(CONFIG_FILE)
         _config_cache = (stamp, cfg)
     return dict(cfg)
 
@@ -627,7 +626,7 @@ def json_body(is_optional=False):
     return body
 
 
-PAGE_TEMPLATE = """<!DOCTYPE html>
+PAGE_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -637,7 +636,8 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   <style>
     /*
      * The look of AvaScan: dark, after Apple's Human Interface Guidelines, with a source-list sidebar and a title bar.
-     * The same in both web admins: electron/webadmin/index.html and app/webadmin.py (a test compares them).
+     * One page for the desktop app and the Linux kiosk. app/webadmin.py has a copy of this file,
+     * written by scripts/sync-webadmin.js.
      */
     :root {
       color-scheme: dark;
@@ -783,6 +783,24 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     #toast.show { opacity: 1; visibility: visible; }
     #toast.error { background: var(--red); color: white; }
 
+    input:not([type=checkbox]):disabled, select:disabled, textarea:disabled, .seg:disabled, .copy:disabled { opacity: .5; }
+    .copy:disabled:hover { background: var(--fill); }
+    .command .reason { display: block; }
+
+    .add { margin-top: 8px; }
+    p.note[data-why], #net-none { padding: 0 16px 6px; }
+    .intro { margin: 0 16px 12px; }
+    #net-trial { max-width: 820px; margin-bottom: 20px; }
+    #room-runtime { margin-bottom: 20px; }
+    #net-prefix { width: 70px; }
+    .schedule, #saver-backgrounds { flex-wrap: wrap; }
+    .schedule select { width: auto; }
+    #saver-logo { max-width: 120px; max-height: 36px; border-radius: 4px; background: #000; }
+    #saver-backgrounds { justify-content: flex-start; gap: 12px; }
+    .background { position: relative; flex: none !important; }
+    .background img { display: block; width: 160px; height: 100px; object-fit: cover; border-radius: 6px; }
+    .background .btn { position: absolute; top: 6px; right: 6px; }
+
     ::-webkit-scrollbar { width: 10px; height: 10px; }
     ::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 5px; background: rgba(255, 255, 255, .2) padding-box; }
     ::-webkit-scrollbar-corner { background: transparent; }
@@ -842,24 +860,24 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     <span class="subtitle" id="hdr-hostname"></span>
   </header>
   <div class="view" id="view">
-  <div class="group" id="net-trial" role="status" style="margin-bottom:20px;max-width: 820px" hidden>
+  <div class="group" id="net-trial" role="status" hidden>
     <div class="row"><span><span id="net-trial-title"></span><small id="net-trial-text"></small></span><div class="control" id="net-trial-buttons"><button class="btn" onclick="endTrial('undo')">Undo</button><button class="btn btn-primary" onclick="endTrial('keep')">Keep</button></div></div>
   </div>
+
   <section data-page="kiosk">
     <div class="group">
-      <div class="row"><span>On the screen</span><span class="value" id="status-url">—</span></div>
+      <div class="row"><span>On screen now</span><span class="value" id="status-url">—</span></div>
       <div class="row"><span>Start page</span><span class="value" id="status-home">—</span></div>
       <div class="row"><span>Returns to the start page</span><span class="value" id="status-reset">—</span></div>
       <div class="row"><span>Browser</span><span class="value" id="status-engine">—</span></div>
     </div>
     <h3>Control</h3>
     <div class="group">
-      <div class="row"><label for="nav-url">Open a page or stream</label><form class="control" onsubmit="sendNav();return false"><input type="url" id="nav-url" placeholder="https://…" autocomplete="off"><button class="btn btn-primary">Open</button></form></div>
+      <div class="row"><label for="nav-url">Open a page or stream</label><form class="control" onsubmit="sendNav();return false"><input type="text" inputmode="url" autocapitalize="off" spellcheck="false" id="nav-url" placeholder="https://…" autocomplete="off"><button class="btn btn-primary">Open</button></form></div>
       <div class="actions">
+        <button class="btn" onclick="cmd('home', 'Start page')">Start page</button>
         <button class="btn" onclick="cmd('reload', 'Loading again')">Reload</button>
-        <button class="btn" onclick="cmd('start', 'Starting the browser')">Start browser</button>
-        <button class="btn" onclick="cmd('restart', 'Restarting the browser')">Restart browser</button>
-        <button class="btn" onclick="cmd('stop', 'Closing the browser')">Close browser</button>
+        <button class="btn" onclick="cmd('stop', 'The screen is black')">Black screen</button>
         <button class="btn btn-danger end" onclick="clearBrowser()">Clear browser data…</button>
       </div>
     </div>
@@ -867,33 +885,32 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 
   <section data-page="apps" hidden>
     <div class="group">
-      <div class="row"><label for="apps-toggle">Run apps<small id="apps-runtime"></small></label><button class="btn" id="apps-runtime-btn" hidden onclick="installRuntime()">Install Node.js</button><input type="checkbox" role="switch" class="switch" id="apps-toggle" onchange="setAppsEnabled(this.checked)"></div>
+      <div class="row"><label for="apps-toggle">Run apps<small id="apps-runtime"></small><small data-why="install_node" hidden></small></label><span class="actions"><span data-feature="install_node"><button class="btn" id="apps-runtime-btn" hidden onclick="installRuntime()">Install Node.js</button></span><input type="checkbox" role="switch" class="switch" id="apps-toggle" onchange="setAppsEnabled(this.checked)"></span></div>
     </div>
     <pre class="log-box" id="apps-runtime-log" hidden></pre>
     <div id="apps-body" hidden>
       <h3>Node.js and Node-RED</h3>
-    <div class="group">
-      <details id="app-add"><summary>Add or replace an app</summary>
-        <div class="part">
-          <div class="row"><label for="app-file">File<small>Flows (.json), project, Node-RED folder, Roomwire project or BrightSign Pack package (.zip, .tgz), script (.js)</small></label><div class="control"><input type="file" id="app-file" accept=".json,.zip,.tgz,.gz,.tar,.txz,.xz,.tbz2,.bz2,.js,.cjs,.mjs" onchange="clearOther('app-folder')"></div></div>
-          <div class="row"><label for="app-folder">or a whole folder</label><div class="control"><input type="file" id="app-folder" webkitdirectory onchange="clearOther('app-file')"></div></div>
-          <div class="row"><label for="app-paste">or paste flows<small>Node-RED: Menu → Export → Copy to clipboard</small></label><div class="control"><textarea id="app-paste" spellcheck="false"></textarea></div></div>
-          <div class="row"><label for="app-name">Name<small>Optional. An app with the same name is replaced and keeps its port and data</small></label><div class="control"><input type="text" id="app-name" placeholder="from the file" autocomplete="off"></div></div>
-          <div class="row"><label for="app-port">Port<small>Optional</small></label><input type="number" class="short" id="app-port" min="1024" max="65535" placeholder="auto"></div>
-          <div class="row"><small>Apps can do everything that AVAkiOSC may do on this computer. Only upload what you trust.</small><button class="btn btn-primary" id="app-upload-btn" onclick="uploadApp()">Upload</button></div>
-        </div>
-      </details>
-    </div>
+      <div class="group">
+        <details id="app-add"><summary>Add or replace an app</summary>
+          <div class="part">
+            <div class="row"><label for="app-file">File<small>Flows (.json), project, Node-RED folder, Roomwire project or BrightSign Pack package (.zip, .tgz), script (.js)</small></label><div class="control"><input type="file" id="app-file" accept=".json,.zip,.tgz,.gz,.tar,.txz,.xz,.tbz2,.bz2,.js,.cjs,.mjs" onchange="clearOther('app-folder')"></div></div>
+            <div class="row"><label for="app-folder">or a whole folder</label><div class="control"><input type="file" id="app-folder" webkitdirectory onchange="clearOther('app-file')"></div></div>
+            <div class="row"><label for="app-paste">or paste flows<small>Node-RED: Menu → Export → Copy to clipboard</small></label><div class="control"><textarea id="app-paste" spellcheck="false"></textarea></div></div>
+            <div class="row"><label for="app-name">Name<small>Optional. An app with the same name is replaced and keeps its port and data</small></label><div class="control"><input type="text" id="app-name" placeholder="from the file" autocomplete="off"></div></div>
+            <div class="row"><label for="app-port">Port<small>Optional</small></label><input type="number" class="short" id="app-port" min="1024" max="65535" placeholder="auto"></div>
+            <div class="row"><small>Apps can do everything that AVAkiOSC may do on this computer. Only upload what you trust.</small><button class="btn btn-primary" id="app-upload" onclick="uploadApp()">Upload</button></div>
+          </div>
+        </details>
+      </div>
       <h3>Your apps</h3>
-      <div class="group" id="apps-rows"></div>
+      <div class="group" id="apps-list"></div>
       <p class="note" id="apps-empty" hidden>No apps yet. Add one above.</p>
-
     </div>
   </section>
 
   <section data-page="roomwire" hidden>
-    <div class="group" id="room-runtime" style="margin-bottom:20px" hidden>
-      <div class="row"><span>Node.js<small id="room-runtime-text"></small></span><button class="btn btn-primary" id="room-runtime-btn" onclick="installRuntime()">Install Node.js</button></div>
+    <div class="group" id="room-runtime" hidden>
+      <div class="row"><span>Node.js<small id="room-runtime-text"></small><small data-why="install_node" hidden></small></span><span data-feature="install_node"><button class="btn btn-primary" id="room-runtime-btn" onclick="installRuntime()">Install Node.js</button></span></div>
     </div>
     <div class="group">
       <details id="room-add"><summary>Import a project</summary>
@@ -915,62 +932,64 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
           <label><input type="radio" name="start-mode" value="app" onchange="showStartMode()"><span>App</span></label>
         </div>
       </div>
-      <div class="row" id="start-website"><label for="cfg-start-url">Address<small>Of a page, or of an HLS (….m3u8) or WebRTC (…/whep) stream</small></label><div class="control"><input type="url" id="cfg-start-url" placeholder="https://example.com"></div></div>
+      <div class="row" id="start-website"><label for="cfg-start-url">Address<small>Of a page, or of an HLS (….m3u8) or WebRTC (…/whep) stream</small></label><div class="control"><input type="text" inputmode="url" autocapitalize="off" spellcheck="false" id="cfg-start-url" placeholder="https://example.com"></div></div>
       <div class="part" id="start-app" hidden>
         <div class="row"><label for="cfg-start-app">App</label><div class="control"><select id="cfg-start-app" onchange="showStartPage()"></select></div></div>
         <div class="row"><label for="cfg-start-page">Page of the app<small id="start-app-hint"></small></label><div class="control"><input type="text" id="cfg-start-page" placeholder="/dashboard" autocomplete="off"></div></div>
       </div>
       <div class="row"><label for="cfg-reset-time">Return to this page after<small>Seconds after the last command, 0 = never</small></label><input type="number" class="short" id="cfg-reset-time" min="0" step="60"></div>
     </div>
-    <div class="actions save"><span class="muted">The screen goes dark for a moment</span><button class="btn btn-primary" onclick="saveSettings()">Save and restart the kiosk</button></div>
+    <div class="actions save"><button class="btn btn-primary" onclick="saveSettings()">Save</button></div>
   </section>
 
   <section data-page="schedule" hidden>
     <h3>Load the page again at a set time</h3>
     <div class="group" id="sched-list"></div>
-    <div class="actions" style="margin-top:8px"><button class="btn" onclick="addSchedule()">Add a time</button></div>
+    <div class="actions add"><button class="btn" onclick="addSchedule()">Add a time</button></div>
     <h3>Clock</h3>
     <div class="group">
-      <div class="row"><label for="cfg-ntp">Time server (NTP)<small><span id="clock-state">Empty = the servers of the installation</span></small></label><div class="control"><input type="text" id="cfg-ntp" placeholder="pool.ntp.org" autocomplete="off"><button class="btn" onclick="syncNtpNow()">Sync now</button></div></div>
+      <div class="row"><label for="cfg-ntp">Time server (NTP)<small id="clock-state">Empty = the time servers of the system</small></label><div class="control"><input type="text" id="cfg-ntp" placeholder="pool.ntp.org" autocomplete="off"><button class="btn" onclick="syncNtpNow()">Sync now</button></div></div>
     </div>
     <div class="actions save"><button class="btn btn-primary" onclick="saveSchedulerNtp()">Save</button></div>
   </section>
 
   <section data-page="display" hidden>
     <div class="group">
-      <div class="row"><label for="cfg-rotation">Rotation</label><div class="control"><select id="cfg-rotation">
+      <div class="row"><label for="cfg-rotation">Rotation<small data-why="rotation" hidden></small></label><div class="control" data-feature="rotation"><select id="cfg-rotation">
         <option value="normal">Normal (0°)</option>
         <option value="left">Left (90° counterclockwise)</option>
         <option value="right">Right (90° clockwise)</option>
         <option value="inverted">Upside down (180°)</option>
       </select><button class="btn" onclick="applyRotation()">Apply</button></div></div>
-      <div class="row"><label for="tog-hide-cursor">Hide the mouse pointer<small>On the screen of the kiosk</small></label><input type="checkbox" role="switch" class="switch" id="tog-hide-cursor" onchange="setInput('hide_cursor', this.checked)"></div>
-      <div class="row"><label for="tog-disable-touch">Block touch<small>The page does not react to the touchscreen</small></label><input type="checkbox" role="switch" class="switch" id="tog-disable-touch" onchange="setInput('disable_touch', this.checked)"></div>
-      <div class="row"><label for="tog-disable-keyboard">Block the keyboard<small>The page does not react to keys</small></label><input type="checkbox" role="switch" class="switch" id="tog-disable-keyboard" onchange="setInput('disable_keyboard', this.checked)"></div>
-      <div class="row"><label for="tog-test-mode">Test picture<small>Shows the name and IP addresses instead of the page</small></label><input type="checkbox" role="switch" class="switch" id="tog-test-mode" onchange="setSwitch('test_mode', 'Test picture', this.checked)"></div>
-      <div class="row"><label for="tog-keyboard">On-screen keyboard<small><span id="kbd-label">Appears when somebody taps a text field</span></small></label><input type="checkbox" role="switch" class="switch" id="tog-keyboard" onchange="setKeyboard(this.checked)"></div>
+      <div class="row" data-feature="hide_cursor"><label for="tog-hide-cursor">Hide the mouse pointer<small>On the screen of the kiosk</small><small data-why="hide_cursor" hidden></small></label><input type="checkbox" role="switch" class="switch" id="tog-hide-cursor" onchange="toggleSetting('hide_cursor', this)"></div>
+      <div class="row" data-feature="disable_touch"><label for="tog-disable-touch">Block touch<small>The page does not react to the touchscreen</small><small data-why="disable_touch" hidden></small></label><input type="checkbox" role="switch" class="switch" id="tog-disable-touch" onchange="toggleSetting('disable_touch', this)"></div>
+      <div class="row" data-feature="disable_keyboard"><label for="tog-disable-keyboard">Block the keyboard<small>The page does not react to keys</small><small data-why="disable_keyboard" hidden></small></label><input type="checkbox" role="switch" class="switch" id="tog-disable-keyboard" onchange="toggleSetting('disable_keyboard', this)"></div>
+      <div class="row"><label for="tog-test-mode">Test picture<small>Shows the name and IP addresses instead of the page</small></label><input type="checkbox" role="switch" class="switch" id="tog-test-mode" onchange="toggleSetting('test_mode', this)"></div>
+      <div class="row" data-feature="keyboard"><label for="tog-keyboard">On-screen keyboard<small>Appears when somebody taps a text field</small><small data-why="keyboard" hidden></small></label><input type="checkbox" role="switch" class="switch" id="tog-keyboard" onchange="setKeyboard(this.checked)"></div>
     </div>
     <h3>Screensaver</h3>
-    <div class="group">
-      <div class="row"><label for="cfg-screensaver-enabled">Show a clock when nobody uses the kiosk</label><input type="checkbox" role="switch" class="switch" id="cfg-screensaver-enabled"></div>
-      <div class="row"><label for="cfg-screensaver-timeout">After<small>Seconds, at least 10</small></label><input type="number" class="short" id="cfg-screensaver-timeout" min="10" step="10"></div>
-      <div class="row"><label for="cfg-screensaver-interval">Next background after<small>Seconds, when there are several</small></label><input type="number" class="short" id="cfg-screensaver-interval" min="5" step="5"></div>
+    <div data-feature="screensaver">
+      <div class="group">
+        <div class="row"><label for="cfg-screensaver-enabled">Show a clock when nobody uses the kiosk<small data-why="screensaver" hidden></small></label><input type="checkbox" role="switch" class="switch" id="cfg-screensaver-enabled"></div>
+        <div class="row"><label for="cfg-screensaver-timeout">After<small>Seconds, at least 10</small></label><input type="number" class="short" id="cfg-screensaver-timeout" min="10" step="10"></div>
+        <div class="row"><label for="cfg-screensaver-interval">Next background after<small>Seconds, when there are several</small></label><input type="number" class="short" id="cfg-screensaver-interval" min="5" step="5"></div>
+      </div>
+      <div class="actions save"><button class="btn btn-primary" onclick="saveScreensaver()">Save</button></div>
+      <h3>Pictures of the screensaver</h3>
+      <div class="group">
+        <div class="row"><span>Logo<small id="saver-logo-text"></small></span><div class="control">
+          <img id="saver-logo" alt="Logo of the screensaver" hidden>
+          <button class="btn" onclick="$('saver-logo-file').click()">Upload…</button>
+          <button class="btn" id="saver-logo-standard" onclick="saverCall('POST', 'logo/standard', 'The usual logo is back')">Standard</button>
+          <button class="btn" id="saver-logo-none" onclick="saverCall('POST', 'logo/none', 'No logo')">None</button>
+        </div></div>
+        <div class="row"><span>Backgrounds<small>Fill the whole screen behind the clock. Several take turns</small></span><div class="control"><button class="btn" id="saver-add" onclick="$('saver-files').click()">Add pictures…</button></div></div>
+        <div class="row" id="saver-backgrounds" hidden></div>
+      </div>
+      <p class="note">Pictures are used at once. This browser makes large ones smaller before it sends them.</p>
+      <input type="file" id="saver-logo-file" accept="image/*" aria-label="Logo of the screensaver" onchange="uploadLogo(this)" hidden>
+      <input type="file" id="saver-files" accept="image/*" aria-label="Backgrounds of the screensaver" onchange="uploadBackgrounds(this)" multiple hidden>
     </div>
-    <div class="actions save"><span class="muted">The screen goes dark for a moment</span><button class="btn btn-primary" onclick="saveScreensaver()">Save and restart the kiosk</button></div>
-    <h3>Pictures of the screensaver</h3>
-    <div class="group">
-      <div class="row"><span>Logo<small id="saver-logo-text"></small></span><div class="control">
-        <img id="saver-logo" alt="Logo of the screensaver" style="max-width:120px;max-height:36px;background:#000;border-radius:4px" hidden>
-        <button class="btn" onclick="$('saver-logo-file').click()">Upload…</button>
-        <button class="btn" id="saver-logo-standard" onclick="saverCall('POST', 'logo/standard', 'The usual logo is back')">Standard</button>
-        <button class="btn" id="saver-logo-none" onclick="saverCall('POST', 'logo/none', 'No logo')">None</button>
-      </div></div>
-      <div class="row"><span>Backgrounds<small>Fill the whole screen behind the clock. Several take turns</small></span><div class="control"><button class="btn" id="saver-add" onclick="$('saver-files').click()">Add pictures…</button></div></div>
-      <div class="row" id="saver-backgrounds" style="flex-wrap:wrap;justify-content:flex-start;gap:12px" hidden></div>
-    </div>
-    <p class="note">Pictures are used at once, without a restart. This browser makes large ones smaller before it sends them.</p>
-    <input type="file" id="saver-logo-file" accept="image/*" aria-label="Logo of the screensaver" onchange="uploadLogo(this)" hidden>
-    <input type="file" id="saver-files" accept="image/*" aria-label="Backgrounds of the screensaver" onchange="uploadBackgrounds(this)" multiple hidden>
   </section>
 
   <section data-page="network" hidden>
@@ -982,13 +1001,14 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       <div class="row"><span>This web admin</span><span class="value mono" id="addr-web">—</span><button class="btn" data-from="addr-web" aria-label="Copy the address of the web admin">Copy</button></div>
     </div>
     <h3>IP settings</h3>
-    <p class="note" id="net-unsupported" style="display:none;padding-top:0"></p>
-    <div id="net-ui">
+    <p class="note" data-why="network" hidden></p>
+    <p class="note" id="net-none" hidden></p>
+    <div id="net-ui" data-feature="network">
       <div class="group">
-        <div class="row"><label for="net-iface">Interface</label><div class="control"><select id="net-iface" onchange="showNetInterface(parseInt(this.value))"></select></div></div>
+        <div class="row"><label for="net-iface">Interface</label><div class="control"><select id="net-iface" onchange="showNetInterface(this.value)"></select></div></div>
         <div class="row"><span>Address</span><div class="segments" role="group" aria-label="Address"><button class="seg" id="net-mode-dhcp" onclick="setNetMode('auto')">Automatic (DHCP)</button><button class="seg" id="net-mode-static" onclick="setNetMode('manual')">Manual</button></div></div>
         <div class="part" id="net-static-fields">
-          <div class="row"><label for="net-address">IP address / prefix</label><div class="control"><input type="text" id="net-address" placeholder="192.168.1.100" autocomplete="off"><span>/</span><input type="number" class="short" id="net-prefix" min="1" max="32" value="24" aria-label="Prefix" style="width:70px"></div></div>
+          <div class="row"><label for="net-address">IP address / prefix</label><div class="control"><input type="text" id="net-address" placeholder="192.168.1.100" autocomplete="off"><span>/</span><input type="number" class="short" id="net-prefix" min="1" max="32" value="24" aria-label="Prefix"></div></div>
           <div class="row"><label for="net-gateway">Gateway</label><div class="control"><input type="text" id="net-gateway" placeholder="192.168.1.1" autocomplete="off"></div></div>
           <div class="row"><label for="net-dns">DNS</label><div class="control"><input type="text" id="net-dns" placeholder="8.8.8.8" autocomplete="off"></div></div>
         </div>
@@ -1004,23 +1024,29 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     </div>
     <h3>Keep the kiosk running</h3>
     <div class="group">
-      <div class="row"><label for="tog-watchdog">Watchdog<small id="watchdog-text">Starts AVAkiOSC or the browser again when it hangs</small></label><input type="checkbox" role="switch" class="switch" id="tog-watchdog" onchange="setWatchdog(this.checked)"></div>
-      <div class="row"><label for="tog-always-on-top">Always on top<small id="on-top-text">Brings the page back in front if another window opens</small></label><input type="checkbox" role="switch" class="switch" id="tog-always-on-top" onchange="setSwitch('always_on_top', 'Always on top', this.checked)"></div>
+      <div class="row"><label for="tog-watchdog">Watchdog<small id="watchdog-text">Starts AVAkiOSC or the browser again when it hangs</small></label><input type="checkbox" role="switch" class="switch" id="tog-watchdog" onchange="toggleSetting('watchdog', this)"></div>
+      <div class="row" data-feature="launch_at_login"><label for="tog-launch-at-login">Start with the computer<small>AVAkiOSC starts together with the computer</small><small data-why="launch_at_login" hidden></small></label><input type="checkbox" role="switch" class="switch" id="tog-launch-at-login" onchange="toggleSetting('launch_at_login', this)"></div>
+      <div class="row" data-feature="always_on_top"><label for="tog-always-on-top">Always on top<small>Brings the page back in front if another window opens</small><small data-why="always_on_top" hidden></small></label><input type="checkbox" role="switch" class="switch" id="tog-always-on-top" onchange="toggleSetting('always_on_top', this)"></div>
     </div>
-    <div id="video-group" hidden>
-      <h3>Videos and streams</h3>
-      <div class="group">
-        <div class="row"><label for="tog-hardware-video">Decode in the hardware<small id="hardware-video-text"></small></label><input type="checkbox" role="switch" class="switch" id="tog-hardware-video" onchange="setSwitch('hardware_video', 'Decode in the hardware', this.checked)"></div>
-      </div>
+    <h3>Videos and streams</h3>
+    <div class="group">
+      <div class="row" data-feature="hardware_video"><label for="tog-hardware-video">Decode in the hardware<small id="hardware-video-text"></small><small data-why="hardware_video" hidden></small></label><input type="checkbox" role="switch" class="switch" id="tog-hardware-video" onchange="toggleSetting('hardware_video', this)"></div>
     </div>
     <h3>AVAkiOSC</h3>
-    <div class="group"><div class="actions">
-      <button class="btn" onclick="confirmRestart()">Restart…</button>
-    </div></div>
+    <div class="group">
+      <div class="row"><span>Version</span><span class="value" id="sys-version">—</span></div>
+      <div class="row"><span>Platform</span><span class="value" id="sys-platform">—</span></div>
+      <div class="row"><span>Browser</span><span class="value" id="sys-browser">—</span></div>
+      <div class="actions">
+        <button class="btn" onclick="confirmRestart()">Restart…</button>
+        <button class="btn btn-danger end" data-feature="quit" onclick="confirmQuit()">Quit…</button>
+      </div>
+    </div>
+    <p class="note" data-why="quit" hidden></p>
   </section>
 
   <section data-page="commands" hidden>
-    <p class="muted" style="margin:0 16px 12px">Everything that a control system can send to this device. Click a command to copy it.</p>
+    <p class="muted intro">Everything that a control system can send to this device. Click a command to copy it.</p>
     <div class="group">
       <div class="row"><span>Protocol</span>
         <div class="segments" role="radiogroup" aria-label="Protocol">
@@ -1036,7 +1062,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     <p class="note" id="target-note"></p>
     <h3>Your values, used in the commands below</h3>
     <div class="group">
-      <div class="row"><label for="sample-url">Page</label><div class="control"><input type="url" id="sample-url" placeholder="https://example.com" autocomplete="off" oninput="renderCommands()"></div></div>
+      <div class="row"><label for="sample-url">Page</label><div class="control"><input type="text" inputmode="url" autocapitalize="off" spellcheck="false" id="sample-url" placeholder="https://example.com" autocomplete="off" oninput="renderCommands()"></div></div>
       <div class="row"><label for="sample-app">App</label><div class="control"><input type="text" id="sample-app" list="app-names" placeholder="my-app" autocomplete="off" oninput="renderCommands()"><datalist id="app-names"></datalist></div></div>
       <div class="row"><label for="sample-seconds">Seconds</label><div class="control"><input type="number" class="short" id="sample-seconds" min="0" value="300" oninput="renderCommands()"></div></div>
     </div>
@@ -1049,21 +1075,210 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 <div id="toast" role="status"></div>
 
 <script>
-  async function apiFetch(method, pathname, body) {
-    const opts = { method, headers: {} }
-    if (body !== undefined) {
-      opts.body = JSON.stringify(body)
-      opts.headers['Content-Type'] = 'application/json'
+  // ── Without the page (test/webadmin-page.test.js runs this part alone) ──
+  function esc (v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+  }
+
+  /** A call for an onclick attribute. Names come from apps: as JSON they stay texts, whatever is in them. */
+  const call = (name, ...args) => esc(`${name}(${args.map(a => a === undefined ? 'undefined' : JSON.stringify(a)).join(', ')})`)
+
+  /** A number as it was entered, or an error: a wrong one must not become a default without a word. */
+  function wholeNumber (text, minimum, message) {
+    const number = Number(text)
+    if (!/^\d{1,9}$/.test(String(text).trim()) || number < minimum) throw new Error(message)
+    return number
+  }
+
+  const APP_STATES = {
+    active: ['running', 'ok'], activating: ['starting…', 'warn'], reloading: ['starting…', 'warn'], restarting: ['exited, restarting…', 'bad'],
+    'auto-restart': ['exited, restarting…', 'bad'], failed: ['crashed', 'bad'], inactive: ['stopped', '']
+  }
+
+  /** [text, look] of the state of an app or Roomwire project */
+  function appPill (a) {
+    if (a.status === 'installing') return [a.roomwire ? 'importing…' : 'installing…', 'warn']
+    if (a.status === 'failed') return [a.roomwire ? 'not imported' : 'install failed', 'bad']
+    return Object.hasOwn(APP_STATES, a.state) ? APP_STATES[a.state] : ['unknown', '']
+  }
+
+  /** What can be done with an app. While an update installs, the version from before is still there. */
+  function appRules (a) {
+    const isInstalled = a.status === 'ready' || (a.status === 'installing' && (!!a.url || a.state !== 'inactive'))
+    const isOn = a.state !== 'inactive'
+    return { isInstalled, isOn, canShow: isInstalled && !!a.url, canRestart: isInstalled && isOn }
+  }
+
+  /** What is on the screen, in words */
+  function onScreen ({ screen, url }) {
+    return { black: 'Black screen', test: 'Test picture', screensaver: 'Screensaver' }[screen] || url || '—'
+  }
+
+  const PLATFORMS = { windows: 'Windows', mac: 'macOS', linux: 'Linux', kiosk: 'Linux kiosk' }
+
+  /** '' if this device has the feature, otherwise why it does not */
+  function whyNot (features, name) {
+    const value = (features || {})[name]
+    return typeof value === 'string' ? value : ''
+  }
+
+  /** The same, for what the page switches off. Where Node.js is missing on a desktop, its button is what helps. */
+  function blockedReason (status, runtime, name) {
+    if (name === 'install_node' && status.platform !== 'kiosk' && runtime && !runtime.installed) return ''
+    return whyNot(status.features, name)
+  }
+
+  /** Runs load() never twice at a time. A call while it runs makes it run once more afterwards. */
+  function once (load) {
+    let running = null
+    let isWanted = false
+    const run = () => {
+      if (running) {
+        isWanted = true
+        return running
+      }
+      running = (async () => {
+        try {
+          do {
+            isWanted = false
+            await load()
+          } while (isWanted)
+        } finally { running = null }
+      })()
+      return running
     }
-    const r = await fetch(pathname, opts)
-    const data = await r.json()
+    run.isBusy = () => !!running
+    return run
+  }
+
+  const COMMANDS = [
+    { group: 'Pages', cmd: 'goto', param: 'url', title: 'Show a page or stream', text: 'A stream is HLS (….m3u8) or WebRTC (…/whep). Stays until the next command or the return to the start page.' },
+    { group: 'Pages', cmd: 'app', param: 'name', title: 'Show an app', text: 'One of the uploaded apps, by its name.' },
+    { group: 'Pages', cmd: 'home', title: 'Start page', text: 'What loads at the start.' },
+    { group: 'Pages', cmd: 'reload', title: 'Reload', text: 'Loads the page again.' },
+    { group: 'Pages', cmd: 'stop', title: 'Black screen', text: 'Until the next page.' },
+    { group: 'Browser', cmd: 'start', title: 'Open the browser', text: 'Shows the start page, and opens the browser first if it is closed. OSC and UDP can add another address.' },
+    { group: 'Browser', cmd: 'restart', title: 'Restart the browser', text: 'Starts it anew with the start page. OSC and UDP can add another address.' },
+    { group: 'Browser', cmd: 'clear', title: 'Clear browser data', text: 'Deletes the cache, cookies and logins of all pages.' },
+    { group: 'Settings', cmd: 'test_mode', param: 'value', values: [1, 0], title: 'Test picture', text: '1 = shows the name and IP addresses, 0 = off.' },
+    { group: 'Settings', cmd: 'set_reset_time', param: 'seconds', title: 'Return to the start page', text: 'After this many seconds, 0 = never.' },
+    { group: 'Settings', cmd: 'hide_cursor', param: 'value', values: [1, 0], feature: 'hide_cursor', title: 'Hide the mouse pointer', text: '1 = hidden, 0 = visible.' },
+    { group: 'Settings', cmd: 'disable_touch', param: 'value', values: [1, 0], feature: 'disable_touch', title: 'Block touch', text: '1 = blocked, 0 = allowed.' },
+    { group: 'Settings', cmd: 'disable_keyboard', param: 'value', values: [1, 0], feature: 'disable_keyboard', title: 'Block the keyboard', text: '1 = blocked, 0 = allowed.' },
+    { group: 'Settings', cmd: 'always_on_top', param: 'value', values: [1, 0], feature: 'always_on_top', title: 'Always on top', text: '1 = in front of all other windows, 0 = off.' },
+    { group: 'Settings', cmd: 'launch_at_login', param: 'value', values: [1, 0], feature: 'launch_at_login', title: 'Start with the computer', text: '1 = on, 0 = off.' },
+    { group: 'Settings', cmd: 'hardware_video', param: 'value', values: [1, 0], feature: 'hardware_video', title: 'Decode videos in the hardware', text: '1 = with the video decoder of the device, 0 = off.' },
+    { group: 'Settings', cmd: 'watchdog', param: 'value', values: [1, 0], isOnlyHttp: true, title: 'Watchdog', text: '1 = starts AVAkiOSC or the browser again when it hangs, 0 = off. Only over HTTP.' },
+    { group: 'Maintenance', cmd: 'restart_app', title: 'Restart AVAkiOSC', text: 'Closes it and starts it again.' },
+    { group: 'Maintenance', cmd: 'sync_ntp', title: 'Set the clock', text: 'Asks the time server now.' },
+    { group: 'Maintenance', cmd: 'quit_app', isOnlyHttp: true, feature: 'quit', title: 'Quit AVAkiOSC', text: 'Closes it. It can only be started again on the device itself. Only over HTTP.' }
+  ]
+
+  /** What a command needs, as the control system has to send it: { label, text } */
+  function commandLines ({ cmd, param, values }, protocol, samples) {
+    const sent = !param ? [undefined] : values || [samples[param]]
+    if (protocol === 'udp') return sent.map(value => ({ text: value === undefined ? cmd : `${cmd} ${value}` }))
+    if (protocol === 'http') return sent.map(value => ({ text: JSON.stringify({ cmd, params: value === undefined ? undefined : { [param]: value } }) }))
+    if (!param) return [{ label: 'address', text: '/' + cmd }]
+    return [{ label: 'address', text: '/' + cmd }, ...sent.map(value => ({
+      label: values ? `integer: ${value ? 'on' : 'off'}` : param === 'seconds' ? 'integer' : 'string', text: String(value)
+    }))]
+  }
+
+  // What an app may say about its fields: no handlers of its own
+  const FIELD_ATTRIBUTES = ['placeholder', 'pattern', 'title', 'min', 'max', 'step', 'required', 'minlength', 'maxlength']
+
+  function inputField (i) {
+    const attributes = Object.entries(i.attributes || {}).filter(([k]) => FIELD_ATTRIBUTES.includes(k))
+      .map(([k, v]) => v === true ? k : v === false ? '' : `${k}="${esc(v)}"`).join(' ')
+    const common = `aria-label="${esc(i.label)}" data-input="${esc(i.name)}" data-type="${esc(i.type)}" data-old="${esc(i.value || '')}" data-found="${i.is_found ? 1 : ''}"`
+    let field
+    if (i.type === 'select') {
+      // Without a valid value nothing is chosen, so that saving does not choose the first one
+      const isKnown = Object.hasOwn(i.options || {}, i.value)
+      field = `<select ${isKnown ? common : common.replace(/data-old="[^"]*"/, 'data-old=""')}>${isKnown ? '' : '<option value="" selected></option>'}${Object.entries(i.options || {}).map(([k, v]) => `<option value="${esc(k)}" ${k === i.value ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>`
+    } else if (i.type === 'secret') {
+      field = `<input type="password" autocomplete="new-password" ${common} ${attributes.replace(/\brequired\b(?!=)/, '')} placeholder="${i.is_set ? '•••••• (set, leave empty to keep)' : 'not set'}">`
+    } else {
+      field = `<input type="${i.type === 'number' ? 'number' : 'text'}" ${i.type === 'number' && !/step=/.test(attributes) ? 'step="any"' : ''} ${common} value="${esc(i.value || '')}" ${attributes}>`
+    }
+    const reset = i.is_entered ? ` <a href="#" onclick="${call('removeInput', i.name)};return false">${i.is_extra ? 'remove' : 'reset'}</a>` : ''
+    return `<div class="field"><label>${esc(i.label)}${reset}</label>${field}${i.hint ? `<small>${esc(i.hint)}</small>` : ''}</div>`
+  }
+
+  /** Puts the files of a chosen folder into a .tar, which both kiosks can open. The files are only read during the upload. */
+  function packFolder (files) {
+    const paths = files.map(f => f.webkitRelativePath)
+    const top = paths[0].split('/')[0]
+    // Like the kiosk, which opens the only folder in a folder
+    const wanted = paths.filter(name => !/\/\.git\/|[\x00-\x1f]|\.DS_Store$/.test(name))
+    const isWanted = new Set(wanted)
+    let root = `${top}/`
+    for (let next; wanted.length; root = next) {
+      next = root + wanted[0].slice(root.length).split('/')[0] + '/'
+      if (!wanted.every(name => name.startsWith(next))) break
+    }
+    const has = name => paths.includes(root + name)
+    // The browser cannot pass on which files are programs or links, so npm has to install the modules again.
+    // Packages of BrightSign Pack and finished projects of Roomwire are not installed, they need theirs.
+    const skipsModules = has('package.json') && !has('brightsign-start.js') && !has('ui/.output/public/index.html')
+    const encoder = new TextEncoder()
+    const parts = []
+    const add = (name, content, size, type) => {
+      const header = new Uint8Array(512)
+      const put = (text, at) => header.set(encoder.encode(text), at)
+      const octal = (number, length) => number.toString(8).padStart(length, '0')
+      put(name, 0)
+      put('0000755\0' + '0000000\0' + '0000000\0' + octal(size, 11) + '\0' + octal(Math.floor(Date.now() / 1000), 11) + '\0' + '        ' + type, 100)
+      put('ustar\0' + '00' + 'avakiosc', 257) // the last is the owner, by which the kiosk knows these files
+      put(octal(header.reduce((sum, byte) => sum + byte, 0), 6) + '\0 ', 148)
+      parts.push(header, content, new Uint8Array((512 - size % 512) % 512))
+    }
+    files.forEach((file, i) => {
+      const name = paths[i]
+      if (!isWanted.has(name) || (skipsModules && name.startsWith(`${root}node_modules/`))) return
+      if (/^[\x20-\x7e]{1,100}$/.test(name)) return add(name, file, file.size, '0')
+      // Long names and other characters go into a record of their own, which starts with its own length
+      const record = encoder.encode(` path=${name}\n`)
+      let length = record.length
+      while (String(length).length + record.length !== length) length = String(length).length + record.length
+      const pax = encoder.encode(`${length} path=${name}\n`)
+      add('pax', pax, pax.length, 'x')
+      add(`file${i}`, file, file.size, '0')
+    })
+    parts.push(new Uint8Array(1024))
+    return new File(parts, `${top}.tar`)
+  }
+  // ── End of the part without the page ──
+
+  // ── API helpers ────────────────────────────────────────────────────────
+  /** wait: give up after that many milliseconds, so that one lost answer does not end the polling */
+  async function api (method, path, body, wait) {
+    const options = { method, headers: { 'X-AVAkiOSC': '1' } }
+    if (body !== undefined) {
+      options.headers['Content-Type'] = 'application/json'
+      options.body = JSON.stringify(body)
+    }
+    let timer
+    if (wait) {
+      const abort = new AbortController()
+      options.signal = abort.signal
+      timer = setTimeout(() => abort.abort(), wait)
+    }
+    let r, data
+    try {
+      r = await fetch(path, options)
+      data = await r.json().catch(() => ({}))
+    } catch {
+      throw new Error('No connection to the device')
+    } finally { clearTimeout(timer) }
     if (!r.ok || data.error) throw new Error(data.error || `HTTP ${r.status}`)
     return data
   }
 
   function $(id) { return document.getElementById(id) }
 
-  // ── The same in both web admins (a test compares them) ─────────────────
+  // ── The menu, messages and copying ─────────────────────────────────────
   /** Shows the page of the menu that the address names, such as #apps. */
   function showSection () {
     const sections = [...document.querySelectorAll('.view > section')]
@@ -1107,7 +1322,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   document.addEventListener('click', async (e) => {
     const button = e.target.closest('[data-copy], [data-from]')
     if (!button) return
-    const text = button.dataset.copy || $(button.dataset.from).textContent
+    const text = button.dataset.copy ?? $(button.dataset.from).textContent
     if (await copyText(text, button)) toast(text.length > 80 ? 'Copied' : 'Copied: ' + text)
     else fail('The browser does not allow copying. Select the text instead')
   })
@@ -1128,132 +1343,157 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     return isCopied
   }
 
-  // ── Commands for a control system ──────────────────────────────────────
-  const COPY_SYMBOL = '<svg class="symbol" viewBox="0 0 24 24" aria-label="Copy"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>'
-  let device = null // the last answer of /api/status
+  // ── Status ─────────────────────────────────────────────────────────────
+  let device = null          // the last answer of /api/status
+  let appsState = null
+  const pending = new Set()  // switches whose change is on the way
+  let hasSaverPictures = false
 
-  const getProtocol = () => document.querySelector('[name=protocol]:checked').value
-
-  /** What a command needs, as the control system has to send it: { label, text } */
-  function commandLines ({ cmd, param, values }, protocol) {
-    const samples = { url: $('sample-url').value.trim() || 'https://example.com', name: $('sample-app').value.trim() || 'my-app', seconds: Number($('sample-seconds').value) || 0 }
-    const sent = !param ? [undefined] : values || [samples[param]]
-    if (protocol === 'udp') return sent.map(value => ({ text: value === undefined ? cmd : `${cmd} ${value}` }))
-    if (protocol === 'http') return sent.map(value => ({ text: JSON.stringify({ cmd, params: value === undefined ? undefined : { [param]: value } }) }))
-    if (!param) return [{ label: 'address', text: '/' + cmd }]
-    return [{ label: 'address', text: '/' + cmd }, ...sent.map(value => ({
-      label: values ? `integer: ${value ? 'on' : 'off'}` : param === 'seconds' ? 'integer' : 'string', text: String(value)
-    }))]
-  }
-
-  function renderCommands () {
-    if (!device) return
-    const protocol = getProtocol()
-    const hosts = [...new Set([...(device.ip_addresses || []), device.hostname + '.local', device.hostname])]
-    const hostHtml = hosts.map(h => `<option>${esc(h)}</option>`).join('')
-    const select = $('target-host')
-    if (select.dataset.html !== hostHtml) {
-      const chosen = select.value || location.hostname
-      select.innerHTML = select.dataset.html = hostHtml
-      if (hosts.includes(chosen)) select.value = chosen
-    }
-    const isHttp = protocol === 'http'
-    $('target-port').textContent = isHttp ? device.web_port : protocol === 'osc' ? device.osc_port : device.udp_text_port
-    $('target-url-row').hidden = !isHttp
-    $('target-url').textContent = `http://${select.value}:${device.web_port}/api/command`
-    $('target-note').textContent = isHttp ? 'Send each command as the body of a POST request, with Basic authentication: the user and password of this web admin.'
-      : protocol === 'osc' ? 'Send OSC over UDP. Enter the address and the value separately. OSC has no password.'
-        : device.needs_signature ? 'Send plain text over UDP. This device needs a signature (HMAC-SHA256, hex) after every command, because hmac_secret is set.'
-          : 'Send plain text over UDP, one command in each packet.'
-    const list = COMMANDS.filter(c => !isHttp || !c.isNotHttp)
-    const html = [...new Set(list.map(c => c.group))].map(group => `<h3>${group}</h3><div class="group">${list.filter(c => c.group === group).map(c =>
-      `<div class="command"><strong>${c.title}</strong><small class="muted"> ${c.text}</small><div class="lines">${commandLines(c, protocol).map(({ label, text }) =>
-        `<button class="copy" data-copy="${esc(text)}" title="Copy"><code>${esc(text)}</code>${label ? `<span>${label}</span>` : ''}${COPY_SYMBOL}</button>`).join('')}</div></div>`).join('')}</div>`).join('')
-    const box = $('commands-list')
-    if (box.dataset.html !== html) box.innerHTML = box.dataset.html = html
-    $('commands-all').dataset.copy = [`${$('target-host').value} ${protocol.toUpperCase()} port ${$('target-port').textContent}`,
-      ...list.map(c => `${c.title}: ${commandLines(c, protocol).map(l => l.text).join(protocol === 'osc' ? ' ' : ' | ')}`)].join(String.fromCharCode(10))
-  }
-  // ── End of the same part ───────────────────────────────────────────────
-
-  const COMMANDS = [
-    { group: 'Pages', cmd: 'goto', param: 'url', title: 'Show a page or stream', text: 'A stream is HLS (….m3u8) or WebRTC (…/whep). Stays until the next command or the return to the start page.' },
-    { group: 'Pages', cmd: 'app', param: 'name', title: 'Show an app', text: 'One of the uploaded apps, by its name.' },
-    { group: 'Pages', cmd: 'home', title: 'Start page', text: 'What loads at the start.' },
-    { group: 'Pages', cmd: 'reload', title: 'Reload', text: 'Loads the page again.' },
-    { group: 'Browser', cmd: 'start', title: 'Start the browser', text: 'Shows the start page. OSC and UDP can add another address.' },
-    { group: 'Browser', cmd: 'restart', title: 'Restart the browser', text: 'Closes it and shows the start page. OSC and UDP can add another address.' },
-    { group: 'Browser', cmd: 'stop', title: 'Close the browser', text: 'The screen stays dark until the browser is started.' },
-    { group: 'Browser', cmd: 'clear', title: 'Clear browser data', text: 'Deletes the cache and cookies.' },
-    { group: 'Settings', cmd: 'test_mode', param: 'value', values: [1, 0], title: 'Test picture', text: '1 = shows the name and IP addresses, 0 = off.' },
-    { group: 'Settings', cmd: 'set_reset_time', param: 'seconds', title: 'Return to the start page', text: 'After this many seconds, 0 = never.' },
-    { group: 'Settings', cmd: 'hide_cursor', param: 'value', values: [1, 0], title: 'Hide the mouse pointer', text: '1 = hidden, 0 = visible.' },
-    { group: 'Settings', cmd: 'disable_touch', param: 'value', values: [1, 0], title: 'Block touch', text: '1 = blocked, 0 = allowed.' },
-    { group: 'Settings', cmd: 'disable_keyboard', param: 'value', values: [1, 0], title: 'Block the keyboard', text: '1 = blocked, 0 = allowed.' },
-    { group: 'Settings', cmd: 'always_on_top', param: 'value', values: [1, 0], title: 'Always on top', text: '1 = in front of all other windows, 0 = off.' },
-    { group: 'Settings', cmd: 'hardware_video', param: 'value', values: [1, 0], title: 'Decode videos in the hardware', text: '1 = with the video decoder of the device, 0 = off. Only for the ASUS Tinker Board.' },
-    { group: 'Maintenance', cmd: 'restart_app', title: 'Restart AVAkiOSC', text: 'Closes it and starts it again.' },
-    { group: 'Maintenance', cmd: 'sync_ntp', title: 'Set the clock', text: 'Asks the time server now.' }
-  ]
-
-  async function refresh() {
+  const refresh = once(async () => {
+    let s
     try {
-      const s = device = await apiFetch('GET', '/api/status')
-      const name = s.hostname + (s.mdns ? '.local' : '') // only mDNS knows .local
-      $('hdr-hostname').textContent = name
-      $('hdr-status').textContent = s.active ? 'Running' : 'Browser is closed'
-      $('hdr-dot').className = 'dot' + (s.active ? ' active' : '')
-
-      $('addr-osc').textContent = `${name}:${s.osc_port}`
-      $('addr-udp').textContent = `${name}:${s.udp_text_port}`
-      $('addr-web').textContent = `http://${name}:${s.web_port}`
-      $('ip-list').textContent = (s.ip_addresses && s.ip_addresses.length) ? s.ip_addresses.join(', ') : '—'
-
-      $('mdns-hostname').textContent = name
-      $('status-url').textContent = s.url || '—'
-      $('status-home').textContent = s.home || '—'
-      $('tog-test-mode').checked = !!s.test_mode
-      $('tog-watchdog').checked = !!s.watchdog
-      $('watchdog-text').textContent = 'Starts AVAkiOSC or the browser again when it hangs. After a crash they always start again' + (s.restarts ? `. Restarts so far: ${s.restarts}` : '')
-      $('tog-always-on-top').checked = !!s.always_on_top || !s.can_be_on_top
-      $('tog-always-on-top').disabled = !s.can_be_on_top
-      if (!s.can_be_on_top) $('on-top-text').textContent = 'There are no other windows on this device'
-      $('video-group').hidden = !s.has_video_decoder
-      $('tog-hardware-video').checked = !!s.hardware_video
-      $('hardware-video-text').textContent = 'Smooth H.264 up to 1080p60, with less load. The page is loaded again' +
-        (!s.hardware_video || !s.active || s.hardware_video_active ? ''
-          : s.has_video_helper ? '. Not in use now, because the browser crashed with it. Off and on tries it again'
-            : '. Not in use now, because a file is missing: run setup-avakiosc.sh --update once more')
-      $('mdns-state').textContent = s.mdns ? 'Shown to OSC apps that search the network (mDNS)' : 'The network does not see it: avahi-daemon is not installed or not running'
-      $('clock-state').textContent = 'Empty = the servers of the installation' + (s.clock_synchronized == null ? '' : s.clock_synchronized ? '. The clock is right' : '. The clock is not set yet')
-      $('status-reset').textContent = s.reset_time > 0 ? `after ${s.reset_time} seconds` : 'never'
-      const engine = s.browser_engine === 'wpe' ? 'WPE WebKit (DRM/KMS)' : 'Chromium'
-      $('status-engine').textContent = s.browser_profile ? `${engine} · ${s.browser_profile}` : engine
-      renderCommands()
-    } catch (e) {
+      s = await api('GET', '/api/status', undefined, 15000)
+    } catch {
       $('hdr-status').textContent = 'offline'
       $('hdr-dot').className = 'dot'
+      return
+    }
+    device = s
+    showStatus(s)
+    applyFeatures()
+    renderCommands()
+    if (!isLoaded) await loadSettings()
+    if (!whyNot(s.features, 'screensaver') && !hasSaverPictures) await loadScreensaver(true)
+  })
+
+  function showStatus (s) {
+    const name = s.hostname + (s.mdns ? '.local' : '') // only mDNS knows .local
+    $('hdr-hostname').textContent = name
+    $('hdr-status').textContent = s.active ? 'Running' : 'Browser is closed'
+    $('hdr-dot').className = 'dot' + (s.active ? ' active' : '')
+
+    $('mdns-hostname').textContent = name
+    $('addr-osc').textContent = `${name}:${s.osc_port}`
+    $('addr-udp').textContent = `${name}:${s.udp_text_port}`
+    $('addr-web').textContent = `http://${name}:${s.web_port}`
+    $('ip-list').textContent = (s.ip_addresses || []).join(', ') || '—'
+
+    $('status-url').textContent = onScreen(s)
+    $('status-home').textContent = s.home || '—'
+    $('status-reset').textContent = s.reset_time > 0 ? `after ${s.reset_time} seconds` : 'never'
+    $('status-engine').textContent = s.browser || '—'
+    $('sys-version').textContent = s.version || '—'
+    $('sys-platform').textContent = PLATFORMS[s.platform] || s.platform || '—'
+    $('sys-browser').textContent = s.browser || '—'
+
+    setChecked('hide_cursor', s.hide_cursor)
+    setChecked('disable_touch', s.disable_touch)
+    setChecked('disable_keyboard', s.disable_keyboard)
+    setChecked('test_mode', s.test_mode)
+    setChecked('watchdog', s.watchdog)
+    setChecked('launch_at_login', s.launch_at_login)
+    // Without other windows the page is always on top
+    setChecked('always_on_top', s.always_on_top || !!whyNot(s.features, 'always_on_top'))
+    const hasDecoder = !whyNot(s.features, 'hardware_video')
+    setChecked('hardware_video', hasDecoder && s.hardware_video)
+
+    $('watchdog-text').textContent = 'Starts AVAkiOSC or the browser again when it hangs. After a crash they always start again' + (s.restarts ? `. Restarts so far: ${s.restarts}` : '')
+    $('hardware-video-text').textContent = 'Smooth H.264 up to 1080p60, with less load. The page is loaded again' +
+      (!hasDecoder || !s.hardware_video || !s.active || s.hardware_video_active ? ''
+        : s.has_video_helper === false ? '. Not in use now, because a file is missing: run setup-avakiosc.sh --update once more'
+          : '. Not in use now, because the browser crashed with it. Off and on tries it again')
+    $('mdns-state').textContent = s.mdns ? 'Shown to OSC apps that search the network (mDNS)'
+      : 'The network does not see it: ' + (s.platform === 'kiosk' ? 'avahi-daemon is not installed or not running' : 'announcing it (mDNS) does not work here')
+    $('clock-state').textContent = 'Empty = the time servers of the system' + (s.clock_synchronized == null ? '' : s.clock_synchronized ? '. The clock is right' : '. The clock is not set yet')
+  }
+
+  function setChecked (key, value) {
+    if (!pending.has(key)) $('tog-' + key.replace(/_/g, '-')).checked = !!value
+  }
+
+  /** Switches off what this device cannot do, and says why under its row. */
+  function applyFeatures () {
+    if (!device) return
+    const runtime = appsState && appsState.runtime
+    for (const el of document.querySelectorAll('[data-feature]')) {
+      const isBlocked = !!blockedReason(device, runtime, el.dataset.feature)
+      const controls = el.matches('input, select, button, textarea') ? [el] : el.querySelectorAll('input, select, button, textarea')
+      for (const control of controls) {
+        if (isBlocked) {
+          control.disabled = true
+          control.dataset.blocked = '1'
+        } else if (control.dataset.blocked) {
+          control.disabled = false
+          delete control.dataset.blocked
+        }
+      }
+    }
+    for (const note of document.querySelectorAll('[data-why]')) {
+      note.textContent = blockedReason(device, runtime, note.dataset.why)
+      note.hidden = !note.textContent
     }
   }
 
-  async function loadSettings() {
-    try {
-      const c = await apiFetch('GET', '/api/status')
-      loadStart(c)
-      $('cfg-reset-time').value = c.reset_time != null ? c.reset_time : 3600
-      $('cfg-rotation').value   = c.screen_rotation || 'normal'
-      $('tog-hide-cursor').checked      = !!c.hide_cursor
-      $('tog-hide-cursor').disabled     = c.browser_engine === 'wpe'
-      $('tog-disable-touch').checked    = !!c.disable_touch
-      $('tog-disable-keyboard').checked = !!c.disable_keyboard
-      $('cfg-ntp').value = c.ntp_server || ''
-      $('cfg-mdns-name').value = c.mdns_name || ''
-      renderSchedules(c.reload_schedules || [])
-      $('cfg-screensaver-enabled').checked = c.screensaver_enabled !== false
-      $('cfg-screensaver-timeout').value = c.screensaver_timeout != null ? c.screensaver_timeout : 120
-      $('cfg-screensaver-interval').value = c.screensaver_interval || 60
-    } catch (e) { /* ignore */ }
+  // ── Settings forms ─────────────────────────────────────────────────────
+  // Filled once and after their own Save only, so that nothing typed gets lost
+  let isLoaded = false
+
+  const getConfig = () => api('GET', '/api/config', undefined, 15000)
+
+  async function loadSettings () {
+    let c
+    try { c = await getConfig() } catch { return } // tried again with the next status
+    loadStart(c)
+    $('cfg-start-url').value = c.start_url || ''
+    $('cfg-reset-time').value = c.reset_time
+    $('cfg-rotation').value = c.screen_rotation || 'normal'
+    $('cfg-ntp').value = c.ntp_server || ''
+    $('cfg-mdns-name').value = c.mdns_name || ''
+    renderSchedules(c.reload_schedules || [])
+    $('cfg-screensaver-enabled').checked = !!c.screensaver_enabled
+    $('cfg-screensaver-timeout').value = c.screensaver_timeout
+    $('cfg-screensaver-interval').value = c.screensaver_interval
+    isLoaded = true
   }
+
+  /** Saves what the function returns. Before the settings are there, the form would save empty ones. */
+  async function save (settings, done = 'Settings saved') {
+    try {
+      if (!isLoaded) throw new Error('The settings are not loaded yet')
+      await api('POST', '/api/config', settings())
+    } catch (e) {
+      fail('Save failed: ' + e.message)
+      return false
+    }
+    toast(done)
+    refresh()
+    return true
+  }
+
+  async function saveSettings () {
+    const isSaved = await save(() => ({ ...readStart(), reset_time: wholeNumber($('cfg-reset-time').value, 0, 'The return time must be a whole number of seconds, 0 = never') }))
+    if (!isSaved) return
+    // As the device took it, such as with http:// before the address
+    const c = await getConfig().catch(() => null)
+    if (c) {
+      loadStart(c)
+      $('cfg-start-url').value = c.start_url || ''
+      $('cfg-reset-time').value = c.reset_time
+    }
+    loadApps()
+  }
+
+  async function saveName () {
+    if (!await save(() => ({ mdns_name: $('cfg-mdns-name').value.trim() }), 'Name saved')) return
+    const c = await getConfig().catch(() => null)
+    if (c) $('cfg-mdns-name').value = c.mdns_name // an empty one is the name of the computer
+  }
+
+  const saveScreensaver = () => save(() => ({
+    screensaver_enabled: $('cfg-screensaver-enabled').checked,
+    screensaver_timeout: wholeNumber($('cfg-screensaver-timeout').value, 10, 'The screensaver starts after at least 10 seconds'),
+    screensaver_interval: wholeNumber($('cfg-screensaver-interval').value, 5, 'The next background comes after at least 5 seconds')
+  }))
 
   // ── What loads at the start ────────────────────────────────────────────
   let startApp = ''      // the saved choice, which may be an app that was deleted
@@ -1261,10 +1501,10 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 
   const getStartMode = () => document.querySelector('[name=start-mode]:checked').value
 
+  /** Mode, app and page. The address of the website is left to the caller. */
   function loadStart (c) {
     startApp = c.start_app || ''
     startPageOf = null
-    $('cfg-start-url').value = c.start_url || ''
     document.querySelector(`[name=start-mode][value=${c.start_mode === 'app' ? 'app' : 'website'}]`).checked = true
     $('cfg-start-app').innerHTML = ''
     showStartMode()
@@ -1312,7 +1552,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   }
 
   /** The page as somebody would enter it: without the address if it is a page of the app itself. */
-  const pageOf = (app) => (app.url || '').replace(/^http:\\/\\/localhost:\\d+/, '')
+  const pageOf = (app) => (app.url || '').replace(/^http:\/\/localhost:\d+/, '')
 
   /** What the form says about the start */
   function readStart () {
@@ -1325,68 +1565,111 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     return start
   }
 
-  async function sendNav() {
+  // ── Commands of this page ──────────────────────────────────────────────
+  async function sendNav () {
     const url = $('nav-url').value.trim()
     if (!url) return
     try {
-      await apiFetch('POST', '/api/command', { cmd: 'goto', params: { url } })
-    } catch (e) { return fail(e.message) }
+      await api('POST', '/api/command', { cmd: 'goto', params: { url } })
+    } catch (e) {
+      return fail(e.message)
+    }
     toast('Loading ' + url)
     $('nav-url').value = ''
     setTimeout(refresh, 600)
   }
 
-  async function cmd(name, done) {
+  async function cmd (name, done) {
     try {
-      await apiFetch('POST', '/api/command', { cmd: name })
-    } catch (e) { return fail(e.message) }
+      await api('POST', '/api/command', { cmd: name })
+    } catch (e) {
+      return fail(e.message)
+    }
     toast(done)
     setTimeout(refresh, 600)
   }
 
-  async function clearBrowser() {
-    if (confirm('Delete the cache and cookies of all pages on the kiosk?')) await cmd('clear', 'Browser data cleared')
+  async function clearBrowser () {
+    if (confirm('Delete the cache, cookies and logins of all pages on the kiosk?')) await cmd('clear', 'Browser data cleared')
   }
 
-  async function saveSettings() {
-    try {
-      await saveAndRestart({ ...readStart(), reset_time: parseInt($('cfg-reset-time').value, 10) || 0 })
-    } catch (e) { fail('Save failed: ' + e.message) }
+  async function confirmRestart () {
+    if (confirm('Restart AVAkiOSC now? The screen is dark for a few seconds.')) await cmd('restart_app', 'Restarting…')
   }
 
-  async function saveScreensaver() {
+  async function confirmQuit () {
+    if (confirm('Quit AVAkiOSC? The kiosk goes dark, and it can only be started again on the device itself.')) await cmd('quit_app', 'AVAkiOSC was closed')
+  }
+
+  /** A switch that works at once */
+  async function toggleSetting (key, input) {
+    const value = input.checked
+    pending.add(key)
     try {
-      await saveAndRestart({ screensaver_enabled: $('cfg-screensaver-enabled').checked, screensaver_timeout: parseInt($('cfg-screensaver-timeout').value, 10) || 120, screensaver_interval: parseInt($('cfg-screensaver-interval').value, 10) || 60 })
-    } catch (e) { fail('Save failed: ' + e.message) }
+      await api('POST', '/api/config', { [key]: value })
+      toast(input.labels[0].firstChild.textContent + (value ? ': on' : ': off'))
+    } catch (e) {
+      fail(e.message)
+      input.checked = !value
+    }
+    pending.delete(key)
+    refresh() // shows the setting as it is
+  }
+
+  async function applyRotation () {
+    try {
+      const r = await api('POST', '/api/screen', { rotation: $('cfg-rotation').value })
+      toast(r.warning || 'Rotation applied')
+    } catch (e) {
+      fail(e.message)
+    }
+  }
+
+  async function loadKeyboard () {
+    try {
+      const k = await api('GET', '/api/keyboard', undefined, 15000)
+      $('tog-keyboard').checked = !!(k.enabled && k.available !== false)
+    } catch { /* stays off */ }
+  }
+
+  async function setKeyboard (enabled) {
+    try {
+      await api('POST', '/api/keyboard', { enabled })
+      toast(enabled ? 'On-screen keyboard: on' : 'On-screen keyboard: off')
+    } catch (e) {
+      fail(e.message)
+    }
+    loadKeyboard()
   }
 
   // ── Pictures of the screensaver ────────────────────────────────────────
-  async function loadScreensaver () {
+  async function loadScreensaver (isRetry) {
     try {
-      const { logo, backgrounds } = await apiFetch('GET', '/api/screensaver')
+      const { logo, backgrounds } = await api('GET', '/api/screensaver', undefined, 15000)
+      hasSaverPictures = true
       $('saver-logo').hidden = logo !== 'own'
       if (logo === 'own') $('saver-logo').src = '/api/screensaver/logo?' + Date.now()
-      $('saver-logo-text').textContent = { own: 'Your own', standard: 'The usual one', none: 'None, only the clock' }[logo]
+      $('saver-logo-text').textContent = { own: 'Your own', standard: 'The usual one', none: 'None, only the clock' }[logo] || ''
       $('saver-logo-standard').disabled = logo === 'standard'
       $('saver-logo-none').disabled = logo === 'none'
       $('saver-backgrounds').hidden = !backgrounds.length
-      $('saver-backgrounds').innerHTML = backgrounds.map((name, idx) => `<div style="position:relative;flex:none">
-        <img src="/api/screensaver/backgrounds/${name}" alt="Background ${idx + 1}" loading="lazy" style="display:block;width:160px;height:100px;object-fit:cover;border-radius:6px">
-        <button class="btn" style="position:absolute;top:6px;right:6px" aria-label="Delete background ${idx + 1}" onclick="deleteBackground('${name}')">Delete</button>
+      $('saver-backgrounds').innerHTML = backgrounds.map((name, idx) => `<div class="background">
+        <img src="/api/screensaver/backgrounds/${esc(encodeURIComponent(name))}" alt="Background ${idx + 1}" loading="lazy">
+        <button class="btn" aria-label="Delete background ${idx + 1}" onclick="${call('deleteBackground', name)}">Delete</button>
       </div>`).join('')
-    } catch (e) { fail(e.message) }
+    } catch (e) { if (!isRetry) fail(e.message) }
   }
 
   async function saverCall (method, path, message) {
     try {
-      await apiFetch(method, '/api/screensaver/' + path)
+      await api(method, '/api/screensaver/' + path)
       toast(message)
     } catch (e) { fail(e.message) }
     loadScreensaver()
   }
 
   function deleteBackground (name) {
-    if (confirm('Delete this background?')) saverCall('DELETE', 'backgrounds/' + name, 'Deleted')
+    if (confirm('Delete this background?')) saverCall('DELETE', 'backgrounds/' + encodeURIComponent(name), 'Deleted')
   }
 
   /** Any picture that this browser can read, as one that the kiosk can. Drawings (SVG) become as large as allowed. */
@@ -1407,7 +1690,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   }
 
   async function sendPicture (path, picture) {
-    const r = await fetch('/api/screensaver/' + path, { method: 'POST', body: picture })
+    const r = await fetch('/api/screensaver/' + path, { method: 'POST', headers: { 'X-AVAkiOSC': '1' }, body: picture })
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`)
   }
 
@@ -1436,216 +1719,110 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     loadScreensaver()
   }
 
-  async function saveAndRestart(settings) {
-    await apiFetch('POST', '/api/config', settings)
-    toast('Saved, the kiosk restarts…')
-    setTimeout(() => { refresh(); loadSettings(); loadApps() }, 1500)
-  }
+  // ── Commands for a control system ──────────────────────────────────────
+  const COPY_SYMBOL = '<svg class="symbol" viewBox="0 0 24 24" aria-label="Copy"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>'
 
-  async function applyRotation() {
-    const rotation = $('cfg-rotation').value
-    try {
-      const r = await apiFetch('POST', '/api/screen', { rotation })
-      toast(r.warning || 'Rotation applied')
-    } catch (e) {
-      fail(e.message)
+  const getProtocol = () => document.querySelector('[name=protocol]:checked').value
+
+  function renderCommands () {
+    if (!device) return
+    const protocol = getProtocol()
+    const hosts = [...new Set([...(device.ip_addresses || []), ...(device.mdns ? [device.hostname + '.local'] : []), device.hostname])]
+    const hostHtml = hosts.map(h => `<option>${esc(h)}</option>`).join('')
+    const select = $('target-host')
+    if (select.dataset.html !== hostHtml) {
+      const chosen = select.value || location.hostname
+      select.innerHTML = select.dataset.html = hostHtml
+      if (hosts.includes(chosen)) select.value = chosen
     }
+    const isHttp = protocol === 'http'
+    $('target-port').textContent = isHttp ? device.web_port : protocol === 'osc' ? device.osc_port : device.udp_text_port
+    $('target-url-row').hidden = !isHttp
+    $('target-url').textContent = `http://${select.value}:${device.web_port}/api/command`
+    $('target-note').textContent = isHttp ? 'Send each command as the body of a POST request, with Basic authentication: the user and password of this web admin.'
+      : protocol === 'osc' ? 'Send OSC over UDP. Enter the address and the value separately. OSC has no password.'
+        : device.needs_signature ? 'Send plain text over UDP. This device needs a signature (HMAC-SHA256, hex) after every command, because hmac_secret is set.'
+          : 'Send plain text over UDP, one command in each packet.'
+    const samples = { url: $('sample-url').value.trim() || 'https://example.com', name: $('sample-app').value.trim() || 'my-app', seconds: Number($('sample-seconds').value) || 0 }
+    const list = COMMANDS.filter(c => isHttp || !c.isOnlyHttp)
+    const reason = (c) => c.feature ? whyNot(device.features, c.feature) : ''
+    const html = [...new Set(list.map(c => c.group))].map(group => `<h3>${group}</h3><div class="group">${list.filter(c => c.group === group).map(c =>
+      `<div class="command"><strong>${c.title}</strong><small class="muted"> ${c.text}</small>${reason(c) ? `<small class="muted reason">${esc(reason(c))}</small>` : ''}<div class="lines">${commandLines(c, protocol, samples).map(({ label, text }) =>
+        `<button class="copy" data-copy="${esc(text)}" title="Copy" ${reason(c) ? 'disabled' : ''}><code>${esc(text)}</code>${label ? `<span>${label}</span>` : ''}${COPY_SYMBOL}</button>`).join('')}</div></div>`).join('')}</div>`).join('')
+    const box = $('commands-list')
+    if (box.dataset.html !== html) box.innerHTML = box.dataset.html = html
+    $('commands-all').dataset.copy = [`${select.value} ${protocol.toUpperCase()} port ${$('target-port').textContent}`,
+      ...list.filter(c => !reason(c)).map(c => `${c.title}: ${commandLines(c, protocol, samples).map(l => l.text).join(protocol === 'osc' ? ' ' : ' | ')}`)].join(String.fromCharCode(10))
   }
 
-  async function setInput(name, value) {
-    try {
-      await apiFetch('POST', '/api/input', { [name]: value })
-      toast('Saved')
-    } catch (e) {
-      fail(e.message)
-    }
-    loadSettings()
-  }
-
-  async function setSwitch(name, label, value) {
-    try {
-      await apiFetch('POST', '/api/command', { cmd: name, params: { value: value ? 1 : 0 } })
-      toast(label + (value ? ': on' : ': off'))
-    } catch (e) { fail(e.message) }
-    setTimeout(refresh, 1000)
-  }
-
-  async function setWatchdog(value) {
-    try {
-      await apiFetch('POST', '/api/config', { watchdog: value })
-      toast(value ? 'Watchdog: on' : 'Watchdog: off')
-    } catch (e) { fail(e.message) }
-    refresh()
-  }
-
-  async function saveName() {
-    try {
-      await apiFetch('POST', '/api/config', { mdns_name: $('cfg-mdns-name').value.trim() })
-      toast('Name saved')
-    } catch (e) { fail('Save failed: ' + e.message) }
-    loadSettings()
-  }
-
-  async function confirmRestart() {
-    if (confirm('Restart AVAkiOSC now? The screen is dark for a few seconds.')) await cmd('restart_app', 'Restarting…')
-  }
-
-  // ── Reload Scheduler + NTP ─────────────────────────────────────────────
-  const DAY_NAMES = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat']
-  let schedules = []
-
-  function renderSchedules (list) {
-    schedules = list.map(e => ({ ...e }))  // deep copy
-    const container = $('sched-list')
-    if (!schedules.length) {
-      container.innerHTML = '<div class="row muted">No times yet</div>'
-      return
-    }
-    container.innerHTML = schedules.map((entry, idx) => `
-      <div class="row" id="sched-${idx}" style="flex-wrap:wrap">
-        <div class="actions">
-          <input type="time" aria-label="Time" value="${esc(entry.time || '08:00')}" onchange="updateSchedField(${idx},'time',this.value)">
-          <select aria-label="How often" style="width:auto" onchange="updateSchedField(${idx},'type',this.value)">
-            <option value="daily" ${entry.type === 'daily' ? 'selected' : ''}>Every day</option>
-            <option value="weekly" ${entry.type === 'weekly' ? 'selected' : ''}>On these days</option>
-          </select>
-          <div class="days" id="sched-days-${idx}" style="${entry.type === 'weekly' ? '' : 'display:none'}">${dayButtons(idx)}</div>
-        </div>
-        <input type="checkbox" role="switch" class="switch" aria-label="Use this time" ${entry.enabled ? 'checked' : ''} onchange="toggleSchedEnabled(${idx},this.checked)">
-        <button class="btn btn-danger" onclick="deleteSchedule(${idx})">Remove</button>
-      </div>`).join('')
-  }
-
-  const dayButtons = (idx) => DAY_NAMES.map((name, day) =>
-    `<button class="day" aria-pressed="${(schedules[idx].days || []).includes(day)}" onclick="toggleDay(${idx},${day})">${name}</button>`).join('')
-
-  function addSchedule () {
-    schedules.push({ enabled: true, time: '08:00', type: 'daily', days: [1,2,3,4,5] })
-    renderSchedules(schedules)
-  }
-
-  function deleteSchedule (idx) {
-    schedules.splice(idx, 1)
-    renderSchedules(schedules)
-  }
-
-  function toggleSchedEnabled (idx, val) {
-    schedules[idx].enabled = val
-  }
-
-  function updateSchedField (idx, key, val) {
-    schedules[idx][key] = val
-    if (key === 'type') {
-      const daysRow = $(`sched-days-${idx}`)
-      if (daysRow) daysRow.style.display = val === 'weekly' ? '' : 'none'
-    }
-  }
-
-  function toggleDay (idx, day) {
-    const days = schedules[idx].days || []
-    const pos = days.indexOf(day)
-    if (pos >= 0) days.splice(pos, 1); else days.push(day)
-    schedules[idx].days = days
-    const box = $(`sched-days-${idx}`)
-    box.innerHTML = dayButtons(idx)
-    box.children[day].focus()
-  }
-
-  async function saveSchedulerNtp () {
-    try {
-      await apiFetch('POST', '/api/config', {
-        ntp_server:       $('cfg-ntp').value.trim(),
-        reload_schedules: schedules
-      })
-      toast('Saved')
-    } catch (e) {
-      fail('Save failed: ' + e.message)
-    }
-  }
-
-  async function syncNtpNow () {
-    try {
-      await apiFetch('POST', '/api/command', { cmd: 'sync_ntp' })
-      toast('Setting the clock…')
-    } catch (e) {
-      fail('Sync failed: ' + e.message)
-    }
-  }
-
-  async function loadKeyboard() {
-    try {
-      const k = await apiFetch('GET', '/api/keyboard')
-      $('tog-keyboard').checked = k.enabled
-      $('tog-keyboard').disabled = k.available === false
-      if (k.available === false) $('kbd-label').textContent = 'Not installed, because no touchscreen was connected'
-    } catch (e) { /* ignore */ }
-  }
-
-  async function setKeyboard(enabled) {
-    try {
-      await apiFetch('POST', '/api/keyboard', { enabled })
-      toast(enabled ? 'On-screen keyboard: on' : 'On-screen keyboard: off')
-    } catch (e) {
-      fail(e.message)
-    }
-    loadKeyboard()
-  }
-
-  function esc(v) {
-    return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
-  }
-
-  let appsState = null
+  // ── Apps ───────────────────────────────────────────────────────────────
   let appsShown = false
   let openPanel = null   // { name, kind: 'log' | 'data' }
+  let uploading = false
 
-  function appStatePill(a) {
-    if (a.status === 'installing') return '<span class="pill warn">installing…</span>'
-    if (a.status === 'failed') return '<span class="pill bad">install failed</span>'
-    if (a.state === 'active') return '<span class="pill ok">running</span>'
-    if (a.state === 'auto-restart') return '<span class="pill bad">exited, restarting…</span>'
-    if (a.state === 'activating' || a.state === 'reloading') return '<span class="pill warn">starting…</span>'
-    if (a.state === 'failed') return '<span class="pill bad">crashed</span>'
-    if (a.state === 'unknown') return '<span class="pill">unknown</span>'
-    return '<span class="pill">stopped</span>'
+  const appPath = (name, action) => `/api/apps/${encodeURIComponent(name)}${action ? '/' + action : ''}`
+
+  /** A change to the apps. The list is loaded again, whatever came of it. */
+  async function appsCall (method, path, body, done) {
+    try {
+      await api(method, path, body)
+      if (done) toast(done)
+      return true
+    } catch (e) {
+      fail(e.message)
+      return false
+    } finally {
+      loadApps()
+    }
   }
 
-  function renderAppsPages() {
-    const d = appsState
-    if (!d) return
-    const rt = d.runtime
-    $('apps-runtime').textContent = rt.installing ? 'Installing Node.js…'
-      : rt.installed ? `Node.js ${rt.node_version} · npm ${rt.npm_version || '?'}`
-      : 'Node.js is not installed'
-    const rtBtn = $('apps-runtime-btn')
-    rtBtn.hidden = (rt.installed && !rt.install_failed) || rt.installing
-    rtBtn.textContent = rt.install_failed ? 'Try again' : 'Install Node.js'
-    const rtLog = $('apps-runtime-log')
-    rtLog.hidden = !rt.log
-    rtLog.textContent = rt.log || ''
-    $('apps-toggle').checked = d.enabled
-    $('apps-body').hidden = !d.enabled
-    const projects = d.apps.filter(a => a.roomwire)
-    const others = d.apps.filter(a => !a.roomwire)
+  const setAppsEnabled = (enabled) => appsCall('POST', '/api/apps/-/enabled', { enabled }, enabled ? 'Apps switched on' : 'All apps stopped')
+  const installRuntime = () => appsCall('POST', '/api/apps/-/runtime', undefined, 'Downloading Node.js…')
+
+  const loadApps = once(async () => {
+    try { appsState = await api('GET', '/api/apps', undefined, 20000) } catch { return }
+    showApps()
+    if (openPanel && !appsState.apps.some(a => a.name === openPanel.name)) openPanel = null
+    if (openPanel && openPanel.kind === 'log') await loadLog()
+    if (openPanel && openPanel.kind === 'data') await loadOutputs()
+  })
+
+  function showApps () {
+    const { enabled, runtime, apps } = appsState
+    $('apps-runtime').textContent = runtime.installing ? 'Installing Node.js…'
+      : runtime.installed ? `Node.js ${runtime.node_version} · npm ${runtime.npm_version || '?'}` : 'Node.js is not installed'
+    const isOffered = !runtime.installing && (!runtime.installed || runtime.install_failed || !!(device && whyNot(device.features, 'install_node')))
+    $('apps-runtime-btn').hidden = !isOffered
+    $('apps-runtime-btn').textContent = runtime.install_failed ? 'Try again' : 'Install Node.js'
+    $('apps-runtime-log').hidden = !runtime.log
+    $('apps-runtime-log').textContent = runtime.log || ''
+    $('apps-toggle').checked = enabled
+    $('apps-body').hidden = !enabled
+
+    $('room-runtime').hidden = runtime.installed && !runtime.installing
+    $('room-runtime-text').textContent = runtime.installing ? 'Is being downloaded…' : runtime.install_failed ? 'The download failed. Its log is on the Apps page' : 'Rooms need it. It is downloaded from nodejs.org'
+    $('room-runtime-btn').hidden = !!runtime.installing
+    $('room-runtime-btn').textContent = runtime.install_failed ? 'Try again' : 'Install Node.js'
+
+    const projects = apps.filter(a => a.roomwire)
+    const others = apps.filter(a => !a.roomwire)
     if (!appsShown) { // later they stay as the user left them
       $('app-add').open = !others.length
       $('room-add').open = !projects.length
     }
     appsShown = true
     $('apps-empty').hidden = !!others.length
-    $('apps-rows').hidden = !others.length
+    $('apps-list').hidden = !others.length
     $('rooms-empty').hidden = !!projects.length
-    $('room-import').disabled = !rt.installed || uploading
-    $('room-runtime').hidden = rt.installed && !rt.installing
-    $('room-runtime-text').textContent = rt.installing ? 'Is being downloaded…' : rt.install_failed ? 'The download failed. Its log is on the Apps page' : 'Rooms need it. It is downloaded from nodejs.org'
-    $('room-runtime-btn').hidden = rt.installing
-    $('app-upload-btn').disabled = !rt.installed || uploading
+    if (!uploading) $('app-upload').disabled = $('room-import').disabled = !runtime.installed
 
-    $('app-names').innerHTML = d.apps.map(a => `<option value="${esc(a.name)}">`).join('')
-    if (!$('sample-app').value && document.activeElement !== $('sample-app') && d.apps.length) $('sample-app').value = d.apps[0].name
-
-    renderApps($('apps-rows'), others, 'app', appHead)
+    $('app-names').innerHTML = apps.map(a => `<option value="${esc(a.name)}">`).join('')
+    if (!$('sample-app').value && document.activeElement !== $('sample-app') && apps.length) $('sample-app').value = apps[0].name
+    renderApps($('apps-list'), others, 'app', appHead)
     renderApps($('rooms-list'), projects, 'app group project', projectHead)
+    renderStartApps()
+    applyFeatures()
+    renderCommands()
   }
 
   /** Only the head of each app is drawn again, so that a form stays as it is while somebody types. */
@@ -1669,248 +1846,163 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   /** The app that loads at the start */
   const isHome = (a) => appsState.home === a.name
 
+  const button = (code, label, on = true, look = '') => `<button class="btn ${look}" ${on ? '' : 'disabled'} onclick="${code}">${label}</button>`
+
   /** Green while it is on. An app that lost its page can still be switched off. */
   function startButton (a, isReady, page) {
     const isOn = isHome(a) && (page === undefined || pageOf(a) === page)
-    return `<button class="btn" aria-pressed="${isOn}" ${isOn || isReady ? '' : 'disabled'} onclick="${esc(`loadAtStart('${a.name}', ${!isOn}, ${JSON.stringify(page)})`)}">Load at start</button>`
+    return `<button class="btn" aria-pressed="${isOn}" ${isOn || isReady ? '' : 'disabled'} onclick="${call('loadAtStart', a.name, !isOn, page)}">Load at start</button>`
   }
 
   async function loadAtStart (name, enabled, page) {
-    if (enabled && !confirm('Load this at every start, and restart the kiosk now?')) return
-    if (await appsCall(`${name}/home`, { enabled, page })) toast(enabled ? 'Loads at the start now' : 'No longer starts by itself. The website loads at the next start')
-    await loadSettings()
-    loadApps()
+    const done = enabled ? 'Loads at the start now' : 'No longer starts by itself. The website loads at the start'
+    if (!await appsCall('POST', appPath(name, 'home'), { enabled, page }, done)) return
+    const c = await getConfig().catch(() => null)
+    if (c && isLoaded) loadStart(c) // an address that somebody is typing stays
+    refresh()
   }
 
-  const autostartSwitch = (a) => `<label class="actions muted end" ${isHome(a) ? 'title="Always on for what loads at the start"' : ''}>Autostart <input type="checkbox" role="switch" class="switch" ${a.autostart || isHome(a) ? 'checked' : ''} ${isHome(a) ? 'disabled' : ''} onchange="appAction('${a.name}', 'autostart', {enabled: this.checked})"></label>`
+  const autostartSwitch = (a) => `<label class="actions muted end" ${isHome(a) ? 'title="Always on for what loads at the start"' : ''}>Start with AVAkiOSC <input type="checkbox" role="switch" class="switch" ${a.autostart || isHome(a) ? 'checked' : ''} ${isHome(a) ? 'disabled' : ''} onchange="${esc(`setAutostart(${JSON.stringify(a.name)}, this)`)}"></label>`
 
-  function appHead(a) {
-    const n = esc(a.name)
-    const running = ['active', 'activating', 'auto-restart'].includes(a.state)
-    const ready = a.status === 'ready'
+  async function setAutostart (name, input) {
+    const enabled = input.checked
+    const done = `${name}: ${enabled ? 'starts' : 'no longer starts'} with AVAkiOSC`
+    if (!await appsCall('POST', appPath(name, 'autostart'), { enabled }, done)) input.checked = !enabled
+  }
+
+  const messages = (a) => `${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}`
+
+  function appHead (a) {
+    const [text, look] = appPill(a)
+    const { isInstalled, isOn, canShow, canRestart } = appRules(a)
     const link = a.url && a.url.replace('//localhost:', `//${location.hostname}:`)
-    const sub = [a.kind === 'node-red' ? 'Node-RED' : 'Node.js', a.version ? 'v' + a.version : '', 'port ' + a.port, a.description || ''].filter(Boolean).join(' · ')
-    const act = (action, label, on, look = '') => `<button class="btn ${look}" ${on ? '' : 'disabled'} onclick="appAction('${n}', '${action}')">${label}</button>`
-    return `<div class="app-head"><strong>${n}</strong>${appStatePill(a)}<span class="muted">${esc(sub)}</span>
-        ${link && a.state === 'active' ? `<a href="${esc(link)}" target="_blank" rel="noopener">Open here</a>` : ''}</div>
-      ${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}${ready && !a.url ? '<div class="app-note">No page found. To show the app on the kiosk, enter its page under Data.</div>' : ''}
+    const act = (action, label, on, look) => button(call('appAction', a.name, action), label, on, look)
+    return `<div class="app-head">
+        <strong>${esc(a.name)}</strong><span class="pill ${look}">${text}</span>
+        <span class="muted">${esc([a.kind === 'node-red' ? 'Node-RED' : 'Node.js', a.version && 'v' + a.version, 'port ' + a.port, a.description].filter(Boolean).join(' · '))}</span>
+        ${/^https?:\/\//i.test(link) && a.state === 'active' ? `<a href="${esc(link)}" target="_blank" rel="noopener">Open here</a>` : ''}
+      </div>
+      ${messages(a)}${a.status === 'ready' && !a.url ? '<div class="app-note">No page found. To show the app on the kiosk, enter its page under Data.</div>' : ''}
       <div class="actions">
-        ${act('show', 'Show on kiosk', running && a.url, 'btn-primary')}
-        ${running ? act('stop', 'Stop', true) : act('start', 'Start', ready)}
-        ${act('restart', 'Restart', ready)}
-        ${startButton(a, ready && !!a.url)}
-        <button class="btn" onclick="togglePanel('${n}', 'data')">Data</button>
-        <button class="btn" onclick="togglePanel('${n}', 'log')">Log</button>
+        ${act('show', 'Show on kiosk', canShow, 'btn-primary')}
+        ${a.status === 'failed' ? act('retry', 'Try again') : isOn ? act('stop', 'Stop') : act('start', 'Start', isInstalled)}
+        ${act('restart', 'Restart', canRestart)}
+        ${startButton(a, canShow)}
+        ${button(call('togglePanel', a.name, 'data'), 'Data')}
+        ${button(call('togglePanel', a.name, 'log'), 'Log')}
         ${act('reinstall', 'Reinstall', a.status !== 'installing')}
         ${autostartSwitch(a)}
-        <button class="btn btn-danger" ${a.status === 'installing' ? 'disabled' : ''} onclick="deleteApp('${n}')">Delete…</button>
+        ${button(call('deleteApp', a.name), 'Delete…', true, 'btn-danger')}
       </div>`
   }
 
   // ── Roomwire ───────────────────────────────────────────────────────────
   function projectHead (a) {
-    const { title, rooms, core } = a.roomwire
-    const isOn = ['active', 'activating', 'auto-restart'].includes(a.state)
-    const isReady = a.status === 'ready' && !!a.url
-    const button = (code, label, on = true, look = '') => `<button class="btn ${look}" ${on ? '' : 'disabled'} onclick="${esc(code)}">${label}</button>`
-    const act = (action, label, on) => button(`appAction('${a.name}', '${action}')`, label, on)
+    const [text, look] = appPill(a)
+    const { title, rooms = [], core } = a.roomwire
+    const { isInstalled, isOn, canShow, canRestart } = appRules(a)
+    const act = (action, label, on) => button(call('appAction', a.name, action), label, on)
     const row = (page, name, note) => `<div class="row"><span>${esc(name)}${note ? `<small>${esc(note)}</small>` : ''}</span><span class="control">
-        ${button(`showRoom('${a.name}', ${JSON.stringify(page)})`, 'Show on kiosk', isReady, 'btn-primary')}
-        ${startButton(a, isReady, page)}</span></div>`
+        ${button(call('showRoom', a.name, page), 'Show on kiosk', canShow, 'btn-primary')}
+        ${startButton(a, canShow, page)}</span></div>`
     const pages = rooms.map(r => ['/' + encodeURIComponent(r.id), r.title === r.id ? 'Room ' + r.id : r.title])
     if (rooms.length > 1) pages.push(['/', 'List of rooms', 'To choose a room on the screen'])
     // Another page may have been entered under Startup. It needs a button too, to switch it off
     if (isHome(a) && !pages.some(([page]) => page === pageOf(a))) pages.push([pageOf(a), 'Page ' + pageOf(a)])
-    return `<div class="app-head"><strong>${esc(title || a.name)}</strong>${appStatePill(a)}</div>
-      ${a.error ? `<div class="app-err">${esc(a.error)}</div>` : ''}${a.note ? `<div class="app-note">${esc(a.note)}</div>` : ''}
+    return `<div class="app-head"><strong>${esc(title || a.name)}</strong><span class="pill ${look}">${text}</span></div>
+      ${messages(a)}
       <div class="row"><span>Q-SYS Core</span><span class="value">${esc(core || (isOn ? 'connecting…' : '—'))}</span></div>
       ${pages.map(page => row(...page)).join('')}
       <div class="actions">
-        ${button(`togglePanel('${a.name}', 'data')`, 'Connection')}
-        ${button(`togglePanel('${a.name}', 'log')`, 'Log')}
-        ${a.status === 'failed' ? act('reinstall', 'Try again') : isOn ? act('stop', 'Stop') + act('restart', 'Restart', isReady) : act('start', 'Start', isReady)}
+        ${button(call('togglePanel', a.name, 'data'), 'Connection')}
+        ${button(call('togglePanel', a.name, 'log'), 'Log')}
+        ${a.status === 'failed' ? act('retry', 'Try again') : isOn ? act('stop', 'Stop') + act('restart', 'Restart', canRestart) : act('start', 'Start', isInstalled)}
         ${autostartSwitch(a)}
-        <button class="btn btn-danger" onclick="deleteApp('${a.name}')">Delete…</button>
+        ${button(call('deleteApp', a.name), 'Delete…', true, 'btn-danger')}
       </div>`
   }
 
-  async function showRoom (name, page) {
-    if (await appsCall(`${name}/show`, { page })) toast('Shown on the kiosk')
+  const showRoom = (name, page) => appsCall('POST', appPath(name, 'show'), { page }, 'Shown on the kiosk')
+
+  function appAction (name, action) {
+    const done = { show: 'shown on the kiosk', stop: 'stopped', start: 'started', restart: 'restarted', retry: 'is being installed', reinstall: 'is being installed' }
+    return appsCall('POST', appPath(name, action), {}, `${name} ${done[action]}`)
   }
 
-  function importProject () {
-    const file = $('room-file').files[0]
-    if (!file) return fail('Choose the package from Roomwire Studio')
-    upload(file, { kind: 'roomwire' }, $('room-import'), 'Import', () => {
-      $('room-file').value = ''
-      $('room-add').open = false
-      return 'Imported. Enter the address of the Q-SYS Core under Connection'
-    }, 'data')
+  async function deleteApp (name) {
+    if (!confirm(`Delete ${name} with its data?`)) return
+    // loadApps closes the panel of an app that is gone
+    return appsCall('DELETE', appPath(name), undefined, `${name} deleted`)
   }
 
-  async function loadApps() {
-    try {
-      appsState = await apiFetch('GET', '/api/apps')
-      renderAppsPages()
-      renderStartApps()
-      renderCommands()
-      if (openPanel && openPanel.kind === 'log') loadLog()
-      if (openPanel && openPanel.kind === 'data') loadOutputs()
-    } catch (e) { /* ignore */ }
-  }
-
-  async function setAppsEnabled(enabled) {
-    try {
-      await apiFetch('POST', '/api/apps/enabled', { enabled })
-      toast(enabled ? 'Apps switched on' : 'All apps stopped')
-    } catch (e) { fail(e.message) }
-    loadApps()
-  }
-
-  async function installRuntime() {
-    try {
-      await apiFetch('POST', '/api/apps/runtime')
-      toast('Downloading Node.js…')
-    } catch (e) { fail(e.message) }
-    loadApps()
-  }
-
-  async function appAction(name, action, body) {
-    try {
-      await apiFetch('POST', `/api/apps/${encodeURIComponent(name)}/${action}`, body || {})
-      toast(`${name}: ${action === 'show' ? 'showing in kiosk' : action === 'autostart' ? 'autostart saved' : action + ' ok'}`)
-    } catch (e) { fail(`${name}: ${e.message}`) }
-    loadApps()
-  }
-
-  async function deleteApp(name) {
-    if (!confirm(`Delete ${name}? This stops it and removes its files.`)) return
-    try {
-      await apiFetch('DELETE', `/api/apps/${encodeURIComponent(name)}`)
-      toast(`${name} deleted`)
-      if (openPanel && openPanel.name === name) openPanel = null
-    } catch (e) { fail(`${name}: ${e.message}`) }
-    loadApps()
-  }
-
-  // ── Folders ────────────────────────────────────────────────────────────
-  /** Puts the files of a chosen folder into a .tar, which both kiosks can open. The files are only read during the upload. */
-  function packFolder (files) {
-    const paths = files.map(f => f.webkitRelativePath)
-    const top = paths[0].split('/')[0]
-    // Like the kiosk, which opens the only folder in a folder
-    const wanted = paths.filter(name => !/\\/\\.git\\/|[\\x00-\\x1f]|\\.DS_Store$/.test(name))
-    const isWanted = new Set(wanted)
-    let root = `${top}/`
-    for (let next; wanted.length; root = next) {
-      next = root + wanted[0].slice(root.length).split('/')[0] + '/'
-      if (!wanted.every(name => name.startsWith(next))) break
-    }
-    const has = name => paths.includes(root + name)
-    // The browser cannot pass on which files are programs or links, so npm has to install the modules again.
-    // Packages of BrightSign Pack and finished projects of Roomwire are not installed, they need theirs.
-    const skipsModules = has('package.json') && !has('brightsign-start.js') && !has('ui/.output/public/index.html')
-    const encoder = new TextEncoder()
-    const parts = []
-    const add = (name, content, size, type) => {
-      const header = new Uint8Array(512)
-      const put = (text, at) => header.set(encoder.encode(text), at)
-      const octal = (number, length) => number.toString(8).padStart(length, '0')
-      put(name, 0)
-      put('0000755\\0' + '0000000\\0' + '0000000\\0' + octal(size, 11) + '\\0' + octal(Math.floor(Date.now() / 1000), 11) + '\\0' + '        ' + type, 100)
-      put('ustar\\0' + '00' + 'avakiosc', 257) // the last is the owner, by which the kiosk knows these files
-      put(octal(header.reduce((sum, byte) => sum + byte, 0), 6) + '\\0 ', 148)
-      parts.push(header, content, new Uint8Array((512 - size % 512) % 512))
-    }
-    files.forEach((file, i) => {
-      const name = paths[i]
-      if (!isWanted.has(name) || (skipsModules && name.startsWith(`${root}node_modules/`))) return
-      if (/^[\\x20-\\x7e]{1,100}$/.test(name)) return add(name, file, file.size, '0')
-      // Long names and other characters go into a record of their own, which starts with its own length
-      const record = encoder.encode(` path=${name}\\n`)
-      let length = record.length
-      while (String(length).length + record.length !== length) length = String(length).length + record.length
-      const pax = encoder.encode(`${length} path=${name}\\n`)
-      add('pax', pax, pax.length, 'x')
-      add(`file${i}`, file, file.size, '0')
-    })
-    parts.push(new Uint8Array(1024))
-    return new File(parts, `${top}.tar`)
-  }
-
+  // ── Uploads ────────────────────────────────────────────────────────────
   /** Only one of the two can be uploaded. */
   function clearOther (id) {
     if ($(id).value) $(id).value = ''
   }
 
-  let uploading = false
-  function uploadApp() {
-    const folder = [...$('app-folder').files]
+  function uploadApp () {
     const pasted = $('app-paste').value.trim()
+    const folder = [...$('app-folder').files]
     const file = $('app-file').files[0] || (folder.length && packFolder(folder)) || (pasted && new File([pasted], 'flows.json'))
     if (!file) return fail('Choose a file or a folder, or paste flows')
-    upload(file, { name: $('app-name').value.trim(), port: $('app-port').value.trim() }, $('app-upload-btn'), 'Upload', (r) => {
+    upload(file, { filename: file.name, name: $('app-name').value.trim(), port: $('app-port').value.trim() }, $('app-upload'), 'Upload', (r) => {
       for (const id of ['app-file', 'app-folder', 'app-name', 'app-port', 'app-paste']) $(id).value = ''
       $('app-add').open = false
       return `${r.name} ${r.replaced ? 'replaced' : 'uploaded'} on port ${r.port}, installing…`
     }, 'log')
   }
 
+  function importProject () {
+    const file = $('room-file').files[0]
+    if (!file) return fail('Choose the package from Roomwire Studio')
+    upload(file, { kind: 'roomwire', filename: file.name }, $('room-import'), 'Import', () => {
+      $('room-file').value = ''
+      $('room-add').open = false
+      return 'Imported. Enter the address of the Q-SYS Core under Connection'
+    }, 'data')
+  }
+
   /** onDone returns what to say, and then the panel of the app opens. */
-  function upload (file, fields, button, label, onDone, panel) {
-    const form = new FormData()
-    for (const [name, value] of Object.entries(fields)) form.append(name, value)
-    form.append('file', file)
-    uploading = button.disabled = true
+  function upload (file, query, button, label, onDone, panel) {
+    const TOO_LARGE = 'Upload failed: The file is larger than 1 GB'
+    if (file.size > 1024 * 1024 * 1024) return fail(TOO_LARGE)
     const xhr = new XMLHttpRequest()
-    xhr.open('POST', '/api/apps')
-    xhr.upload.onprogress = e => { button.textContent = e.loaded < e.total ? Math.floor(100 * e.loaded / e.total) + ' %' : 'Unpacking…' }
-    xhr.onloadend = async () => {
-      uploading = button.disabled = false
+    const finish = (message, isError) => {
+      uploading = false
+      button.disabled = false
       button.textContent = label
+      toast(message, isError)
+    }
+    uploading = true
+    button.disabled = true
+    xhr.open('POST', '/api/apps?' + new URLSearchParams(query))
+    xhr.setRequestHeader('X-AVAkiOSC', '1')
+    xhr.upload.onprogress = e => { button.textContent = e.loaded < e.total ? Math.floor(100 * e.loaded / e.total) + ' %' : 'Unpacking…' }
+    xhr.onerror = () => { finish('Upload failed: no connection, or a file could not be read', true); loadApps() }
+    xhr.onload = async () => {
       let r = {}
-      try { r = JSON.parse(xhr.responseText) } catch (e) { /* ignore */ }
-      if (xhr.status !== 200 || !r.ok) {
-        fail('Upload failed: ' + (r.error || `HTTP ${xhr.status || 'connection lost'}`))
+      try { r = JSON.parse(xhr.responseText) } catch { /* shown as status */ }
+      if (!r.ok) {
+        finish(xhr.status === 413 ? TOO_LARGE : 'Upload failed: ' + (r.error || `HTTP ${xhr.status}`), true)
         return loadApps()
       }
-      toast(onDone(r))
+      finish(onDone(r))
       await loadApps()
       if (!openPanel || openPanel.name !== r.name || openPanel.kind !== panel) togglePanel(r.name, panel)
     }
-    xhr.send(form)
+    xhr.send(file)
   }
 
-  function inputField (i) {
-    const attributes = Object.entries(i.attributes || {}).map(([k, v]) => v === true ? k : v === false ? '' : `${k}="${esc(v)}"`).join(' ')
-    const common = `aria-label="${esc(i.label)}" data-input="${esc(i.name)}" data-type="${esc(i.type)}" data-old="${esc(i.value || '')}" data-found="${i.is_found ? 1 : ''}"`
-    let field
-    if (i.type === 'select') {
-      // Without a valid value nothing is chosen, so that saving does not choose the first one
-      const isKnown = Object.hasOwn(i.options || {}, i.value)
-      field = `<select ${isKnown ? common : common.replace(/data-old="[^"]*"/, 'data-old=""')}>${isKnown ? '' : '<option value="" selected></option>'}${Object.entries(i.options || {}).map(([k, v]) => `<option value="${esc(k)}" ${k === i.value ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>`
-    } else if (i.type === 'secret') {
-      field = `<input type="password" autocomplete="new-password" ${common} ${attributes.replace('required', '')} placeholder="${i.is_set ? '•••••• (set, leave empty to keep)' : 'not set'}">`
-    } else {
-      field = `<input type="${i.type === 'number' ? 'number' : 'text'}" ${i.type === 'number' && !/step=/.test(attributes) ? 'step="any"' : ''} ${common} value="${esc(i.value || '')}" ${attributes}>`
-    }
-    const reset = i.is_entered ? ` <a href="#" onclick="removeInput('${esc(i.name)}');return false">${i.is_extra ? 'remove' : 'reset'}</a>` : ''
-    return `<div class="field"><label>${esc(i.label)}${reset}</label>${field}${i.hint ? `<small>${esc(i.hint)}</small>` : ''}</div>`
-  }
-
-  async function appsCall(action, body) {
-    try {
-      await apiFetch('POST', '/api/apps/' + action, body)
-      return true
-    } catch (e) {
-      fail(e.message)
-      return false
-    }
-  }
-
+  // ── Log and data of an app ─────────────────────────────────────────────
   function togglePanel (name, kind) {
+    if (!$('approw-' + name)) return
     const isSame = openPanel && openPanel.name === name && openPanel.kind === kind
-    if (openPanel && $('approw-' + openPanel.name)) $('approw-' + openPanel.name).lastElementChild.hidden = true
+    const old = openPanel && $('approw-' + openPanel.name)
+    if (old) {
+      old.lastElementChild.hidden = true
+      old.lastElementChild.replaceChildren() // or its fields would be there twice
+    }
     openPanel = isSame ? null : { name, kind }
     if (isSame) return
     const panel = $('approw-' + name).lastElementChild
@@ -1922,7 +2014,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   async function loadLog () {
     const { name } = openPanel
     try {
-      const { log } = await apiFetch('GET', `/api/apps/${name}/log`)
+      const { log } = await api('GET', appPath(name, 'log'), undefined, 15000)
       const box = $('approw-' + name).querySelector('.log-box')
       if (!box || box.textContent === log) return
       const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 20
@@ -1934,7 +2026,8 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   async function loadData () {
     const { name } = openPanel
     let d
-    try { d = await apiFetch('GET', `/api/apps/${name}/data`) } catch (e) { return fail(e.message) }
+    try { d = await api('GET', appPath(name, 'data')) } catch (e) { return fail(e.message) }
+    if (openPanel?.name !== name || openPanel.kind !== 'data') return // closed meanwhile
     const panel = $('approw-' + name).lastElementChild
     const { roomwire } = appsState.apps.find(a => a.name === name) || {}
     panel.innerHTML = roomwire ? projectForm(d) : `<form onsubmit="saveData();return false">
@@ -1961,26 +2054,34 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 
   async function loadOutputs () {
     try {
-      const { outputs } = await apiFetch('GET', `/api/apps/${openPanel.name}/data`)
+      const { outputs } = await api('GET', appPath(openPanel.name, 'data'), undefined, 15000)
       if ($('app-outputs')) renderOutputs(outputs)
     } catch { /* deleted meanwhile */ }
   }
 
+  /** Not when another panel was opened meanwhile: what is typed there stays. */
+  function reloadData (name) {
+    if (openPanel?.name === name && openPanel.kind === 'data') loadData()
+  }
+
   async function saveData () {
+    if (!openPanel) return
     const { name } = openPanel
     const fields = [...$('approw-' + name).querySelectorAll('[data-input]')].filter(f => f.value !== f.dataset.old)
     // Empty means "the default of the app" for a variable that was only found in it, and that is not an empty text
     const inputs = fields.map(f => f.dataset.found && !f.value ? { name: f.dataset.input, remove: true } : { name: f.dataset.input, value: f.value, type: f.dataset.type })
     if ($('new-name') && $('new-name').value.trim()) inputs.push({ name: $('new-name').value.trim(), value: $('new-value').value })
     const page = $('app-page')
-    if (page && page.value !== page.dataset.old && !await appsCall(`${name}/page`, { page: page.value })) return
-    if (inputs.length && !await appsCall(`${name}/inputs`, { inputs })) return
+    if (page && page.value !== page.dataset.old && !await appsCall('POST', appPath(name, 'page'), { page: page.value })) return
+    if (inputs.length && !await appsCall('POST', appPath(name, 'inputs'), { inputs })) return
     toast('Saved')
-    loadData()
+    reloadData(name)
   }
 
   async function removeInput (input) {
-    if (await appsCall(`${openPanel.name}/inputs`, { inputs: [{ name: input, remove: true }] })) loadData()
+    if (!openPanel) return
+    const { name } = openPanel
+    if (await appsCall('POST', appPath(name, 'inputs'), { inputs: [{ name: input, remove: true }] })) reloadData(name)
   }
 
   // ── IP settings ────────────────────────────────────────────────────────
@@ -1989,30 +2090,31 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   let netTrial = null   // { device, mode, address, before, is_applied, seconds, ending: '', 'keep' or 'undo' }
 
   async function loadNetwork () {
-    try {
-      const data = await apiFetch('GET', '/api/network')
-      netInterfaces = data.interfaces
-      if (!netInterfaces.length) throw new Error('This device manages its network with another program than systemd-networkd, NetworkManager or /etc/network/interfaces. Change its address there.')
-      const selected = $('net-iface').value
-      $('net-iface').innerHTML = netInterfaces.map((iface, idx) => `<option value="${idx}">${esc(iface.device)} — ${esc(iface.connection)}${iface.is_up ? '' : ' (not connected)'}</option>`).join('')
-      const idx = netInterfaces[selected] ? selected : Math.max(netInterfaces.findIndex(i => i.is_up), 0)
-      $('net-iface').value = idx
-      showNetInterface(idx)
-      if (data.trial && !netTrial) followTrial(data.trial)
-    } catch (e) {
-      $('net-ui').style.display = 'none'
-      $('net-unsupported').style.display = 'block'
-      $('net-unsupported').textContent = e.message
-    }
+    let data = {}
+    let problem = ''
+    try { data = await api('GET', '/api/network', undefined, 30000) } catch (e) { problem = e.message }
+    netInterfaces = data.interfaces || []
+    const selected = $('net-iface').value
+    $('net-iface').innerHTML = netInterfaces.map((iface, idx) => `<option value="${idx}">${esc(iface.device)} — ${esc(iface.connection)}${iface.is_up === false ? ' (not connected)' : ''}</option>`).join('') || '<option value="">—</option>'
+    const idx = netInterfaces[selected] ? selected : Math.max(netInterfaces.findIndex(i => i.is_up !== false), 0)
+    $('net-iface').value = netInterfaces.length ? idx : ''
+    showNetInterface(idx)
+    // Where nothing can be changed at all, features says why
+    const isAble = device && !whyNot(device.features, 'network')
+    $('net-none').textContent = isAble && !netInterfaces.length ? problem || 'No network settings that can be changed here were found. Change the address in the settings of the system.' : ''
+    $('net-none').hidden = !$('net-none').textContent
+    $('net-apply').disabled = !netInterfaces.length || !!netTrial
+    applyFeatures()
+    if (data.trial && !netTrial) followTrial(data.trial)
   }
 
   function showNetInterface (idx) {
-    const iface = netInterfaces[idx]
+    const iface = netInterfaces[idx] || { mode: 'auto', address: '', prefix: '24', gateway: '', dns: '' }
     setNetMode(iface.mode)
-    $('net-address').value = iface.address
-    $('net-prefix').value  = iface.prefix
-    $('net-gateway').value = iface.gateway
-    $('net-dns').value     = iface.dns
+    $('net-address').value = iface.address || ''
+    $('net-prefix').value  = iface.prefix || '24'
+    $('net-gateway').value = iface.gateway || ''
+    $('net-dns').value     = iface.dns || ''
   }
 
   function setNetMode (mode) {
@@ -2021,23 +2123,25 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       $(id).setAttribute('aria-pressed', mode === value)
       $(id).className = 'seg' + (mode === value ? ' active' : '')
     }
-    $('net-static-fields').style.display = mode === 'manual' ? '' : 'none'
+    $('net-static-fields').hidden = mode !== 'manual'
   }
 
   async function saveNetwork () {
-    const { device } = netInterfaces[$('net-iface').value]
+    const iface = netInterfaces[$('net-iface').value]
+    if (!iface) return
     const settings = {
-      device,
-      mode:    netMode,
-      address: $('net-address').value.trim(),
-      prefix:  $('net-prefix').value.trim(),
-      gateway: $('net-gateway').value.trim(),
-      dns:     $('net-dns').value.trim()
+      device:     iface.device,
+      connection: iface.connection,
+      mode:       netMode,
+      address:    $('net-address').value.trim(),
+      prefix:     $('net-prefix').value.trim(),
+      gateway:    $('net-gateway').value.trim(),
+      dns:        $('net-dns').value.trim()
     }
     $('net-apply').disabled = true
     try {
-      const { seconds } = await apiFetch('POST', '/api/network', settings)
-      followTrial({ device, mode: netMode, address: netMode === 'manual' ? settings.address : '', is_applied: false, seconds })
+      const { seconds = 180 } = await api('POST', '/api/network', settings)
+      followTrial({ device: iface.device, mode: netMode, address: netMode === 'manual' ? settings.address : '', is_applied: false, seconds })
     } catch (e) {
       $('net-apply').disabled = false
       fail(e.message)
@@ -2058,10 +2162,10 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       const canKeep = isReached && netTrial.is_applied && !netTrial.ending
       $('net-trial').hidden = false
       $('net-apply').disabled = true
-      $('net-trial-buttons').style.display = canKeep ? '' : 'none'
+      $('net-trial-buttons').hidden = !canKeep
       $('net-trial-title').textContent = canKeep ? 'Keep the new IP settings?' : netTrial.ending ? 'Going back to the old IP settings…' : 'Trying the new IP settings…'
       $('net-trial-text').textContent = netTrial.ending ? '' : canKeep
-        ? `${trial.device}: ${trial.address || 'automatic (DHCP)'}. The old settings come back in ${time}`
+        ? `${netTrial.device}: ${netTrial.address || 'automatic (DHCP)'}. The old settings come back in ${time}`
         : `This page moves to ${next} when it answers there; log in again and press Keep. Otherwise the old settings come back in ${time}`
     }
     show()
@@ -2070,8 +2174,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       while (true) {
         await new Promise(resolve => setTimeout(resolve, 1500))
         try {
-          const r = await fetch('/api/network', { signal: AbortSignal.timeout(4000) })
-          const data = await r.json()
+          const data = await api('GET', '/api/network', undefined, 4000)
           isReached = true
           if (!data.trial) break
           Object.assign(netTrial, data.trial)
@@ -2081,13 +2184,16 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
           const pages = [next, ...netTrial.before ? [pageAt(netTrial.before)] : []]
           for (const page of pages.filter(page => page !== location.origin + '/')) {
             // Without the login: any answer will do
-            if (await fetch(page, { mode: 'no-cors', signal: AbortSignal.timeout(3000) }).then(() => true, () => false)) {
+            const abort = new AbortController()
+            const timer = setTimeout(() => abort.abort(), 3000)
+            const answers = await fetch(page, { mode: 'no-cors', signal: abort.signal }).then(() => true, () => false)
+            clearTimeout(timer)
+            if (answers) {
               location.href = page + '#network'
               return
             }
           }
           if (Date.now() > end + 60000) {
-            clearInterval(clock)
             $('net-trial-title').textContent = 'No answer'
             $('net-trial-text').textContent = 'The old settings should be back: open the web admin at the address from before.'
             return
@@ -2098,28 +2204,101 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     if (netTrial.ending !== 'keep') toast('The old IP settings are back')
     netTrial = null
     $('net-trial').hidden = true
-    $('net-apply').disabled = false
     loadNetwork()
   }
 
   async function endTrial (action) {
     try {
-      await apiFetch('POST', '/api/network/' + action)
+      await api('POST', '/api/network/' + action)
       netTrial.ending = action   // followTrial does the rest
-      $('net-trial-buttons').style.display = 'none'
+      $('net-trial-buttons').hidden = true
       if (action === 'keep') toast('The new IP settings stay')
     } catch (e) { fail(e.message) }
   }
 
+  // ── Schedules and the clock ────────────────────────────────────────────
+  const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+  let schedules = []
+
+  function renderSchedules (list) {
+    schedules = list.map(e => ({ ...e }))  // deep copy
+    const container = $('sched-list')
+    if (!schedules.length) {
+      container.innerHTML = '<div class="row muted">No times yet</div>'
+      return
+    }
+    container.innerHTML = schedules.map((entry, idx) => `
+      <div class="row schedule" id="sched-${idx}">
+        <div class="actions">
+          <input type="time" aria-label="Time" value="${esc(entry.time)}" onchange="updateSchedField(${idx},'time',this.value)">
+          <select aria-label="How often" onchange="updateSchedField(${idx},'type',this.value)">
+            <option value="daily" ${entry.type === 'daily' ? 'selected' : ''}>Every day</option>
+            <option value="weekly" ${entry.type === 'weekly' ? 'selected' : ''}>On these days</option>
+          </select>
+          <div class="days" id="sched-days-${idx}" ${entry.type === 'weekly' ? '' : 'hidden'}>${dayButtons(idx)}</div>
+        </div>
+        <input type="checkbox" role="switch" class="switch" aria-label="Use this time" ${entry.enabled ? 'checked' : ''} onchange="toggleSchedEnabled(${idx},this.checked)">
+        <button class="btn btn-danger" onclick="deleteSchedule(${idx})">Remove</button>
+      </div>`).join('')
+  }
+
+  const dayButtons = (idx) => DAY_NAMES.map((name, day) =>
+    `<button class="day" aria-pressed="${(schedules[idx].days || []).includes(day)}" onclick="toggleDay(${idx},${day})">${name}</button>`).join('')
+
+  function addSchedule () {
+    schedules.push({ enabled: true, time: '08:00', type: 'daily', days: [1, 2, 3, 4, 5] })
+    renderSchedules(schedules)
+  }
+
+  function deleteSchedule (idx) {
+    schedules.splice(idx, 1)
+    renderSchedules(schedules)
+  }
+
+  function toggleSchedEnabled (idx, val) {
+    schedules[idx].enabled = val
+  }
+
+  function updateSchedField (idx, key, val) {
+    schedules[idx][key] = val
+    if (key === 'type') $(`sched-days-${idx}`).hidden = val !== 'weekly'
+  }
+
+  function toggleDay (idx, day) {
+    const days = schedules[idx].days || []
+    const pos = days.indexOf(day)
+    if (pos >= 0) days.splice(pos, 1); else days.push(day)
+    schedules[idx].days = days
+    const box = $(`sched-days-${idx}`)
+    box.innerHTML = dayButtons(idx)
+    box.children[day].focus()
+  }
+
+  const saveSchedulerNtp = () => save(() => ({ ntp_server: $('cfg-ntp').value.trim(), reload_schedules: schedules }), 'Saved')
+
+  async function syncNtpNow () {
+    toast('Setting the clock…')
+    try {
+      await api('POST', '/api/command', { cmd: 'sync_ntp' })
+    } catch (e) {
+      return fail('Sync failed: ' + e.message)
+    }
+    toast('The clock is set')
+    refresh()
+  }
+
+  // ── Init ───────────────────────────────────────────────────────────────
+  /** Not while the page is in the background, and not again before the last answer. */
+  function poll (load, interval) {
+    setInterval(() => { if (!document.hidden && !load.isBusy()) load() }, interval)
+  }
+  addEventListener('visibilitychange', () => { if (!document.hidden) { refresh(); loadApps() } })
+
   showSection()
-  refresh()
-  loadNetwork()
-  loadScreensaver()
-  loadSettings()
-  loadKeyboard()
+  refresh().then(() => { loadNetwork(); loadKeyboard() }) // they depend on what the device has
   loadApps()
-  setInterval(refresh, 5000)
-  setInterval(loadApps, 5000)
+  poll(refresh, 5000)
+  poll(loadApps, 3000)
 </script>
 </body>
 </html>
@@ -2295,6 +2474,12 @@ def set_home(cfg, body, force=False):
     return home
 
 
+def show_new_home(old_home):
+    """The black page after "stop" stays. A home page that is about:blank looks the same, and gives way."""
+    if old_home == 'about:blank' or (read_service_state() or {}).get('screen') != 'black':
+        send_osc('home')
+
+
 def home_app(cfg):
     """The name of the app that loads at the start, if one does"""
     return cfg.get('start_app') if cfg.get('start_mode') == 'app' else None
@@ -2404,7 +2589,7 @@ def update_config():
     if changes:
         send_osc('reload_config')
     if has_home and not saved.get('test_mode') and nodeapps.home_url(saved) != old_home:
-        send_osc('home')
+        show_new_home(old_home)
     return jsonify({'ok': True})
 
 
@@ -2579,7 +2764,7 @@ def get_keyboard():
 def set_keyboard():
     enabled = json_body().get('enabled')
     if not isinstance(enabled, bool):
-        raise nodeapps.AppError('enabled must be a boolean')
+        raise nodeapps.AppError('enabled has to be true or false')
     cfg = read_config()
     reason = features(cfg)['keyboard']
     if enabled and reason is not True:
@@ -2615,7 +2800,7 @@ if not node_apps_enabled():
 
 @app.errorhandler(nodeapps.AppError)
 def app_error(e):
-    return jsonify({'error': str(e)}), 400
+    return jsonify({'error': str(e)}), e.status
 
 
 @app.errorhandler(HTTPException)
@@ -2661,7 +2846,7 @@ def apps_list():
 def apps_set_enabled():
     enabled = json_body().get('enabled')
     if not isinstance(enabled, bool):
-        raise nodeapps.AppError('enabled must be a boolean')
+        raise nodeapps.AppError('enabled has to be true or false')
     change_config({'node_apps_enabled': enabled})
     nodeapps.apply_enabled(enabled)
     return jsonify({'ok': True})
@@ -2686,7 +2871,7 @@ def spool_body():
                 raise RequestEntityTooLarge()
             spool.write(chunk)
         if not size:
-            raise nodeapps.AppError('No file uploaded')
+            raise nodeapps.AppError('The file is empty')
         if request.content_length is not None and size != request.content_length:
             raise nodeapps.AppError('The upload was interrupted')
         spool.seek(0)
@@ -2708,14 +2893,14 @@ def apps_upload():
     fields = request.form if is_form else request.args
     upload = request.files.get('file') if is_form else None
     if is_form and (upload is None or not upload.filename):
-        raise nodeapps.AppError('No file uploaded')
+        raise nodeapps.AppError('The file is empty')
     filename = upload.filename if is_form else request.args.get('filename', '')
     port = fields.get('port', '').strip()
     if port and not re.fullmatch(r'[0-9]{1,9}', port):
-        raise nodeapps.AppError('Port must be a number')
+        raise nodeapps.AppError('The port must be a number')
     is_roomwire = fields.get('kind') == 'roomwire'
     if not is_roomwire and not node_apps_enabled():
-        raise nodeapps.AppError('Node.js apps are disabled')   # before the whole upload is read
+        raise nodeapps.AppError('Apps are switched off')   # before the whole upload is read
     with upload.stream if is_form else spool_body() as source:
         result = nodeapps.install_upload(source, filename,
                                          name=fields.get('name', '').strip() or None,
@@ -2755,12 +2940,14 @@ def apps_action(name, action):
         if body.get('page') is not None:
             nodeapps.url(name, body['page'])   # refuses what is not a page of the app
             home['start_page'] = body['page']
-        saved = change_config(set_home(read_config(), home, force=True))
+        cfg = read_config()
+        old_home = nodeapps.home_url(cfg)
+        saved = change_config(set_home(cfg, home, force=True))
         send_osc('reload_config')
         if not saved.get('test_mode'):
-            send_osc('home')
+            show_new_home(old_home)
     else:
-        return jsonify({'error': f'Unknown action: {action}'}), 404
+        return jsonify({'error': 'Not found'}), 404
     return jsonify({'ok': True})
 
 

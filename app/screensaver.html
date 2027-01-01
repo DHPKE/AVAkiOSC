@@ -52,9 +52,10 @@
   <img id="logo" alt="" onload="moveClock()" onerror="this.style.display='none'">
 </div>
 <script>
-  // From the kiosk service: ?logo=<file, empty for none>&background=<file>&background=…&interval=<seconds>
+  // From the kiosk service or the desktop app: ?logo=<file, empty for none>&background=<file>&background=…&interval=<seconds>
   const query = new URLSearchParams(location.search)
-  const fileUrl = (path) => 'file://' + path.split('/').map(encodeURIComponent).join('/')
+  // The desktop app passes addresses, the kiosk service paths
+  const fileUrl = (path) => path.startsWith('file:') ? path : 'file://' + path.split('/').map(encodeURIComponent).join('/')
   const logo = query.get('logo') ?? 'pke-logo.svg'
   if (logo) document.getElementById('logo').src = logo.includes('/') ? fileUrl(logo) : logo
   else document.getElementById('logo').style.display = 'none'
