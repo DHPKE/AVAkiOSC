@@ -190,6 +190,11 @@ def has_keyboard(cfg):
     return has_x11(cfg) and shutil.which('onboard') is not None
 
 
+def is_video_decoder_used():
+    """Whether the browser was started with it. The kiosk service leaves it out when it crashed."""
+    return subprocess.run(['pgrep', '-f', '--', '--enable-features=[^ ]*AcceleratedVideoDecoder,PreferV4L2'], stdout=subprocess.DEVNULL).returncode == 0
+
+
 def is_chrome_active(cfg):
     if is_wpe(cfg):
         try:
@@ -695,6 +700,12 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       <div class="row"><label for="tog-watchdog">Watchdog<small id="watchdog-text">Starts AVAkiOSC or the browser again when it hangs</small></label><input type="checkbox" role="switch" class="switch" id="tog-watchdog" onchange="setWatchdog(this.checked)"></div>
       <div class="row"><label for="tog-always-on-top">Always on top<small id="on-top-text">Brings the page back in front if another window opens</small></label><input type="checkbox" role="switch" class="switch" id="tog-always-on-top" onchange="setSwitch('always_on_top', 'Always on top', this.checked)"></div>
     </div>
+    <div id="video-group" hidden>
+      <h3>Videos and streams</h3>
+      <div class="group">
+        <div class="row"><label for="tog-hardware-video">Decode in the hardware<small id="hardware-video-text"></small></label><input type="checkbox" role="switch" class="switch" id="tog-hardware-video" onchange="setSwitch('hardware_video', 'Decode in the hardware', this.checked)"></div>
+      </div>
+    </div>
     <h3>AVAkiOSC</h3>
     <div class="group"><div class="actions">
       <button class="btn" onclick="confirmRestart()">Restart…</button>
@@ -873,6 +884,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     { group: 'Settings', cmd: 'disable_touch', param: 'value', values: [1, 0], title: 'Block touch', text: '1 = blocked, 0 = allowed.' },
     { group: 'Settings', cmd: 'disable_keyboard', param: 'value', values: [1, 0], title: 'Block the keyboard', text: '1 = blocked, 0 = allowed.' },
     { group: 'Settings', cmd: 'always_on_top', param: 'value', values: [1, 0], title: 'Always on top', text: '1 = in front of all other windows, 0 = off.' },
+    { group: 'Settings', cmd: 'hardware_video', param: 'value', values: [1, 0], title: 'Decode videos in the hardware', text: '1 = with the video decoder of the device, 0 = off. Only for the ASUS Tinker Board.' },
     { group: 'Maintenance', cmd: 'restart_app', title: 'Restart AVAkiOSC', text: 'Closes it and starts it again.' },
     { group: 'Maintenance', cmd: 'sync_ntp', title: 'Set the clock', text: 'Asks the time server now.' }
   ]
@@ -899,6 +911,12 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       $('tog-always-on-top').checked = !!s.always_on_top || !s.can_be_on_top
       $('tog-always-on-top').disabled = !s.can_be_on_top
       if (!s.can_be_on_top) $('on-top-text').textContent = 'There are no other windows on this device'
+      $('video-group').hidden = !s.has_video_decoder
+      $('tog-hardware-video').checked = !!s.hardware_video
+      $('hardware-video-text').textContent = 'Smooth H.264 up to 1080p60, with less load. The page is loaded again' +
+        (!s.hardware_video || !s.active || s.hardware_video_active ? ''
+          : s.has_video_helper ? '. Not in use now, because the browser crashed with it. Off and on tries it again'
+            : '. Not in use now, because a file is missing: run setup-avakiosc.sh --update once more')
       $('mdns-state').textContent = s.mdns ? 'Shown to OSC apps that search the network (mDNS)' : 'The network does not see it: avahi-daemon is not installed or not running'
       $('clock-state').textContent = 'Empty = the servers of the installation' + (s.clock_synchronized == null ? '' : s.clock_synchronized ? '. The clock is right' : '. The clock is not set yet')
       $('status-reset').textContent = s.reset_time > 0 ? `after ${s.reset_time} seconds` : 'never'
@@ -1823,6 +1841,11 @@ def status():
     safe['mdns_name'] = cfg.get('mdns_name') or safe['hostname']
     safe['watchdog'] = cfg.get('watchdog', True)
     safe['can_be_on_top'] = has_x11(cfg)
+    safe['has_video_decoder'] = has_x11(cfg) and nodeapps.has_video_decoder()
+    if safe['has_video_decoder']:
+        safe['hardware_video'] = cfg.get('hardware_video', True)
+        safe['hardware_video_active'] = is_video_decoder_used()
+        safe['has_video_helper'] = os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'video-decoder.so'))
     safe['clock_synchronized'] = is_clock_synchronized()
     return jsonify(safe)
 
@@ -2093,7 +2116,7 @@ def set_screen():
 
 
 INPUT_OPTIONS = ('hide_cursor', 'disable_touch', 'disable_keyboard')
-SWITCHES = (*INPUT_OPTIONS, 'test_mode', 'always_on_top')
+SWITCHES = (*INPUT_OPTIONS, 'test_mode', 'always_on_top', 'hardware_video')
 
 
 @app.route('/api/input', methods=['POST'])

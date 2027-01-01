@@ -164,7 +164,8 @@ WebRTC has the shorter delay. HLS is some seconds behind, and also plays recordi
 - **Formats:** H.264 plays everywhere. H.265 depends on the computer and does not play in the Chromium of Debian. The sound of HLS can be AAC or Opus. Browsers have no AAC in WebRTC: such a stream needs Opus, or has no sound.
 - Browsers cannot play RTSP, SRT, RTMP or multicast. A server such as [MediaMTX](https://github.com/bluenviron/mediamtx) turns them into HLS and WebRTC.
 - **Linux kiosk:** with the WPE browser, which the installer chooses for weak hardware, only HLS plays, and without sound. The server of the stream has to allow other websites (CORS), as most streaming servers do. The desktop app has neither limit.
-- **Small ARM boards:** Chromium decodes the video without the help of the hardware there. A Tinker Board (RK3288) shows only about 27 to 38 of the 60 pictures per second of a 1080p60 stream. Use a stream with 1080p30 or 720p.
+- **ASUS Tinker Board (RK3288), Linux kiosk with Chromium on X11** (`BROWSER_ENGINE=chromium`, as `install-sbc.sh` does; not WPE or Cage): H.264 is decoded by the hardware, which shows 1080p60 smoothly. This also holds for videos in web pages. If the browser crashes with it, AVAkiOSC goes on without it by itself. Switch: WebAdmin → System → *Decode in the hardware*. How it works: [video/video-decoder.c](video/video-decoder.c).
+- **Other small ARM boards:** Chromium decodes the video without the help of the hardware there. Use a stream with 1080p30 or 720p.
 
 ---
 
@@ -265,6 +266,7 @@ Default port: **9000 UDP**
 | `/test_mode` | `int` 1 or 0 | Test picture with the name and IP addresses |
 | `/hide_cursor`, `/disable_touch`, `/disable_keyboard` | `int` 1 or 0 | Hide the mouse pointer, block touch or the keyboard |
 | `/always_on_top` | `int` 1 or 0 | Bring the page back in front when another window opens |
+| `/hardware_video` | `int` 1 or 0 | Linux kiosk with Chromium on an ASUS Tinker Board: decode videos in the hardware. Starts the browser again |
 | `/launch_at_login` | `int` 1 or 0 | Start with the computer (desktop app only: the Debian kiosk always does) |
 | `/restart_app` | — | Restart AVAkiOSC |
 | `/sync_ntp` | — | Set the clock from the time server |

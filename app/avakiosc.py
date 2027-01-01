@@ -65,6 +65,8 @@ state = {
     'was_connected': False,       # this browser has already answered through DevTools
     'gpu_process': None,          # (browser, its graphics process), to notice when that one crashed
     'gpu_restart': float('-inf'), # the last start of the browser because of it
+    'hardware_video': None,       # (version, start) of a browser that was started with the video decoder of the device
+    'video_crashes': [],          # when it crashed with that
     'cache_check': 0,
     'memory_restart': float('-inf'),
     'browser_lock': threading.RLock(),   # launch / terminate / crash restart, one at a time
@@ -78,7 +80,8 @@ DEFAULT_CONFIG = {
     'chrome_cmd_template': "chromium --no-first-run --disable-infobars --kiosk --start-maximized --remote-debugging-port={debug} '{url}'",
     'screensaver_enabled': True, 'screensaver_timeout': 120, 'screensaver_interval': 60,
     'hide_cursor': False, 'disable_touch': False, 'disable_keyboard': False, 'suppress_dialogs': True,
-    'test_mode': False, 'reload_schedules': [], 'ntp_server': '', 'always_on_top': False, 'watchdog': True
+    'test_mode': False, 'reload_schedules': [], 'ntp_server': '', 'always_on_top': False, 'watchdog': True,
+    'hardware_video': True
 }
 
 
@@ -390,6 +393,113 @@ def short(text):
     return 'test picture' if str(text).startswith('data:') else text
 
 
+# ── Video decoder of the device ───────────────────────────────────────────────
+# Chromium has the code for it, but leaves it off. Only for hardware that it was tested with: the RK3288 of the ASUS
+# Tinker Board, which needs video-decoder.so for it (see video/video-decoder.c). Without it the browser would crash
+# at the first picture, so it is both or nothing.
+
+VIDEO_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'video-decoder.so')
+VIDEO_FEATURES = 'AcceleratedVideoDecoder,PreferV4L2VideoAcceleration'
+VIDEO_CRASHES = 2                    # so many within VIDEO_CRASH_TIME, and this Chromium goes on without the decoder
+VIDEO_CRASH_TIME = 24 * 60 * 60
+VIDEO_START_TIME = 2 * 60            # a browser that ends in this time may have crashed because of it
+VIDEO_OFF_FILE = os.path.expanduser('~/.config/avakiosc-video-off')
+FEATURES = '--enable-features='
+
+
+def browser_command():
+    return state['config'].get('chrome_cmd_template') or DEFAULT_CONFIG['chrome_cmd_template']
+
+
+def browser_version():
+    """Another one after an update of the browser. The program itself is often only a script."""
+    paths = [shutil.which(shlex.split(browser_command())[0]), *(f'/usr/lib/{name}/{name}' for name in ('chromium', 'chromium-browser'))]
+    versions = []
+    for path in filter(None, paths):
+        try:
+            info = os.stat(path)
+            versions.append(f'{info.st_size}-{int(info.st_mtime)}')
+        except OSError:
+            pass
+    return ' '.join(versions)
+
+
+def video_helper_loads():
+    """ld.so only prints a message when it cannot load a library, and starts the program without it"""
+    try:
+        result = subprocess.run(['/bin/true'], env={**os.environ, 'LD_PRELOAD': VIDEO_HELPER}, timeout=10,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        return result.returncode == 0 and not result.stderr
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def hardware_video_problem():
+    """Why the browser decodes videos without the hardware, None if it does not"""
+    if browser_engine() == 'wpe' or on_wayland() or not nodeapps.has_video_decoder():
+        return 'not supported'
+    if not state['config'].get('hardware_video', True):
+        return 'switched off'
+    try:
+        with open(VIDEO_OFF_FILE) as f:
+            if f.read().strip() == browser_version():
+                return 'the browser crashed with it'
+    except (OSError, ValueError):
+        pass
+    if not os.path.isfile(VIDEO_HELPER):
+        return 'video-decoder.so is missing: run setup-avakiosc.sh --update once more'
+    if not video_helper_loads():
+        return 'video-decoder.so does not fit to this system'
+    return None
+
+
+def add_hardware_video(cmd, env):
+    """The command and the environment of the browser with the video decoder of the device"""
+    given = [part for part in cmd if part.startswith(FEATURES)]
+    # Chromium only takes the last --enable-features
+    features = ','.join([*(part[len(FEATURES):] for part in given if part != FEATURES), VIDEO_FEATURES])
+    cmd = [part for part in cmd if part not in given and not part.startswith(('--use-gl=', '--use-angle='))]
+    cmd[1:1] = [FEATURES + features, '--use-gl=angle', '--use-angle=gles-egl']
+    env = dict(os.environ if env is None else env)
+    env['LD_PRELOAD'] = ' '.join(filter(None, [VIDEO_HELPER, env.get('LD_PRELOAD')]))
+    return cmd, env
+
+
+def video_crashed():
+    """The browser or its graphics process crashed. True if it is time to go on without the video decoder."""
+    if not state['hardware_video']:
+        return False
+    version, _ = state['hardware_video']
+    now = time.monotonic()
+    state['video_crashes'] = [at for at in state['video_crashes'] if now - at < VIDEO_CRASH_TIME] + [now]
+    if len(state['video_crashes']) < VIDEO_CRASHES:
+        return False
+    state['video_crashes'] = []
+    logger.warning("Videos are decoded without the hardware from now on, until the browser is updated")
+    try:
+        os.makedirs(os.path.dirname(VIDEO_OFF_FILE), exist_ok=True)
+        with open(VIDEO_OFF_FILE, 'w') as f:
+            f.write(version)
+    except OSError as e:
+        logger.error(f"Save {VIDEO_OFF_FILE}: {e}")
+        state['config']['hardware_video'] = False   # at least until AVAkiOSC starts again
+    return True
+
+
+def set_hardware_video(value):
+    if value == state['config'].get('hardware_video', True):
+        return   # some controllers send it again and again
+    save_setting('hardware_video', value)
+    state['video_crashes'] = []
+    try:
+        os.remove(VIDEO_OFF_FILE)   # one more try
+    except FileNotFoundError:
+        pass
+    with state['browser_lock']:
+        if state['chrome_process'] and bool(state['hardware_video']) == bool(hardware_video_problem()):
+            restart_browser()
+
+
 def launch_chrome(target_url=None):
     """Launch the browser process (Chromium or WPE, see browser_engine)"""
     with state['browser_lock']:
@@ -432,7 +542,7 @@ def _launch_browser(target_url=None):
     # The URL can come from the network (OSC/UDP "start <url>"): it is put into the argument
     # list after splitting the template, never through a shell, so quotes in it can't run commands.
     url_token = '\x00AVKURL\x00'
-    template = (state['config'].get('chrome_cmd_template') or DEFAULT_CONFIG['chrome_cmd_template']).format(
+    template = browser_command().format(
         debug=state['config'].get('debug_port', 9222),
         url=url_token
     )
@@ -444,7 +554,15 @@ def _launch_browser(target_url=None):
         cmd.insert(1, '--autoplay-policy=no-user-gesture-required')  # streams and videos with sound: nobody may be there to touch the screen
     if env and not any(part.startswith('--ozone-platform=') for part in cmd):
         cmd.insert(1, '--ozone-platform=wayland')
-    
+    state['hardware_video'] = None
+    if 'chrom' in os.path.basename(cmd[0]):
+        problem = hardware_video_problem()
+        if not problem:
+            state['hardware_video'] = (browser_version(), time.monotonic())
+            cmd, env = add_hardware_video(cmd, env)
+        elif problem != 'not supported':
+            logger.warning(f"Videos are decoded without the hardware: {problem}")
+
     logger.info(f"Launching: {[short(part) for part in cmd]}")
     # Output is discarded: an unread PIPE fills up and eventually blocks the browser.
     state['chrome_process'] = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -458,11 +576,13 @@ def _launch_browser(target_url=None):
             _connect_devtools()
             logger.info("Chrome connected")
             schedule_auto_reset()
+            find_graphics_process()
             return
         except Exception as e:
             if time.monotonic() > deadline or state['chrome_process'].poll() is not None:
                 logger.error(f"Connection error: {e}")
                 return
+        find_graphics_process()   # it may crash before the browser answers
         time.sleep(1)
 
 
@@ -670,6 +790,8 @@ def check_browser():
         if proc is None or proc.poll() is not None:
             if proc:
                 logger.warning(f"Browser exited with code {proc.returncode}, starting it again")
+                if state['hardware_video'] and time.monotonic() - state['hardware_video'][1] < VIDEO_START_TIME:
+                    video_crashed()
                 _terminate_browser()
             _launch_browser()
         elif browser_engine() != 'wpe' and not state['chrome_tab']:
@@ -801,6 +923,15 @@ def graphics_process(browser):
     return None
 
 
+def find_graphics_process():
+    """The first one of a new browser: any other one later means that it crashed"""
+    browser = state['chrome_process'].pid
+    if (state['gpu_process'] or (None,))[0] != browser:
+        gpu = graphics_process(browser)
+        if gpu:
+            state['gpu_process'] = (browser, gpu)
+
+
 def recover_graphics():
     """Chromium starts its graphics process again after a crash, but WebGL pages stay black until they are
     loaded again, and after three crashes it goes on without the graphics card. A new browser has it back."""
@@ -816,6 +947,9 @@ def recover_graphics():
             return   # being started
         state['gpu_process'] = (proc.pid, gpu)
         if browser != proc.pid or before == gpu:
+            return
+        if video_crashed():
+            restart_browser()
             return
         # Not more than once an hour, as the graphics card may be broken
         if time.monotonic() - state['gpu_restart'] > GPU_RETRY:
@@ -1612,6 +1746,8 @@ def dispatch_command(cmd_name, cmd_params):
         logger.info(f"Status: {query_status()}")
     elif cmd_name == 'always_on_top':
         save_setting('always_on_top', is_on(cmd_params.get('value', 1)))
+    elif cmd_name == 'hardware_video':
+        set_hardware_video(is_on(cmd_params.get('value', 1)))
     elif cmd_name in ('hide_cursor', 'disable_touch', 'disable_keyboard'):
         set_input_option(cmd_name, cmd_params.get('value', 1))
     elif cmd_name == 'set_reset_time':
@@ -1649,7 +1785,7 @@ class KioskOSCServer(BlockingOSCUDPServer):
         return super().verify_request(request, client_address)
 
 
-SWITCHES = ('hide_cursor', 'disable_touch', 'disable_keyboard', 'test_mode', 'always_on_top')
+SWITCHES = ('hide_cursor', 'disable_touch', 'disable_keyboard', 'test_mode', 'always_on_top', 'hardware_video')
 
 
 def init_osc_protocol():

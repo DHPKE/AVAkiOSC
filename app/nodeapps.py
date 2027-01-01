@@ -20,6 +20,7 @@ A tarball that ships node_modules is used as-is after `npm rebuild` (native addo
 """
 
 import fcntl
+import glob
 import json
 import os
 import re
@@ -155,6 +156,21 @@ def picture_type(data):
     if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
         return 'image/webp'
     return None
+
+
+# Video decoders that Chromium was tested with, see avakiosc.py
+VIDEO_DECODERS = ('rockchip,rk3288-vpu-dec',)
+
+
+def has_video_decoder():
+    for path in glob.glob('/sys/class/video4linux/*/name'):
+        try:
+            with open(path) as f:
+                if f.read().strip() in VIDEO_DECODERS:
+                    return True
+        except OSError:
+            pass   # unplugged just now
+    return False
 
 
 def screensaver_backgrounds():
